@@ -66,8 +66,29 @@ private struct LocalServer {
     private static func sql() throws {
         let demo = try ServicesDatabase.sample()
         try expect((try demo.catalog()["tables"] as? [Payload])?.count == 3, "sample schema")
+        let graph = try demo.relationships()
+        let edges = graph["links"] as? [Payload] ?? []
+        try expect(edges.count == 1 && graph["partial"] as? Bool == false, "complete sample relationship graph")
+        try expect(edges[0]["from"] as? String == "requests" && edges[0]["column"] as? String == "service_id" &&
+                   edges[0]["table"] as? String == "services" && edges[0]["target"] as? String == "id", "oriented key")
+        try rejects("cancel schema graph") { try demo.relationships { true } }
         let info = try demo.inspect("requests")
         try expect((info["foreignKeys"] as? [Payload])?.first?["table"] as? String == "services", "foreign key")
+        let bindings:[Payload] = [
+            ["name":"name","kind":"text","value":"L'écho :name"],
+            ["name":"unit","kind":"decimal","value":"1.5"],
+            ["name":"event","kind":"integer","value":"9223372036854775807"]
+        ]
+        let parameters = try demo.query("SELECT :name, :unit + :unit, :event, ':other' /* :comment */",bindings:bindings)
+        let values = (parameters["rows"] as? [[Any]])?.first
+        try expect(values?[0] as? String == "L'écho :name" && values?[1] as? Double == 3.0 &&
+                   values?[2] as? String == "9223372036854775807","SQLite bound repeated UTF-8 and 64-bit values")
+        try rejects("missing :name") { try demo.query("SELECT :name") }
+        try rejects("extra parameters") { try demo.query("SELECT :event",bindings:bindings) }
+        try rejects("unnamed") { try demo.query("SELECT ?") }
+        try rejects("overflow") { try demo.query("SELECT :n",bindings:[["name":"n","kind":"integer","value":"9223372036854775808"]]) }
+        try rejects("credential inputs") { try demo.query("SELECT :token",bindings:[["name":"token","kind":"text","value":"a"]]) }
+        try rejects("parameter syntax") { try demo.query("SELECT @n",bindings:[["name":"n","kind":"integer","value":"0"]]) }
         let migration = try demo.previewMigration([
             "CREATE TABLE alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, request_id INTEGER REFERENCES requests(id));",
             "CREATE TABLE IF NOT EXISTS alerts(id INTEGER);",
@@ -476,11 +497,11 @@ private struct LocalServer {
             CREATE TABLE "quote""table" ("order" text);
             INSERT INTO "quote""table" VALUES('active');
             CREATE VIEW account_view AS SELECT * FROM accounts;
-            CREATE TABLE protected (id int);
+            CREATE TABLE protected (id bigint REFERENCES accounts(id));
             ALTER TABLE protected ENABLE ROW LEVEL SECURITY;
             GRANT USAGE ON SCHEMA public TO impulse_reader;
             GRANT SELECT ON ALL TABLES IN SCHEMA public TO impulse_reader;
-            CREATE TABLE restricted(id integer);
+            CREATE TABLE restricted(id bigint REFERENCES accounts(id));
             """)
         let db = try ServicesPostgres(database:"postgres",role:"impulse_reader",schema:"public",port:port,password:"",cancelled:{false})
         let catalog = try db.catalog { false }
@@ -519,6 +540,12 @@ private struct LocalServer {
         try expect(accountIndex?["partial"] as? Bool == true, "PostgreSQL partial index")
         try expect(terms?.first?["name"] as? String == "title" && terms?.first?["descending"] as? Bool == true, "PostgreSQL descending term")
         try expect(terms?.last?["expression"] as? Bool == true, "PostgreSQL expression index")
+        let graph = try db.relationships { false }
+        let links = graph["links"] as? [Payload] ?? []
+        try expect(links.count == 1 && graph["partial"] as? Bool == false, "PostgreSQL graph excludes inaccessible links")
+        try expect(links[0]["from"] as? String == "jobs" && links[0]["table"] as? String == "accounts" &&
+                   links[0]["column"] as? String == "owner" && links[0]["target"] as? String == "id" &&
+                   links[0]["delete"] as? String == "CASCADE", "PostgreSQL graph preserves key direction and cascade")
         let jobs = try db.inspect("jobs") { false }
         let link = (jobs["foreignKeys"] as? [Payload])?.first
         try expect(link?["single"] as? Bool == true && link?["delete"] as? String == "CASCADE", "PostgreSQL reference action")
@@ -565,6 +592,12 @@ private struct LocalServer {
         try expect(linked?[3] as? String=="Unsupported · colour" && linked?[4] as? String=="BLOB · 3 bytes","SELECT unsupported and bounded binary")
         try expect(linked?[5] as? String==ServicesPrivacy.mask, "SELECT value masking")
         try expect((joined["origins"] as? [Payload])?.first?["column"] as? String=="title","SELECT column origins")
+        let paired = try selected("""
+            SELECT c."owner" AS "c_owner", p."title" AS "p_title"
+            FROM "jobs" AS c LEFT JOIN "accounts" AS p ON c."owner" = p."id" AND c."owner" = p."size"
+            LIMIT 100;
+            """)
+        try expect(paired.count==1 && paired[0][0] as? String=="1" && paired[0][1] is NSNull,"SELECT all composite key conditions apply")
         let totals = try selected("""
             SELECT a.id, count(j.id) AS total, min(a.title), max(a.size), sum(a.size), avg(a.size)
             FROM accounts a LEFT OUTER JOIN jobs j ON a.id = j.owner
@@ -581,6 +614,15 @@ private struct LocalServer {
         try expect(try selected("SELECT access_token AS field FROM accounts LIMIT 1")[0][0] as? String==ServicesPrivacy.mask,
                    "SELECT sensitive aliases")
         try expect(try selected("SELECT id FROM accounts WHERE id >= -2 AND id <> 50 LIMIT 0").isEmpty,"SELECT zero limit")
+        let parameters:[Payload] = [["name":"who","kind":"text","value":"Person 1"],["name":"start","kind":"integer","value":"1"]]
+        let namedResult = try db.query("SELECT id FROM accounts WHERE title = :who AND id BETWEEN :start AND :start",bindings:parameters)
+        let namedRows = namedResult["rows"] as? [[Any]] ?? []
+        try expect(namedRows.count == 1 && namedRows.first?.first as? String == "1","PostgreSQL named parameter reuse")
+        let quoted = try db.query("SELECT id FROM accounts WHERE title = :name",bindings:[["name":"name","kind":"text","value":"Person '1'"]])
+        try expect((quoted["rows"] as? [[Any]])?.isEmpty == true,"PostgreSQL quoted text")
+        try rejects("absent field") { try db.query("SELECT id FROM accounts WHERE id=:start") }
+        try rejects("unused field") { try db.query("SELECT id FROM accounts WHERE id=:start",bindings:parameters) }
+        try rejects("field syntax") { try db.query("SELECT :start FROM accounts",bindings:[parameters[1]]) }
         let report = try db.query("SELECT title FROM accounts WHERE title='Person 1' ORDER BY title",explain:true)
         try expect((report["plan"] as? [Payload])?.isEmpty==false && !String(describing:report).contains("Person 1"),"SELECT redacted plan")
         for invalid in [
@@ -594,6 +636,8 @@ private struct LocalServer {
             "SELECT * FROM accounts ORDER BY access_token", "SELECT a.access_token AS field FROM accounts a ORDER BY field",
             "SELECT * FROM accounts WHERE access_token IS NULL", "SELECT * FROM jobs WHERE label='violet'",
             "SELECT id, count(*) FROM accounts", "SELECT id FROM accounts a JOIN jobs b ON a.id=b.id",
+            "SELECT a.id FROM accounts a JOIN jobs b ON a.id=b.owner AND a.id=a.id",
+            "SELECT a.id FROM accounts a JOIN jobs b ON a.id=b.owner OR a.id=b.id",
             "SELECT a.id FROM accounts a JOIN jobs b ON a.id=a.id", "SELECT * FROM accounts, jobs",
             "SELECT * FROM account_view", "SELECT * FROM protected","SELECT * FROM restricted","SELECT * FROM other.accounts",
             "SELECT * FROM accounts WHERE id=0\u{0}", "SELECT * FROM accounts WHERE id=1 /* open",

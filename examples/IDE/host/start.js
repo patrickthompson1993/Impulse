@@ -72,6 +72,7 @@ async function dispatch(id) {
       case 'undo':case 'redo':return pane.rewind(id==='redo')
       case 'selectNext':case 'selectAllMatches':return pane.addMatch(id==='selectAllMatches')
       case 'find':case 'replace':return openFind(pane,id==='replace')
+      case 'searchIndex':return manageTextIndex()
       case 'search':case 'replaceAll': S.replaceMode=id==='replaceAll';return showPanel('left','search',true)
       case 'fold':return pane.fold()
       case 'unfoldAll':if(doc){const loc=pane.range();pane.folds.clear();pane.sync(loc);pane.ink.focus()}return

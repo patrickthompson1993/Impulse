@@ -45,7 +45,7 @@
     await until(()=>ink.value.slice(ink.selectionStart,ink.selectionEnd)==='Push','selection')
     const lookup=performance.now()
     set(find('.searchProject input[aria-label="Find in files"]'),'Push '+lastId)
-    await until(()=>find('.searchProject>small').textContent==='1 results in 1 files'&&end(),'indexed lookup')
+    await until(()=>find('.searchProject>small').textContent==='1 result in 1 file'&&end(),'indexed lookup')
     const warm=Math.round(performance.now()-lookup),skipped=parseInt(find('.searchProject>small').title)
     if(!(skipped>count*0.98))throw Error('Indexer skipped only '+skipped)
     document.title='SEARCH PASS · '+count+' × '+padding+' padding bytes · first search '+cold+' ms · last page '+last+' ms · indexed lookup '+warm+' ms · excluded '+skipped

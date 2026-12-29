@@ -171,6 +171,41 @@ try{
   assert.equal(compiler.edits['Motion.kt'],'package app\nfun bounce(n: Int) = n * 2\nfun tap(n: Double) = n * 3')
   assert.equal(compiler.edits['Use.kt'],'package ui\nimport app.bounce\nimport app.tap\nfun show() = "tap = ${bounce(n = 3)}"\nval value = tap(2.5)')
   assert.equal(compiler.parameter['Use.kt'],'package ui\nimport app.tap\nfun show() = "tap = ${tap(velocity = 3)}"\nval value = tap(2.5)')
+  const graph=await p.evaluate(()=>{
+    const {EditBuffer,jvmIndex:idx}=window.fixture
+    const source='interface Lens { int scale(); }\nclass Bright implements Lens { public int scale() { return 2; } }\n'+
+      'class Use { int read(Lens value) { return value.scale(); } }'
+    const path='Lens.java',doc=new EditBuffer(path,source),db=idx.combine(new Map())
+    idx.update(db,path,idx.index(doc),doc.source)
+    const packet=(text,name)=>{
+      const base=text.indexOf('Lens'),child=text.indexOf('Bright'),a=text.indexOf(name)
+      const b=text.indexOf(name,a+1),use=text.lastIndexOf(name)
+      return {language:'Java',files:[path],methods:[[5,[0,base]],[5,[0,child]],[0,[0,a],[0,use]],[0,[0,b]]],
+        hierarchy:[[0,child,0,base]],overrides:[[0,b,0,a]],contracts:[[0,a,0,base,3],[0,b,0,child,1]]}
+    }
+    let live=true
+    const input=packet(source,'scale')
+    idx.bindMethods(db,input,()=>live)
+    const lookup=()=>idx.locate(db,db.files.get(path),source.lastIndexOf('scale')).resolved
+    const bound=lookup(),family=idx.family(bound),plan=idx.familyPlan(db,bound,'amplify')
+    const after=packet(source.replaceAll('scale','amplify'),'amplify')
+    const verify=patch=>idx.matchesCandidate(plan,[{...after,...patch}])
+    const [a,b,c,d]=after.methods
+    const invalid=[{files:['Other.java']},{hierarchy:[]},{overrides:[]},{contracts:[]},
+      {contracts:[...after.contracts,...after.contracts]},{overrides:[[...d[1],...d[1]]]},
+      {overrides:[[...a[1],...d[1]]]},{hierarchy:[[...d[1],...a[1]]]},{contracts:[[...d[1],...b[1],5]]},
+      {methods:[a,b,c.slice(0,2),[...d,c[2]]]},{methods:[a,b,c.slice(0,2),d]}]
+    const view=idx.hierarchy(bound,true)
+    const throws=f=>{try{f();return false}catch{return true}}
+    live=false
+    const stale=throws(()=>idx.familyPlan(db,bound,'double'))
+    idx.bindMethods(db,{...input,contracts:input.contracts.map(item=>[...item.slice(0,4),4])},()=>true)
+    const blocked=idx.family(lookup()).mode==='external'&&throws(()=>idx.familyPlan(db,lookup(),'double'))
+    return {mode:family.mode,count:family.members.length,children:view.children.length,stale,blocked,
+      valid:verify({}),rejected:invalid.every(patch=>!verify(patch)),untouched:doc.source===source,
+      edits:plan.edits[path]===source.replaceAll('scale','amplify')}
+  })
+  assert.deepEqual(graph,{mode:'verify',count:2,children:1,stale:true,blocked:true,valid:true,rejected:true,untouched:true,edits:true})
   const extraction=await p.evaluate(()=>{
     const {EditBuffer,jvmIndex:idx}=window.fixture
     const source='class Motion { static int gain(int value) { var factor = 2; return value * factor + value; } }'

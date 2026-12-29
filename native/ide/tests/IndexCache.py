@@ -42,7 +42,32 @@ DRIVER = r'''
     await jvmCache.flush(S.space)
     const again=await reopen()
     demand(again.restored===count-1,'second reopen '+JSON.stringify(again))
-    document.title='INDEX PASS · '+count+' files · cold '+Math.round(cold.ms)+' ms · warm '+Math.round(warm.ms)+' ms · '+warm.restored+' restored · write detected'
+    const search=projectSearchState()
+    await search.storage.ready
+    demand(search.storage.db&&!search.storage.epoch,'search index must start off')
+    await textCache.configure(search,true)
+    const start=performance.now()
+    await textCache.build(search)
+    const built=performance.now()-start
+    demand(search.grams.size===count&&!search.storage.error,'index masks '+search.grams.size+' '+search.storage.error)
+    const nextPath='Relay0002.java',two=await host.request('read',{path:nextPath})
+    const edited=two.text.replace('42','12345')
+    await host.request('save',{path:nextPath,root:S.space.root,text:edited,version:two.version})
+    await reopen()
+    const launch=performance.now()
+    const reloaded=projectSearchState()
+    await reloaded.storage.ready
+    const duration=performance.now()-launch
+    demand(reloaded.storage.restored===count-2,'search masks '+reloaded.storage.restored+' '+reloaded.storage.error)
+    demand(!reloaded.grams.has(S.space.docs.get(nextPath)),'kept a stale text index')
+    await dispatch('search')
+    const query=document.querySelector('.searchProject [aria-label="Find in files"]')
+    query.value='12345';query.dispatchEvent(new Event('input'))
+    for(let i=0;i<250&&!document.querySelector('.searchProject .hitFile .hit');i++)await new Promise(resolve=>setTimeout(resolve,20))
+    demand(document.querySelector('.searchProject .hitFile .hit')?.title===nextPath+':1','incorrect warm search')
+    await textCache.configure(reloaded,false)
+    demand(!reloaded.storage.epoch&&!reloaded.grams.size,'search cache clear')
+    document.title='INDEX PASS · '+count+' files · cold '+Math.round(cold.ms)+' ms · warm '+Math.round(warm.ms)+' ms · '+warm.restored+' restored · write detected · search build '+Math.round(built)+' ms · restore '+Math.round(duration)+' ms'
   }catch(e){document.title='INDEX FAIL '+e.message}
   window.cradleWorkbench=Object.freeze({ready:true})
 })()

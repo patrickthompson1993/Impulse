@@ -689,6 +689,10 @@ final class JVMJob: @unchecked Sendable {
         var result: [String:Any] = ["event":"symbols","language":name,"files":files,"methods":methods,"signatures":signatures]
         result["bodies"] = bodies
         if let selection = metadata["selection"] as? [[Int]] { result["selection"] = selection }
+        if let placement = metadata["placement"] as? [Int] { result["placement"] = placement }
+        for key in ["constants","hierarchy","overrides","contracts"] {
+            if let rows = metadata[key] as? [[Int]] { result[key] = rows }
+        }
         if kotlin { result["movable"] = metadata["movable"] as? [Int] ?? [] }
         if mixed {
             guard let interop = metadata["interop"] as? [String:Any], interop["version"] as? Int == 1,

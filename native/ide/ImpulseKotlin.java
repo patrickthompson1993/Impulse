@@ -9,6 +9,7 @@ import java.util.*;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiMethod;
+import com.intellij.psi.PsiNameIdentifierOwner;
 import com.intellij.psi.PsiModifier;
 import org.jetbrains.kotlin.KtPsiSourceElement;
 import org.jetbrains.kotlin.KtSourceElement;
@@ -28,6 +29,9 @@ import org.jetbrains.kotlin.fir.expressions.FirResolvedQualifier;
 import org.jetbrains.kotlin.fir.expressions.impl.FirResolvedArgumentList;
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference;
 import org.jetbrains.kotlin.fir.resolve.providers.FirSymbolProviderKt;
+import org.jetbrains.kotlin.fir.resolve.ScopeSession;
+import org.jetbrains.kotlin.fir.scopes.FirKotlinScopeProviderKt;
+import org.jetbrains.kotlin.fir.scopes.FirTypeScopeKt;
 import org.jetbrains.kotlin.fir.symbols.impl.*;
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType;
 import org.jetbrains.kotlin.fir.types.ConeKotlinType;
@@ -43,6 +47,8 @@ import org.jetbrains.kotlin.util.PerformanceManager;
 public final class ImpulseKotlin {
     private int selectedFile = -1, selectionStart, selectionEnd, resultType;
     private final Map<Integer,Integer> references = new TreeMap<>();
+    private final List<List<Integer>> constants = new ArrayList<>();
+    private List<Integer> placement;
     private static int extractType(ConeKotlinType type) {
         if (!(type instanceof ConeClassLikeType value) || value.isMarkedNullable()) return 0;
         return switch (value.getLookupTag().getClassId().asSingleFqName().asString()) {
@@ -57,7 +63,49 @@ public final class ImpulseKotlin {
         var rows = new StringJoiner(",", ",\"selection\":[", "]");
         rows.add(List.of(selectedFile, selectionStart, selectionEnd, resultType).toString());
         references.forEach((offset, type) -> rows.add(List.of(offset, type).toString()));
-        return rows.toString();
+        return rows.toString() + (placement == null ? "" : ",\"placement\":" + placement);
+    }
+    private static boolean literal(KtExpression expression) {
+        if (expression instanceof KtConstantExpression constant) return !constant.getText().equals("null");
+        if (expression instanceof KtStringTemplateExpression text)
+            return Arrays.stream(text.getEntries()).noneMatch(e->e instanceof KtStringTemplateEntryWithExpression);
+        if (expression instanceof KtParenthesizedExpression p) return literal(p.getExpression());
+        return expression instanceof KtPrefixExpression p && Set.of("+","-","!").contains(p.getOperationReference().getText())
+                && literal(p.getBaseExpression());
+    }
+    private void constant(int file,FirProperty property,KtProperty decl) {
+        Symbol symbol=symbols.get(decl);
+        if (symbol==null || !symbol.eligible || symbol.declaration==null || decl.isVar() ||
+                !(decl.getParent() instanceof KtBlockExpression) || property.getInitializer()==null ||
+                !literal(decl.getInitializer())) return;
+        int code=extractType(property.getSymbol().getResolvedReturnType());
+        if (code==0 || code!=extractType(property.getInitializer().getConeTypeOrNull())) return;
+        var range=decl.getTextRange();
+        var init=decl.getInitializer().getTextRange();
+        constants.add(List.of(file,symbol.declaration.offset,range.getStartOffset(),range.getEndOffset(),
+                init.getStartOffset(),init.getEndOffset(),code));
+    }
+    private static List<Integer> localPlacement(KtExpression source) {
+        PsiElement item=source;
+        while (item.getParent()!=null) {
+            PsiElement outer=item.getParent();
+            if (outer instanceof KtNamedFunction fn && fn.getBodyExpression()==source && fn.getEqualsToken()!=null)
+                return List.of(fn.getEqualsToken().getTextOffset(),fn.getTextRange().getEndOffset(),
+                        fn.getTypeReference()==null?2:1);
+            if ((outer instanceof KtReturnExpression result && result.getReturnedExpression()==item)
+                    || (outer instanceof KtProperty property && property.getInitializer()==item)) {
+                if (!(outer.getParent() instanceof KtBlockExpression)) return null;
+                return List.of(outer.getTextRange().getStartOffset(),outer.getTextRange().getEndOffset(),0);
+            }
+            if (outer instanceof KtBinaryExpression binary) {
+                String op=binary.getOperationReference().getText();
+                if (!Set.of("+","-","*","/","%","<",">","<=",">=","==","!=","&&","||").contains(op)) return null;
+                if (binary.getLeft()!=item && (op.equals("&&") || op.equals("||") || !literal(binary.getLeft()))) return null;
+            } else if (!(outer instanceof KtParenthesizedExpression || outer instanceof KtPrefixExpression prefix &&
+                    Set.of("+","-","!").contains(prefix.getOperationReference().getText()))) return null;
+            item=outer;
+        }
+        return null;
     }
     private record Site(int file, int offset) implements Comparable<Site> {
         public int compareTo(Site other) {
@@ -79,6 +127,7 @@ public final class ImpulseKotlin {
         String binary;
         boolean overloaded;
         boolean eligible;
+        boolean familyCandidate;
         boolean complete = true;
         boolean editable = true;
         boolean read;
@@ -112,6 +161,13 @@ public final class ImpulseKotlin {
     private final Map<Path, Integer> javaFiles = new HashMap<>();
     private final Map<Site, Symbol> javaMethods = new LinkedHashMap<>();
     private final Map<KtValueArgument, KtParameter> argumentTargets = new IdentityHashMap<>();
+    private final Set<KtExpression> integerArguments = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<KtClass,FirRegularClass> classes = new LinkedHashMap<>();
+    private final Map<KtNamedFunction,FirSimpleFunction> functions = new LinkedHashMap<>();
+    private final StringJoiner foreignParents = new StringJoiner(",", "[", "]");
+    private final Set<List<Integer>> hierarchy = new LinkedHashSet<>(), overrides = new LinkedHashSet<>();
+    private final List<List<Integer>> contracts = new ArrayList<>();
+    private final Set<Symbol> incompleteFamilies = new HashSet<>();
     private FirJvmTypeMapper mapper;
     private FirSession session;
     private int count;
@@ -141,14 +197,90 @@ public final class ImpulseKotlin {
 
     // K2 gives direct Java source PSI for project methods, even if several
     // overloads have the same name. Ignore SDK and library declarations.
-    private void javaReference(int index, PsiMethod method, PsiElement usage) {
-        if (javaFiles.isEmpty() || method.isConstructor() || method.getNameIdentifier() == null) return;
-        var virtual = method.getContainingFile().getVirtualFile();
-        if (virtual == null || !virtual.isInLocalFileSystem()) return;
+    private Site javaSite(PsiNameIdentifierOwner declaration) {
+        if (javaFiles.isEmpty() || declaration.getNameIdentifier() == null) return null;
+        var virtual = declaration.getContainingFile().getVirtualFile();
+        if (virtual == null || !virtual.isInLocalFileSystem()) return null;
         Integer file = javaFiles.get(Path.of(virtual.getPath()).toAbsolutePath().normalize());
-        if (file == null) return;
-        var site = new Site(file, method.getNameIdentifier().getTextOffset());
+        return file == null ? null : new Site(file, declaration.getNameIdentifier().getTextOffset());
+    }
+    private void javaReference(int index, PsiMethod method, PsiElement usage) {
+        if (method.isConstructor()) return;
+        var site = javaSite(method);
+        if (site == null) return;
         reference(index, javaMethods.computeIfAbsent(site, s -> new Symbol(method, s)), usage);
+    }
+    private static boolean present(Symbol m) {
+        return m != null && m.complete && m.declaration != null;
+    }
+    private void parent(Symbol from, PsiElement declaration, boolean method) {
+        Symbol to = symbols.get(declaration);
+        if (present(from) && present(to) && from != to) {
+            var p = from.declaration;
+            var q = to.declaration;
+            (method ? overrides : hierarchy).add(List.of(p.file,p.offset,q.file,q.offset));
+            return;
+        }
+        if (present(from) && declaration instanceof PsiNameIdentifierOwner member) {
+            var other = javaSite(member);
+            if (other != null) {
+                foreignParents.add("[" + (method ? 1 : 0) + "," + from.declaration.json(false)
+                        + "," + other.json(false) + "]");
+                return;
+            }
+        }
+        if (method) {
+            if (present(from)) incompleteFamilies.add(from);
+            if (present(to)) incompleteFamilies.add(to);
+        }
+    }
+    // FIR's member scope preserves overloads, generic type substitutions and
+    // the actual Java parent declaration when Kotlin implements Java code.
+    private void relationships(ScopeSession scopeSession) {
+        var provider = FirSymbolProviderKt.getSymbolProvider(session);
+        for (var entry : classes.entrySet()) {
+            var owner = symbols.get(entry.getKey());
+            var cls = entry.getValue();
+            for (var type : cls.getSymbol().getResolvedSuperTypes()) {
+                if (!(type instanceof ConeClassLikeType parentType)) continue;
+                var other = provider.getClassLikeSymbolByClassId(parentType.getLookupTag().getClassId());
+                if (other != null) parent(owner, psi(other.getSource()), false);
+            }
+            if (!present(owner)) continue;
+            var scope = FirKotlinScopeProviderKt.unsubstitutedScope(cls, session, scopeSession,
+                    false, FirResolvePhase.BODY_RESOLVE);
+            for (var decl : entry.getKey().getDeclarations()) {
+                if (!(decl instanceof KtNamedFunction fn)) continue;
+                var function = functions.get(fn);
+                if (function == null || !function.getStatus().isOverride()) continue;
+                var m = symbols.get(fn);
+                scope.processFunctionsByName(function.getName(), item -> kotlin.Unit.INSTANCE);
+                var parents = FirTypeScopeKt.getDirectOverriddenFunctions(scope, function.getSymbol(), true);
+                if (parents.isEmpty()) incompleteFamilies.add(m);
+                for (var other : parents) parent(m, psi(other.getSource()), true);
+            }
+        }
+        for (var entry : functions.entrySet()) {
+            var decl = entry.getKey();
+            var function = entry.getValue();
+            var m = symbols.get(decl);
+            if (!present(m) || !(decl.getParent() instanceof KtClassBody body)) continue;
+            var owner = symbols.get(body.getParent());
+            if (!present(owner)) continue;
+            var status = function.getStatus();
+            boolean permitted = !incompleteFamilies.contains(m) && !m.name.equals("main") &&
+                    !status.isOperator() && !status.isExpect() && !status.isActual() && !status.isExternal() &&
+                    !status.isSuspend() && function.getReceiverParameter() == null &&
+                    function.getContextParameters().isEmpty() && function.getAnnotations().isEmpty() &&
+                    !decl.hasModifier(KtTokens.PRIVATE_KEYWORD) && !decl.hasModifier(KtTokens.INFIX_KEYWORD) &&
+                    decl.getNameIdentifier().getText().equals(m.name) && (javaFiles.isEmpty() || m.binary != null) &&
+                    imports.getOrDefault(m.qualified,List.of()).stream().noneMatch(Import::aliased);
+            m.familyCandidate = permitted;
+            var a = m.declaration;
+            var b = owner.declaration;
+            contracts.add(List.of(a.file,a.offset,b.file,b.offset,(permitted ? 1 : 0) |
+                    (status.getModality() == Modality.ABSTRACT ? 2 : 0) | (incompleteFamilies.contains(m) ? 4 : 0)));
+        }
     }
 
     private void variable(int file, KtNamedDeclaration decl, boolean eligible) {
@@ -213,8 +345,10 @@ public final class ImpulseKotlin {
                         psi(expr.getSource()) instanceof KtExpression source) {
                     var range = source.getTextRange();
                     int start = range.getStartOffset(), end = range.getEndOffset();
-                    if (start == selectionStart && end == selectionEnd)
+                    if (start == selectionStart && end == selectionEnd) {
                         resultType = extractType(expr.getConeTypeOrNull());
+                        placement = localPlacement(source);
+                    }
                     if (start >= selectionStart && end <= selectionEnd && source instanceof KtNameReferenceExpression)
                         references.put(start, extractType(expr.getConeTypeOrNull()));
                 }
@@ -222,6 +356,7 @@ public final class ImpulseKotlin {
                         decl.isTopLevel() && !decl.isAnnotation() && !decl.isEnum() && decl.getNameIdentifier() != null) {
                     var m = symbols.computeIfAbsent(decl, Symbol::new);
                     var status = cls.getStatus();
+                    classes.put(decl,cls);
                     m.declaration = new Site(index, decl.getNameIdentifier().getTextOffset());
                     m.eligible = !status.isExpect() && !status.isActual() && !status.isExternal()
                             && cls.getAnnotations().isEmpty() && decl.getNameIdentifier().getText().equals(m.name);
@@ -238,6 +373,7 @@ public final class ImpulseKotlin {
                     if (token != null && decl.getName() != null) {
                         var m = symbols.computeIfAbsent(decl, Symbol::new);
                         var status = fn.getStatus();
+                        functions.put(decl,fn);
                         m.declaration = new Site(index, token.getTextOffset());
                         if (!fn.getSymbol().getCallableId().isLocal())
                             m.qualified = fn.getSymbol().getCallableId().asSingleFqName().asString();
@@ -245,11 +381,12 @@ public final class ImpulseKotlin {
                                 && !status.isOperator() && !status.isExpect() && !status.isActual()
                                 && !status.isExternal() && !m.name.equals("main")
                                 && fn.getAnnotations().isEmpty() && token.getText().equals(m.name);
-                        if (m.eligible) m.binary = binaryKey(fn, decl);
+                        if (m.eligible || decl.getParent() instanceof KtClassBody) m.binary = binaryKey(fn, decl);
                     }
                 } else if (elem instanceof FirProperty prop && psi(prop.getSource()) instanceof KtProperty decl) {
                     variable(index, decl, (decl.isLocal() || decl.hasModifier(KtTokens.PRIVATE_KEYWORD)) &&
                             !decl.hasDelegate() && !prop.getStatus().isOverride() && prop.getAnnotations().isEmpty());
+                    constant(index,prop,decl);
                 } else if (elem instanceof FirValueParameter param && psi(param.getSource()) instanceof KtParameter decl
                         && param.getContainingDeclarationSymbol() instanceof FirNamedFunctionSymbol fn) {
                     var owner = fn.getFir();
@@ -271,6 +408,12 @@ public final class ImpulseKotlin {
                 } else if (elem instanceof FirResolvedNamedReference ref) {
                     var symbol = ref.getResolvedSymbol();
                     var target = psi(symbol.getSource());
+                    if (symbol instanceof FirValueParameterSymbol parameter &&
+                            target instanceof KtParameter value && !value.hasValOrVar() &&
+                            psi(ref.getSource()) instanceof KtNameReferenceExpression name &&
+                            name.getParent() instanceof KtValueArgument &&
+                            extractType(parameter.getResolvedReturnType()) == 1)
+                        integerArguments.add(name);
                     if ((symbol instanceof FirNamedFunctionSymbol && target instanceof KtNamedFunction) ||
                         (symbol instanceof FirValueParameterSymbol && target instanceof KtParameter) ||
                         (symbol instanceof FirPropertySymbol && target instanceof KtProperty))
@@ -298,7 +441,8 @@ public final class ImpulseKotlin {
 
     // Calling with named arguments lets Kotlin keep the original left-to-right
     // evaluation sequence after a reorder. Removal needs stronger proof.
-    private static boolean harmless(KtExpression expr) {
+    private boolean harmless(KtExpression expr) {
+        if (integerArguments.contains(expr)) return true;
         if (expr instanceof KtConstantExpression) return true;
         if (expr instanceof KtStringTemplateExpression str) return !str.hasInterpolation();
         return expr instanceof KtPrefixExpression unary && unary.getBaseExpression() instanceof KtConstantExpression &&
@@ -317,8 +461,12 @@ public final class ImpulseKotlin {
                 .append(',').append(list.getRightParenthesis().getTextOffset());
         for (var value : values) {
             var symbol = symbols.get(value);
-            if (symbol == null || symbol.declaration == null || !symbol.eligible || !symbol.complete ||
+            if (symbol == null || symbol.declaration == null || !symbol.complete ||
                     value.hasDefaultValue() || value.isVarArg() || value.isContextParameter()) return null;
+            // An override's parameter cannot be renamed independently. Its
+            // position can still change in a checked, whole-family edit.
+            if (!symbol.eligible && (!m.familyCandidate || !value.getAnnotationEntries().isEmpty() ||
+                    value.getNameIdentifier() == null || !value.getNameIdentifier().getText().equals(symbol.name))) return null;
             var range = value.getTextRange();
             params.append(",[").append(range.getStartOffset()).append(',').append(range.getEndOffset())
                     .append(',').append(symbol.declaration.offset).append(symbol.read ? ",1]" : ",0]");
@@ -377,10 +525,15 @@ public final class ImpulseKotlin {
         StringJoiner signatures = new StringJoiner(",", "[", "]");
         StringJoiner bodies = new StringJoiner(",", "[", "]");
         StringJoiner exports = new StringJoiner(",", "[", "]");
+        StringJoiner members = new StringJoiner(",", "[", "]");
         for (var m : symbols.values()) {
             if (m.declaration == null || !m.complete) continue;
             addImports(m, overloads.getOrDefault(m.qualified, 0) > 1);
             boolean type = m.declarationPsi instanceof KtClass;
+            if (!javaFiles.isEmpty() && (type || m.binary != null)) {
+                String key = type ? Base64.getEncoder().encodeToString(m.qualified.getBytes(StandardCharsets.UTF_8)) : m.binary;
+                members.add("[\"" + key + "\"," + m.declaration.json(false) + "]");
+            }
             int flag = type ? (m.eligible ? 4 : 5) : m.variable ? (m.eligible ? 2 : 3) : (m.eligible ? 1 : 0);
             StringJoiner sites = new StringJoiner(",", "[" + flag + ",", "]");
             sites.add(m.declaration.json(false));
@@ -392,12 +545,21 @@ public final class ImpulseKotlin {
                 int attributes = (d.getParent() instanceof KtFile ? 1 : 0)
                         | (d.hasModifier(KtTokens.PRIVATE_KEYWORD) ? 2 : 0)
                         | (d.hasModifier(KtTokens.PUBLIC_KEYWORD) ? 4 : 0)
-                        | (d instanceof KtNamedFunction fn && fn.isLocal() ? 8 : 0);
+                        | (d instanceof KtNamedFunction fn && fn.isLocal() ? 8 : 0)
+                        | (d.hasModifier(KtTokens.ABSTRACT_KEYWORD) || d.hasModifier(KtTokens.SEALED_KEYWORD)
+                                || d instanceof KtClass cls && cls.isInterface() ? 32 : 0);
+                if ((attributes & 3) == 3 && d instanceof KtNamedFunction fn) {
+                    var resolved = functions.get(fn);
+                    if (resolved != null && extractType(resolved.getSymbol().getResolvedReturnType()) == 1 &&
+                            resolved.getValueParameters().stream()
+                                    .allMatch(p -> extractType(p.getSymbol().getResolvedReturnType()) == 1))
+                        attributes |= 64;
+                }
                 bodies.add("[" + m.declaration.file + "," + m.declaration.offset + "," + range.getStartOffset()
                         + "," + range.getEndOffset() + "," + attributes + "]");
             }
-            if (m.eligible && !m.variable) {
-                if (m.binary != null) exports.add("[\"" + m.binary + "\"," + m.declaration.json(false) + "]");
+            if ((m.eligible || m.familyCandidate) && !m.variable) {
+                if (m.eligible && m.binary != null) exports.add("[\"" + m.binary + "\"," + m.declaration.json(false) + "]");
                 String plan = signature(m);
                 if (plan != null) signatures.add(plan);
             }
@@ -413,10 +575,13 @@ public final class ImpulseKotlin {
                 foreign.add("[" + m.declaration.json(false) + "," + (m.eligible && m.complete ? 1 : 0)
                         + "," + sites + "," + (calls == null ? "null" : "[" + String.join(",", calls) + "]") + "]");
             }
-            interop = ",\"interop\":{\"version\":1,\"foreign\":" + foreign + ",\"exports\":" + exports + "}";
+            interop = ",\"interop\":{\"version\":1,\"foreign\":" + foreign + ",\"exports\":" + exports
+                    + ",\"parents\":" + foreignParents + ",\"members\":" + members + "}";
         }
-        return "{\"methods\":" + rows + selectedTypes() + ",\"movable\":" + movable + ",\"bodies\":" + bodies + ",\"signatures\":" +
-                (rows.length() + bodies.length() + signatures.length() + interop.length() < 8 * 1024 * 1024 - 96 ? signatures : "[]") + interop + "}";
+        String locals=",\"constants\":" + constants + ",\"hierarchy\":" + hierarchy +
+                ",\"overrides\":" + overrides + ",\"contracts\":" + contracts;
+        return "{\"methods\":" + rows + selectedTypes() + locals + ",\"movable\":" + movable + ",\"bodies\":" + bodies + ",\"signatures\":" +
+                (rows.length() + bodies.length() + locals.length() + signatures.length() + interop.length() < 8 * 1024 * 1024 - 96 ? signatures : "[]") + interop + "}";
     }
 
     private static String decode(String line) {
@@ -469,6 +634,7 @@ public final class ImpulseKotlin {
                 session = module.getSession();
                 if (!javaFiles.isEmpty()) mapper = new FirJvmTypeMapper(module.getSession());
                 for (var file : module.getFir()) { scan(file); ++parsed; }
+                relationships(module.getScopeSession());
             }
             if (parsed != files.size()) throw new IOException("Kotlin did not analyze every source.");
             Files.writeString(output, result(), StandardOpenOption.CREATE_NEW);

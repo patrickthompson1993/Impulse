@@ -129,6 +129,7 @@ async function refactorCommand(kind){
 async function symbolAction(id){
   if(isJvm(activePath()))return jvm.symbol(id)
   const pane=S.active,doc=pane?.doc
+  if(pluginLanguages.get(doc?.path))return pluginLanguages.symbol(doc,pane.range().start,id)
   if(!doc||!isSource(doc.path))return notify('Select a name in a Cradle file.')
   const {start}=pane.range(),word=getWord(doc.source,start)
   if(S.pending||!S.context)await checkProject()

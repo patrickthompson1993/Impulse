@@ -8,7 +8,7 @@ const plugins=(()=>{
   // can arrive after an explicit inspection of the exact same revision.
   let attached=null
   const gate=(condition,message)=>{if(!condition)throw Error(message)}
-  const langOf=doc=>cr('projects.kind',doc.path)
+  const langOf=doc=>pluginLanguages.get(doc.path)?.name||cr('projects.kind',doc.path)
   const titleOf=item=>item.manifest?.name||item.id
   const healthy=item=>item.enabled&&!item.error
   const applicable=(item,language)=>healthy(item)&&cr('plugins.matches',item.manifest.language,language)
@@ -92,7 +92,8 @@ const plugins=(()=>{
       }
     })).then(groups=>groups.flat())
   }
-  function publish(){
+  function publish(next=pluginLanguages.plan(installed.values())){
+    const languageChanged=pluginLanguages.install(next)
     revision++;actions.clear();templateLists.clear()
     commandList=commandList.filter(a=>!a.id.startsWith('plugin.'))
     for(const item of installed.values()){
@@ -107,6 +108,10 @@ const plugins=(()=>{
     if(!windows.has(selected))selected=Array.from(windows.keys()).pop()||''
     if(S.layout?.bottom==='pluginView')renderDock(true)
     clearAssist();invalidate()
+    if(languageChanged&&current()){
+      for(const pane of S.panes)pane.refresh()
+      if(S.layout.side==='outline')renderSide(true)
+    }
     if(current())schedule()
   }
   function catalog(lang,existing){
@@ -142,12 +147,13 @@ const plugins=(()=>{
   function commit(next){
     gate(storageStamp===JSON.stringify(storage.get(key,[])),'Your plugins changed in another window. Reopen the manager.')
     gate(next.size<=pluginSDK.max,'Remove a plugin before installing another. This build holds 16 local plugins.')
+    const languages=pluginLanguages.plan(next.values())
     const data=[...next.values()].map(({id,source,enabled,previous})=>({id,source,enabled,previous}))
     gate(storage.set(key,data),'Could not save plugins. Check local storage space or permissions.')
     storageStamp=JSON.stringify(data)
     installed.clear()
     for(const [id,item] of next)installed.set(id,item)
-    publish()
+    publish(languages)
   }
   async function restore(){
     const saved=storage.get(key,[])
@@ -160,6 +166,7 @@ const plugins=(()=>{
       try{
         const checked=await validate(source)
         gate(checked.id===id,'The plugin identity has changed.')
+        if(checked.syntax)pluginLanguages.plan([...installed.values(),checked])
         installed.set(id,{...checked,previous})
       }catch(error){installed.set(id,{id,source,previous,enabled:false,error:errorText(error)})}
     }
@@ -416,6 +423,7 @@ const plugins=(()=>{
     if(item.checks)add('bulb','Inspects the current file or an explicit set of files on request. Live checks are opt-in for this session.')
     if(item.completes)add('list','With session permission, reads the typed prefix, up to 512 characters before it on this line and the expected type')
     if(item.hovers)add('eye','With session permission, reads the word under your pointer')
+    if(item.syntax)add('code','Colors '+item.extensions.map(e=>'.'+e).join(', ')+' files and adds completions and file structure. The syntax table receives no source text.')
     if(item.snippets.length)add('list','Adds static completions with editable fields')
     add('check','Runs locally without network, shell or filesystem access')
     return list
@@ -432,6 +440,7 @@ const plugins=(()=>{
     if(item.checks)table.append(row(icon('bulb'),'Inspect current file',grow(),code('inspect')))
     if(item.completes)table.append(row(icon('list'),'Suggest in context',grow(),code('complete')))
     if(item.hovers)table.append(row(icon('eye'),'Show quick documentation',grow(),code('hover')))
+    if(item.syntax)table.append(row(icon('code'),item.manifest.language+' highlighting and navigation',grow(),code('syntax')))
     for(const snippet of item.snippets)table.append(row(icon('list'),code(snippet.label),small(snippet.detail)))
     return table
   }
@@ -474,8 +483,18 @@ const plugins=(()=>{
     if(item.completes)buttons.append(button('Complete sample',()=>run(null,'complete'),'soft','list'))
     if(item.hovers)buttons.append(button('Hover sample',()=>run(null,'hover'),'soft','eye'))
     if(item.checks)buttons.append(button('Inspect sample',()=>run(null),'soft','bulb'))
+    if(item.syntax){
+      const spec=item.syntax
+      const name=spec.functions[0]||spec.classes[0]||spec.keywords[0]||spec.types[0]||spec.literals[0]
+      input.value=name+' relay(speed)'+(spec.comment?'  '+spec.comment+' Sample':'')
+      input.maxLength=8192
+      const show=()=>pluginLanguages.preview(item,input.value.slice(0,8192),output)
+      buttons.append(button('Highlight sample',show,'soft','code'))
+      show()
+    }
     if(!buttons.childElementCount)return box('plGroup',...item.snippets.map(t=>box('plGroup',code(t.label),el('pre','plResult',compileTemplate(t.body).text))))
-    input.oninput=()=>{trial++;output.textContent='Run a command to update the result.'}
+    input.oninput=()=>{trial++;if(item.syntax)pluginLanguages.preview(item,input.value.slice(0,8192),output)
+      else output.textContent='Run a command to update the result.'}
     return box('plGroup',small('Sample input'),input,buttons,small('Result'),output)
   }
   function tabs(entries,content){
@@ -675,7 +694,7 @@ const plugins=(()=>{
       const title=name==='JvmHints.cradle'?'JVM Hints':name.replace('.cradle','').replace(/([a-z])([A-Z])/g,'$1 $2')
       link(title,'Bundled example',()=>box('plGroup',
         box('plHero',box('plMark',icon('plugin')),box('plName',el('h2','',title),
-          small(name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':name==='MotionHints.cradle'?'Context-aware completion and hover':'Cradle templates and insertions'))),
+          small(name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':name==='MotionHints.cradle'?'Context-aware completion and hover':name.endsWith('Lens.cradle')?'Syntax, navigation and templates':'Cradle templates and insertions'))),
         box('plButtons',button('Review & install',()=>review(source),'primary','check'),
           button('Open as project',()=>create(source,name),'soft','pencil')),
         small('Plugin source'),box('plSource',highlighted(source,name))),name)

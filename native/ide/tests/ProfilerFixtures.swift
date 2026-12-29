@@ -559,6 +559,27 @@ enum ProfilerFixtures {
         }
         let overhead = ["systemSamples", "runnerSamples", "unknownSamples"].reduce(0) { $0 + (report[$1] as? Int ?? 0) }
         try require(samples == mapped + overhead && expressions > 0, "Missing native expression mapping.")
+        func clock(_ data: Payload, _ work: [Payload]) throws {
+            guard let marks = data["sampleMarks"] as? [[Int]], marks.count == data["samples"] as? Int,
+                  let span = data["sampleSpanNs"] as? Int, span >= 1_000_000_000 else {
+                throw IDEError("Missing timed native samples.")
+            }
+            var seen = [Int: Int](), last = 0
+            for mark in marks {
+                guard mark.count == 2, mark[0] >= last, mark[0] <= span, (-3..<work.count).contains(mark[1]) else {
+                    throw IDEError("Invalid point on diagnostic timeline.")
+                }
+                last = mark[0]
+                seen[mark[1], default: 0] += 1
+            }
+            for (id, item) in work.enumerated() {
+                try require(seen[id] == item["count"] as? Int, "Diagnostic timeline has a different sample count.")
+            }
+            for (row, name) in ["runnerSamples", "systemSamples", "unknownSamples"].enumerated() {
+                try require(seen[-1 - row, default: 0] == data[name] as? Int, "Missing external timeline entry.")
+            }
+        }
+        try clock(report, work)
         let json = try JSONSerialization.data(withJSONObject: report)
         let text = String(decoding: json, as: UTF8.self)
         try require(!text.contains(secret) && !text.contains("\"arguments\"") && !text.contains("\"offsets\"") &&
@@ -582,6 +603,7 @@ enum ProfilerFixtures {
               details.contains(where: { $0["path"] as? [String] == ["pulse", "velocity"] }) else {
             throw IDEError("Missing physical caller in native Cradle profile.")
         }
+        try clock(stack, details)
         try JSONSerialization.data(withJSONObject: stack).write(to: output.appendingPathComponent("native-stack.json"), options: .withoutOverwriting)
         try Data(workload.utf8).write(to: output.appendingPathComponent("native-stack.cradle"), options: .withoutOverwriting)
         print("✓ Physical caller in \(chains) native samples, inlined caller in \(report["inlineSamples"] as? Int ?? 0) lightweight samples")
@@ -592,6 +614,7 @@ enum ProfilerFixtures {
         let connected = try ticket().recordNative(bool, compiler: compiler)
         try require(connected["entry"] as? String == "client.invert" && (connected["samples"] as? Int ?? 0) > 0,
                     "Missing connected native export.")
+        try clock(connected, connected["work"] as? [Payload] ?? [])
         print("✓ Native privacy, input validation, cancellation and connected boolean export")
     }
 

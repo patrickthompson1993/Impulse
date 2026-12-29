@@ -19,6 +19,7 @@ const profiler=(()=>{
   ]
   const history=[]
   let next=1,pending=null,showing=null,duration=10,mode='auto',lastTarget=''
+  let pinned=null,nextPin=1
   const events=n=>count(n)+(n===1?' event':' events')
   const decimal=(n,d=1)=>Number(n.toFixed(d)).toLocaleString(undefined,{maximumFractionDigits:d})
   const pct=n=>n<0?'—':n>0&&n<.05?'<0.1%':n>99.95&&n<100?'>99.9%':decimal(n)+'%'
@@ -123,7 +124,7 @@ const profiler=(()=>{
   function unmount(){
     if(dialog.open&&dialog.classList.contains('prDialog'))closeDialog()
     pending?.dispose()
-    pending=null;showing=null;history.length=0;lastTarget='';next=1
+    pinned=null;pending=null;showing=null;history.length=0;lastTarget='';next=1
   }
   function open(){
     if(history.length)return view(history.find(item=>item.id===showing)||history[0])
@@ -477,7 +478,7 @@ const profiler=(()=>{
     if(!raw||![JFR,CRADLE,HEAP,HPROF].includes(raw.format))throw Error('The profiler did not return a supported recording.')
     const report={raw,generation,exit,imported,id:String(next++),time:new Date().toLocaleTimeString()}
     history.unshift(report)
-    if(history.length>6)history.pop()
+    if(history.length>6&&history.pop()===pinned?.report)clearHeat()
     if(!dialog.open||dialog.classList.contains('prDialog')){
       view(report)
     }else{
@@ -522,31 +523,94 @@ const profiler=(()=>{
         return {doc,path:symbol.path,start,end,line:doc.row(start)+1,rev:doc.rev,expression:!!span}
       }
     }
-    // Resolve only exact package + file matches. Never guess between sibling
-    // modules with identical names. Kotlin file facades append "Kt".
-    const files=new Map()
-    for(const doc of S.space.docs.values()){
-      if(!doc.loaded||!/\.(java|kt)$/.test(doc.path))continue
-      const pkg=/^\s*package\s+([\w$.]+)/m.exec(doc.source)?.[1]||''
-      const base=fileName(doc.path).replace(/\.(kt|java)$/,'')
-      const name=(pkg?pkg+'.':'')+base
-      for(const key of doc.path.endsWith('.kt')?[name,name+'Kt']:[name])
-        files.set(key,files.has(key)?null:doc)
+    // Resolve JVM binary names against the editor's declarations, including
+    // package-private types, nested classes and Kotlin file facades. Cached
+    // files can rule out a unique match, but cannot supply source text.
+    const files=new Map(),declarations=new Map()
+    const types=new Set(['class','record','interface','enum','object'])
+    let budget=256*1024
+    function bind(owner,doc){
+      if(!files.has(owner))files.set(owner,doc)
+      else if(files.get(owner)!==doc)files.set(owner,null)
     }
-    return (name,line)=>{
-      const doc=files.get(name.split('$')[0])
-      if(doc&&line==='type'){
-        const type=name.split('.').at(-1).split('$').at(-1)
-        if(!/^[a-zA-Z_]/.test(type))return null
-        const matches=[...doc.source.matchAll(/\b(?:class|record|interface|enum|object)\s+([\w$]+)/g)].filter(m=>m[1]===type)
-        if(matches.length!==1)return null
-        const end=matches[0].index+matches[0][0].length,start=end-type.length
+    for(const doc of S.space.docs.values()){
+      if(!/\.(java|kt)$/.test(doc.path))continue
+      let symbols=jvm.symbols(doc.path)
+      // Opening an offline report can precede the first workspace scan.
+      // Never start a workspace-sized synchronous reindex from this view.
+      if(!symbols.length&&doc.loaded&&doc.source.length<=budget){
+        budget-=doc.source.length
+        symbols=jvmIndex.index(doc).symbols
+      }
+      for(const symbol of symbols){
+        if(symbol.kind==='method'&&symbol.receiver)bind(symbol.receiver,doc)
+        if(!types.has(symbol.kind))continue
+        bind(symbol.name,doc)
+        declarations.set(symbol.name,declarations.has(symbol.name)?null:symbol)
+      }
+    }
+    const matches=new Map()
+    const lookup=(name,line)=>{
+      // A lambda or anonymous class can have only an enclosing declaration.
+      const doc=files.get(files.has(name)?name:name.split('$')[0])
+      if(!doc?.loaded){
+        if(doc?.diskStamp&&(line>0||line==='type'&&declarations.has(name))&&!matches.has(doc.path))
+          matches.set(doc.path,{doc,stamp:doc.diskStamp,size:doc.size})
+        return null
+      }
+      if(line==='type'){
+        const symbol=declarations.get(name)
+        if(!symbol||symbol.path!==doc.path)return null
+        const start=symbol.start,end=start+symbol.word.length
+        if(doc.source.slice(start,end)!==symbol.word)return null
         return {doc,path:doc.path,start,end,line:doc.row(start)+1,rev:doc.rev}
       }
-      if(!doc||line==='type'||line<=0||line>doc.starts.length)return null
+      if(line<=0||line>doc.starts.length)return null
       const start=doc.range(line),end=doc.end(line-1)
       return {doc,path:doc.path,start,end,line,rev:doc.rev}
     }
+    lookup.matches=matches
+    return lookup
+  }
+  // Opening an imported report never reads project files. The explicit load
+  // action only accepts unambiguous declarations already in this project's
+  // index. Report-provided strings never become filenames or disk requests.
+  function offerSources(notices,report,matches,ready){
+    notices.querySelector('.prLoadSources')?.remove()
+    if(!matches?.size||!jvm.ensureSources||stale(report))return
+    const space=S.space,generation=S.generation,active=current(),paths=[]
+    let remaining=4*1024*1024
+    for(const [path,{size}] of matches){
+      if(!Number.isSafeInteger(size)||size<0||size>remaining)continue
+      remaining-=size
+      paths.push(path)
+      if(paths.length>=64)break
+    }
+    const limit=count(paths.length)+(paths.length<matches.size?' of '+count(matches.size):'')
+    const label='Load matched sources · '+limit
+    const action=button(label,async()=>{
+      const unchanged=()=>space===S.space&&generation===S.generation&&current()===active&&history.includes(report)
+      const changed='Project changed. Reopen this recording to match sources.'
+      const valid=(path,loaded)=>{
+        const {doc,stamp,size}=matches.get(path),today=space.docs.get(path)
+        return today?.diskStamp===stamp&&today.size===size&&(loaded?today.loaded&&!today.dirty:today===doc)
+      }
+      action.disabled=true
+      action.textContent='Matching sources…'
+      try{
+        if(!unchanged()||!paths.every(path=>valid(path,false)))throw Error(changed)
+        await jvm.ensureSources(paths)
+        if(!action.isConnected)return
+        if(!unchanged()||!paths.every(path=>valid(path,true)))throw Error(changed)
+        ready()
+      }catch(error){
+        if(action.isConnected)action.replaceWith(msg(errorText(error),'warning'))
+      }
+    },'textBtn prLoadSources')
+    action.disabled=!paths.length
+    action.title=paths.length?'Read up to 64 matching Java and Kotlin files (4 MiB listed) to enable project filters and source jumps.':
+      'Open files larger than 4 MiB directly in the editor.'
+    notices.append(action)
   }
   function objectName(name){
     if(!name?.startsWith('['))return name||'Unresolved type'
@@ -614,7 +678,8 @@ const profiler=(()=>{
     raw.bins.forEach((b,i)=>bins[buckets[i]]=b)
     const classes=raw.types.map(objectName)
     const allocations=[...new Set(raw.points.filter(p=>p[1]===2).map(p=>classes[p[4]]||'Unresolved type'))].sort()
-    return {raw,java,bins,buckets,lines,waits,transfers,unit,classes,allocations,memory:memoryOf(bins),
+    return {raw,java,bins,buckets,lines,waits,transfers,unit,classes,allocations,memory:memoryOf(bins),matches:lookup.matches,
+      hasProject:lines.some(frame=>frame.loc),
       threads:[...new Set([...raw.points.map(point=>point[2]),...waits.map(w=>w.thread),...transfers.map(x=>x.thread)])].sort((a,b)=>a-b),
       paths:raw.stacks.map(stack=>stack.map(id=>lines[id]).reverse())}
   }
@@ -701,6 +766,8 @@ const profiler=(()=>{
   // Retain the descriptor to distinguish overloads. JFR's negative line
   // numbers and zero represent unknown positions, never actual source lines.
   const lineKey=(frame,line)=>frame.key+'#'+line
+  const projectKey=frame=>frame.methodKey?frame.key:lineKey(frame,frame.line)
+  const projectLabel=frame=>frame.methodKey?frame.name:frame.name+(frame.line>0?':'+frame.line:' · no line')
   function pathsPerLine(source){
     if(!source.pathsPerLine){
       const mapped=source.lines.map(frame=>({...frame,methodKey:frame.key,
@@ -709,12 +776,13 @@ const profiler=(()=>{
     }
     return source.pathsPerLine
   }
-  function aggregate(source,state,withTree=false){
+  function aggregate(source,state,withTree=false,visit=null){
     const {java,raw}=source
     const {metric,thread,start,end,reverse,scope}=state
     const kind=metric==='java'?0:metric==='native'?1:2
     const rows=new Map(),root={total:0,children:new Map(),depth:0}
-    const shape={rows,root,events:0,series:java?source.bins.map(()=>0):raw.series}
+    const project=java&&state.view==='project'
+    const shape={rows,root,events:0,mapped:0,series:java?source.bins.map(()=>0):raw.series}
     let branchCount=0
     const increment=(map,key,value)=>map.set(key,(map.get(key)||0)+value)
     // Match the method descriptor as well as its owner and name. Recursive
@@ -725,11 +793,38 @@ const profiler=(()=>{
       path.findLastIndex(frame=>frame.key===scope.key)
     const paths=state.byLine?pathsPerLine(source):source.paths
     const through=java&&scope?paths.map(path=>pivot(path)>=0):null
+    // Attribute a stack once, to its deepest resolvable source line. A
+    // library leaf is still measured there, never counted as project self.
+    function attribute(path,weight,events){
+      const at=path.findLastIndex(frame=>frame.loc)
+      if(at===-1)return
+      const frame=path[at],key=projectKey(frame)
+      shape.mapped+=weight
+      let row=rows.get(key)
+      if(!row){
+        row={...frame,key,name:projectLabel(frame),own:0,total:0,count:0,atLine:0,below:0,
+          sites:new Map(),leaves:new Map(),callers:new Map(),callees:new Map()}
+        rows.set(key,row)
+      }
+      row.own+=weight;row.total+=weight;row.count+=events
+      row.sites.set(row.loc,row.total)
+      if(at===path.length-1){row.atLine+=weight;return}
+      row.below+=weight
+      const leaf=path.at(-1),end=projectKey(leaf)
+      let branch=row.leaves.get(end)
+      if(!branch){
+        branch={key:end,name:projectLabel(leaf),descriptor:leaf.descriptor,weight:0}
+        row.leaves.set(end,branch)
+      }
+      branch.weight+=weight
+    }
     function accept(path,weight,events){
       const origin=pivot(path)
       if(!path.length||origin<0)return
       root.total+=weight
       shape.events+=events
+      if(visit){visit(path,weight,events);return}
+      if(project){attribute(path,weight,events);return}
       const seen=new Set(),countLines=java&&!state.byLine&&metric!=='types'
       const seenLines=countLines?new Set():null
       let parent=withTree?root:null,caller=null
@@ -875,6 +970,95 @@ const profiler=(()=>{
     return a!==b&&a.raw.entry===b.raw.entry&&a.raw.format===b.raw.format&&
       a.raw.route===b.raw.route&&a.raw.data===b.raw.data
   }
+  // A JFR sample, a histogram entry and a dominator carry different units.
+  // Only their class names are comparable. Index reports lazily and let
+  // eviction from the six-item recording history also retire each index.
+  const classesByReport=new WeakMap()
+  function classIndex(raw){
+    if(classesByReport.has(raw))return classesByReport.get(raw)
+    const index=new Map()
+    if(raw.format===JFR){
+      const types=raw.types.map(objectName)
+      for(const [,kind,,,type,n,weight] of raw.points){
+        if(kind!==2||type<0)continue
+        const key=types[type]
+        if(!index.has(key))index.set(key,{samples:0,estimated:0})
+        const record=index.get(key)
+        record.samples+=n;record.estimated+=weight
+      }
+    }else if(raw.format===HEAP){
+      for(const [name,total,shallow] of raw.classes)index.set(objectName(name),{total,shallow})
+    }else if(raw.format===HPROF){
+      for(const [type,objects,live,payload,retained,covered] of raw.classes)index.set(raw.labels[type],{objects,live,payload,retained,covered})
+    }
+    classesByReport.set(raw,index)
+    return index
+  }
+  function relatedClasses(drawer,report,name){
+    if(!name||name==='Unresolved type'||name.startsWith('class ')||/^unresolved(?:\[\])*$/.test(name))return
+    const section=box('prLinks prRelated',small('Matching class in other recordings'),code(name))
+    let linked=false
+    for(const [format,label,action] of [
+      [JFR,'Allocation recording','View allocation sites'],
+      [HEAP,'Histogram recording','View heap counts'],
+      [HPROF,'Dominator recording','View retained objects']
+    ]){
+      if(report.raw.format===format)continue
+      const peers=history.filter(item=>item.raw.format===format&&classIndex(item.raw).has(name))
+      if(!peers.length)continue
+      linked=true
+      peers.sort((a,b)=>Number(b.raw.entry===report.raw.entry)-Number(a.raw.entry===report.raw.entry))
+      let peer=peers[0]
+      const pretty=item=>'#'+item.id+' · '+item.raw.entry+' · '+item.time
+      const summary=msg('')
+      function select(id){
+        peer=peers.find(item=>item.id===id)
+        const row=classIndex(peer.raw).get(name)
+        summary.textContent=format===JFR?events(row.samples)+' · '+bytes(row.estimated)+' estimated allocation':
+          format===HEAP?count(row.total)+' objects · '+bytes(row.shallow)+' shallow':
+          count(row.live)+' reachable · '+bytes(row.retained)+' retained payload'
+      }
+      const picker=peers.length>1?dropdown(label,peers.map(item=>[item.id,pretty(item)]),peer.id,select):small(pretty(peer))
+      select(peer.id)
+      section.append(box('prMatch',picker,summary,button(action,()=>view(peer,name),'soft','forward')))
+    }
+    if(linked)drawer.append(section,msg('Names can match across JVMs and class loaders. Confirm the workload. Individual objects cannot be matched.'))
+  }
+  function snapshotHistory(list,report,baseline,name,initial,onCompare){
+    const peers=history.filter(item=>item===report||compatible(report,item)).reverse()
+    if(peers.length<2)return
+    const labels=report.raw.format===HEAP?{shallow:'Shallow size',total:'Objects'}:
+      {retained:'Retained payload',payload:'Own payload',objects:'Instances',live:'Reachable',covered:'Covered objects'}
+    const measure=dropdown('Snapshot measure',Object.entries(labels),initial,render)
+    const rows=box('prSnapshotRows')
+    list.append(box('prSnapshotChart',box('row',el('strong','','Class history'),grow(),measure),
+      msg('Opened order · choose a row as the baseline. Confirm these snapshots cover the same workload.'),rows))
+    render()
+    function render(){
+      const metric=measure.value
+      const unit=['shallow','retained','payload'].includes(metric)?bytes:count
+      const samples=peers.map(item=>classIndex(item.raw).get(name)?.[metric]||0)
+      const bars=cr('profiler.snapshotBars',samples,samples[peers.indexOf(report)])
+      rows.replaceChildren()
+      for(const [i,peer] of peers.entries()){
+        const current=peer===report,prior=peer.raw===baseline,exists=classIndex(peer.raw).has(name)
+        const {width,change}=bars[i]
+        const meter=span('prMeter')
+        meter.style.width=width+'%'
+        const status=current?'Current':prior?'Baseline':'Compare'
+        const node=button('',()=>onCompare(prior?null:peer,metric),'prSnapshotLine')
+        node.disabled=current
+        node.setAttribute('aria-pressed',String(prior))
+        node.setAttribute('aria-label',current?'Current snapshot #'+peer.id:prior?'Clear baseline #'+peer.id:'Use snapshot #'+peer.id+' as baseline')
+        const amount=unit(samples[i])
+        node.title=labels[metric]+' · '+count(samples[i])+(unit===bytes?' B':'')+' · '+
+          (change>0?'+':change<0?'−':'')+unit(Math.abs(change))+' vs current'
+        node.append(span('','#'+peer.id),small(peer.time),box('prSnapshotBar',meter),
+          span('',exists?amount:'Absent'),small(status))
+        rows.append(node)
+      }
+    }
+  }
   const optionsFor=source=>source.java?
     [['java','Java stacks'],['native','Native stacks'],['alloc','Allocation sites'],['types','Object types'],
       ['activity','Thread activity'],...(source.raw.waits?[['wait','Threads & locks']]:[]),
@@ -888,7 +1072,7 @@ const profiler=(()=>{
     }
     for(const row of current.rows.values())add(row,baseline?.rows.get(row.key)?.own||0)
     if(baseline)for(const row of baseline.rows.values())if(!current.rows.has(row.key))
-      add({...row,total:0,own:0,count:0,sites:new Map(),callers:new Map(),callees:new Map(),loc:null},row.own,true)
+      add({...row,total:0,own:0,count:0,atLine:0,below:0,sites:new Map(),callers:new Map(),callees:new Map(),loc:null},row.own,true)
     const signatures=new Map(),overloads=new Set()
     for(const row of entries)if(row.descriptor){
       if(!signatures.has(row.name))signatures.set(row.name,row.descriptor)
@@ -905,13 +1089,106 @@ const profiler=(()=>{
     closeDialog()
     await navigate({path:loc.path,start:loc.start,end:loc.end,line:loc.line})
   }
-  function recordingToolbar(report,onCompare){
+  function refreshHeat(){
+    for(const pane of S.panes)pane.refresh()
+  }
+  function clearHeat(){
+    if(!pinned)return
+    pinned=null
+    queueMicrotask(refreshHeat)
+  }
+  // Paint never walks a profile. The optional lookup goes directly to the
+  // visible document, and gutter buttons are built only for recycled rows.
+  function lineMarks(doc){
+    if(!pinned)return null
+    const page=pinned.pages.get(doc)
+    if(S.generation!==pinned.generation||page&&doc.rev!==page.rev){
+      clearHeat()
+      return null
+    }
+    return page
+  }
+  function openLine(doc,line){
+    const mark=lineMarks(doc)?.marks.get(line)
+    if(!mark)return
+    view(pinned.report,'',null,{...pinned.range,selected:mark.key})
+  }
+  function heatCell(doc,line){
+    const mark=lineMarks(doc)?.marks.get(line)
+    if(!mark)return span('prHeatSpace')
+    const {total,format,label,report,attributed}=pinned
+    const ratio=share(mark.total,total)
+    const amount=ratio<1?'<1%':ratio>=99.5&&ratio<100?'>99%':Math.round(ratio)+'%'
+    const node=button(amount,()=>openLine(doc,line),'prLineHeat')
+    node.style.setProperty('--pr-share',bounded(ratio,0,100)+'%')
+    node.style.setProperty('--pr-heat',ratio>=50?'var(--gold)':ratio>=10?'var(--accent)':'var(--blue)')
+    node.setAttribute('aria-label','Open profiler at line '+line+' · '+pct(ratio)+(attributed?' attributed':' inclusive'))
+    node.title='Recording #'+report.id+' · '+label+' · line '+line+
+      (attributed?'\nAttributed ':'\nInclusive ')+format(mark.total)+' of '+format(total)+' ('+pct(ratio)+') · self '+format(mark.own)+
+      (attributed?' · in callees '+format(mark.total-mark.own):'')+
+      (mark.multiple?'\nMultiple sites on this line. Opens the busiest site.':'')+
+      (report.imported||report.raw.origin==='attached'?'\nCheck the source matches this recording.':'')+
+      (attributed?'\nOpen project code':'\nOpen hotspots')+' · right-click to remove heatmap'
+    node.oncontextmenu=e=>{e.preventDefault();clearHeat()}
+    return node
+  }
+  function pinHeat(report,source,state,format,loc){
+    if(stale(report)||loc.doc.rev!==loc.rev||S.space.docs.get(loc.path)!==loc.doc){
+      notify('Record the current source before showing a heatmap.','bad')
+      return
+    }
+    const {raw,java}=source,attributed=state.view==='project'
+    const {start,end,metric,thread,waitKind,ioKind,ioMeasure,object,scope,leaf,byLine}=state
+    const range={start,end,metric,thread,waitKind,ioKind,ioMeasure,object,scope,leaf,
+      byLine:byLine||java&&!scope,view:attributed?'project':'hot',sort:raw.data||attributed?'own':'total'}
+    const label={
+      java:'Java samples',native:'Native samples',alloc:'Estimated allocation',wait:'Thread wait',
+      io:ioTitles[ioMeasure],cpu:'CPU samples by function',sites:'CPU samples by expression',
+      calls:'Trace calls',ops:raw.data?'Trace hits':'Trace operations'
+    }[metric]
+    const pages=new Map(),id=nextPin++
+    // Do not add up method totals. Nested expressions, inlined methods and
+    // recursive calls can visit one source line repeatedly in a single stack.
+    // Charge each line once and remember the heaviest innermost site on it.
+    const {root}=aggregate(source,range,false,(path,weight)=>{
+      if(!weight)return
+      const seen=new Set()
+      for(let i=path.length-1;i>=0;i--){
+        const {loc}=path[i],key=attributed?projectKey(path[i]):path[i].key
+        if(!loc||loc.doc.rev!==loc.rev||S.space.docs.get(loc.path)!==loc.doc)continue
+        const {doc,line,rev}=loc
+        if(!pages.has(doc))pages.set(doc,{id,rev,width:46,marks:new Map(),cell:no=>heatCell(doc,no)})
+        const {marks}=pages.get(doc)
+        if(!marks.has(line))marks.set(line,{total:0,own:0,sites:new Map()})
+        const mark=marks.get(line)
+        if(seen.has(mark))continue
+        seen.add(mark)
+        mark.total+=weight
+        if(i===path.length-1)mark.own+=weight
+        mark.sites.set(key,(mark.sites.get(key)||0)+weight)
+        if(attributed)break
+      }
+    })
+    if(!pages.size){
+      notify('No measured work maps to the current source.','bad')
+      return
+    }
+    for(const {marks} of pages.values())for(const mark of marks.values()){
+      for(const [key,n] of mark.sites)if(!mark.key||n>mark.sites.get(mark.key))mark.key=key
+      mark.multiple=mark.sites.size>1
+      delete mark.sites
+    }
+    pinned={report,range,pages,label,format,total:root.total,generation:S.generation,attributed}
+    refreshHeat()
+    return goTo(report,loc)
+  }
+  function recordingToolbar(report,onCompare,priorReport){
     const {raw}=report
     const peers=history.filter(item=>compatible(report,item))
     const pretty=item=>'#'+item.id+' · '+item.raw.entry+' · '+route(item.raw)+' · '+item.time+(item.imported?' · file':'')
     const selected=dropdown('Recording',history.map(item=>[item.id,pretty(item)]),report.id,
       key=>view(history.find(item=>item.id===key)))
-    const compare=dropdown('Compare recording',[['','No comparison'],...peers.map(item=>[item.id,pretty(item)])],'',key=>{
+    const compare=dropdown('Compare recording',[['','No comparison'],...peers.map(item=>[item.id,pretty(item)])],priorReport?.id||'',key=>{
       onCompare(peers.find(item=>item.id===key))
     })
     compare.disabled=!peers.length
@@ -921,17 +1198,26 @@ const profiler=(()=>{
       return saveFile('impulse-profile-'+report.id+'.json',text,'application/json')
     })
     const remove=ib('Remove recording','trash',()=>{
+      if(pinned?.report===report)clearHeat()
       history.splice(history.indexOf(report),1)
       if(history.length)view(history[0])
       else setup()
     })
-    return box('prToolbar',selected,icon('compare'),compare,grow(),importButton(),download,remove,button('New recording',setup,'primary','play'))
+    const clear=ib('Remove editor heatmap','pulse',()=>{clearHeat();clear.remove()},'prClearHeat')
+    if(pinned)clear.title='Remove editor heatmap · #'+pinned.report.id+' · '+pinned.label
+    return box('prToolbar',selected,icon('compare'),compare,grow(),pinned&&clear,importButton(),download,remove,button('New recording',setup,'primary','play'))
+  }
+
+  function swapSnapshots(current,baseline,name){
+    const other=history.find(item=>item.raw===baseline)
+    return button('Swap snapshots',()=>view(other,name,current),'textBtn','compare')
   }
 
   // The dump reader emits a ranked subset of a fully analyzed dominator tree.
   // Object numbers are local to one report. Only class totals are comparable.
-  function retainedView(report){
-    const {raw}=report,{nodes,labels}=raw,lookup=sourceLookup(report)
+  function retainedView(report,findType,priorReport){
+    const {raw}=report,{nodes,labels}=raw
+    let lookup=sourceLookup(report)
     const roles=['Unknown root','JNI global','JNI local','Java stack','Native stack','System class','Thread block',
       'Monitor','Thread','Superclass','Class loader','Signers','Protection domain','Constant','Static field',
       'Instance field','Array element','Runtime class','Defined class']
@@ -952,12 +1238,15 @@ const profiler=(()=>{
     }
     for(const list of owners.values())list.sort((a,b)=>nodes[b][2]-nodes[a][2]||nodes[b][3]-nodes[a][3])
     const complete=raw.classes.length===raw.typeCount
-    let baseline=null,classes=false,order='retained',descending=true,rows=[],rankable=[],queryTask,selected='',navigation=[]
-    const toolbar=recordingToolbar(report,peer=>{
-      baseline=peer?.raw
-      switchMode(true)
-    })
+    let baseline=priorReport?.raw,classes=false,order='retained',descending=true,rows=[],rankable=[],queryTask,selected=findType,navigation=[]
+    const toolbar=recordingToolbar(report,chooseBaseline,priorReport)
     const comparison=toolbar.querySelector('select[aria-label="Compare recording"]')
+    function chooseBaseline(peer){
+      baseline=peer?.raw
+      comparison.value=peer?.id||''
+      group.value='all'
+      switchMode(true)
+    }
     if(comparison)comparison.title=complete?'Compare class retention in two complete dumps with the same ID width.':'Comparison needs every class from both dumps.'
     const notices=box('prNotices',tag('HPROF'),msg('Retained payload includes dominated objects. JVM headers, alignment and compressed references can change actual sizes.'))
     const metadata=el('details','prDumpBounds',el('summary','','Graph details'),
@@ -973,7 +1262,19 @@ const profiler=(()=>{
     const objectsTab=button('Dominators',()=>switchMode(false),'prTab')
     const classesTab=button('Classes',()=>switchMode(true),'prTab')
     const local=field('Project only','','','checkbox')
-    const search=field('Filter retained objects','','Filter by class or #row','search')
+    const exact=field('Exact class name','','','checkbox')
+    exact.checked=!!findType
+    exact.onchange=render
+    const measures={retained:'Retained',payload:'Own',objects:'Instances',live:'Reachable',covered:'Covered'}
+    const measure=dropdown('Change measure',Object.entries(measures).map(([key,value])=>[key,'Δ '+value]),'retained',()=>{
+      order='change';descending=group.value!=='smaller';render()
+    })
+    const group=dropdown('Class change',[['all','All changes'],['larger','Increased'],['smaller','Decreased'],
+      ['new','Added classes'],['removed','Removed classes']],'all',()=>{
+      order='change';descending=!['smaller','removed'].includes(group.value);render()
+    })
+    const changes=box('row prDeltaControls')
+    const search=field('Filter retained objects',findType,'Filter by class or #row','search')
     search.className='prQuery';search.maxLength=400
     local.onchange=render
     search.oninput=()=>{clearTimeout(queryTask);queryTask=setTimeout(render,90)}
@@ -981,8 +1282,8 @@ const profiler=(()=>{
       if(e.key==='Enter'){clearTimeout(queryTask);render();table.querySelector('.prItem')?.focus()}
       if(e.key==='Escape'&&search.value){e.preventDefault();search.value='';render()}
     }
-    const filters=box('prViewBar prHeapFilters',box('prTabs',objectsTab,classesTab),grow(),
-      el('label','row prCheck',local,'Project only'),search)
+    const filters=box('prViewBar prHeapFilters',box('prTabs',objectsTab,classesTab),grow(),changes,
+      el('label','row prCheck',local,'Project only'),el('label','row prCheck',exact,'Exact name'),search)
     const table=box('prResults prClasses prRetainers'),drawer=box('prInspect prRetainer')
     const main=box('prMain',box('prCenter',filters,table),drawer)
     const context=box('prContext')
@@ -990,13 +1291,19 @@ const profiler=(()=>{
     showing=report.id
     modal('Profiler  ·  '+route(raw),container,null,'prDialog prReport')
     finishDialog=()=>clearTimeout(queryTask)
-    switchMode(false)
+    switchMode(!!findType||!!baseline)
 
-    function switchMode(grouped){
+    function switchMode(grouped,preserve=false){
       classes=grouped
       if(!classes){
         baseline=null
         if(comparison)comparison.value=''
+      }
+      if(classes&&search.value.startsWith('#'))search.value=''
+      if(baseline)changes.replaceChildren(measure,group)
+      else{
+        measure.value='retained';group.value='all'
+        changes.replaceChildren()
       }
       objectsTab.setAttribute('aria-pressed',String(!grouped))
       classesTab.setAttribute('aria-pressed',String(grouped))
@@ -1010,25 +1317,30 @@ const profiler=(()=>{
       }
       stats.replaceChildren(tile('Reachable payload','livePayload',bytes,delta),tile('Total payload','payload',bytes,delta),
         tile('Reachable objects','reachable'),tile('All objects','objects'),tile('Class names','typeCount'))
-      const add=(name,payload,retained,covered,objects,prior,peak,live)=>{
-        rows.push({id:rows.length,name,payload,retained,covered,objects,prior,local:!!source(peak<0?name:nameOf(peak)),peak,live})
+      const add=(name,payload,retained,covered,objects,previous,peak,live)=>{
+        const [,priorCount=0,priorLive=0,priorPayload=0,prior=0,priorCovered=0]=previous||[]
+        rows.push({id:rows.length,name,payload,retained,covered,objects,live,priorCount,priorLive,priorPayload,prior,priorCovered,
+          local:!!source(peak<0?name:nameOf(peak)),peak})
       }
       rows=[]
       if(classes){
-        const prior=new Map(baseline?.classes.map(a=>[baseline.labels[a[0]],a[4]]))
+        const prior=new Map(baseline?.classes.map(a=>[baseline.labels[a[0]],a]))
         for(const [type,n,live,payload,retained,covered,peak] of raw.classes){
-          add(labels[type],payload,retained,covered,n,prior.get(labels[type])||0,peak,live)
+          add(labels[type],payload,retained,covered,n,prior.get(labels[type]),peak,live)
           prior.delete(labels[type])
         }
-        for(const [name,retained] of prior)add(name,0,0,0,0,retained,-1,0)
+        for(const [name,previous] of prior)add(name,0,0,0,0,previous,-1,0)
       }else{
         for(const id of raw.ranked){
           const [,payload,retained,covered]=nodes[id]
-          add(display(id),payload,retained,covered,1,0,id,1)
+          add(display(id),payload,retained,covered,1,null,id,1)
         }
       }
-      rankable=rows.map(({peak,live,...item})=>item)
-      order=baseline?'change':'retained';descending=true;selected=''
+      rankable=rows.map(({peak,...item})=>item)
+      if(!preserve){order=baseline?'change':'retained';descending=true}
+      offerSources(notices,report,lookup.matches,()=>{
+        lookup=sourceLookup(report);locations.clear();switchMode(classes,true)
+      })
       render()
     }
     function fact(label,value,hint=''){
@@ -1043,6 +1355,8 @@ const profiler=(()=>{
     function inspect(item){
       navigation.push(item)
       if(navigation.length>64)navigation.shift()
+      table.querySelector('.prInstanceEntry[aria-pressed="true"]')?.setAttribute('aria-pressed','false')
+      if(typeof item==='number')table.querySelector('.prInstanceEntry[data-object="'+item+'"]')?.setAttribute('aria-pressed','true')
       drawer.replaceChildren()
       if(navigation.length>1)drawer.append(button('‹  Back to previous selection',()=>{
         navigation.pop()
@@ -1064,10 +1378,37 @@ const profiler=(()=>{
         box('prFacts',fact('Retained',bytes(row.retained),pct(share(row.retained,raw.livePayload))),
           fact('Covered objects',count(row.covered)),fact('Own payload',bytes(row.payload)),
           fact('Reachable',count(row.live),'of '+count(row.objects))))
-      if(baseline)drawer.append(msg('Retained change '+delta(row.retained-row.prior)+' · baseline '+bytes(row.prior),'prComparison'))
+      if(baseline){
+        const verdict=!row.priorCount?'Added class':!row.objects?'Removed class':'Class comparison'
+        const values=el('table','prSnapshotDiff')
+        values.setAttribute('aria-label','Class comparison')
+        const head=el('tr','',...['Metric','Before','After','Change'].map(label=>el('th','',label)))
+        const body=el('tbody')
+        values.append(el('thead','',head),body)
+        function compare(label,before,after,unit=count,difference=signed){
+          const value=after-before
+          const row=el('tr','',el('th','',label),el('td','',unit(before)),el('td','',unit(after)),
+            el('td',color(value),difference(value)))
+          const suffix=unit===bytes?' B':''
+          row.title=count(before)+suffix+' → '+count(after)+suffix+' · '+signed(value)+suffix
+          body.append(row)
+        }
+        compare('Retained',row.prior,row.retained,bytes,delta)
+        compare('Own',row.priorPayload,row.payload,bytes,delta)
+        compare('Instances',row.priorCount,row.objects)
+        compare('Reachable',row.priorLive,row.live)
+        compare('Covered',row.priorCovered,row.covered)
+        drawer.append(box('prLinks',box('row',small(verdict),grow(),swapSnapshots(report,baseline,row.name)),
+          msg('Retained change '+delta(row.retained-row.prior),'prComparison'),values))
+      }
+      if(!exact.checked||search.value.trim()!==row.name)drawer.append(button('Focus class',()=>{
+        search.value=row.name;exact.checked=true;group.value='all';render()
+        table.querySelector('.prItem')?.focus()
+      },'soft','target'))
       if(row.peak>=0)drawer.append(box('prLinks',small('Largest retaining instance'),objectLink(row.peak)))
       else drawer.append(msg(row.objects?'No instance is reachable through this graph.':'This class only appears in the baseline.'))
       showSource(row.name)
+      relatedClasses(drawer,report,row.name)
       drawer.append(msg('Each class counts overlapping subtrees once. A shared object may survive any single instance. Retained totals across classes can overlap.'))
     }
     function inspectObject(id){
@@ -1112,11 +1453,47 @@ const profiler=(()=>{
       step(id)
       drawer.append(route)
       showSource(nameOf(id))
+      relatedClasses(drawer,report,nameOf(id))
+    }
+
+    function linkedObjects(list,row){
+      if(!row.live)return
+      const ids=[]
+      for(let i=0;i<nodes.length;i++)if(nameOf(i)===row.name)ids.push(i)
+      ids.sort((a,b)=>nodes[b][2]-nodes[a][2]||nodes[b][3]-nodes[a][3]||a-b)
+      const title=box('row',el('strong','','Instances in report'),grow(),small(count(ids.length)+' of '+count(row.live)+' reachable'))
+      const body=box('prSnapshotRows')
+      list.append(box('prSnapshotChart',title,
+        msg('Largest retained payload first. Select an object to inspect its owner and path to a root.'),body))
+      function more(start){
+        const page=ids.slice(start,start+20)
+        for(const id of page){
+          const [,own,retained,covered]=nodes[id]
+          const meter=span('prMeter')
+          meter.style.width=share(retained,nodes[ids[0]][2])+'%'
+          const visit=button('',()=>inspect(id),'prSnapshotLine prInstanceEntry')
+          visit.dataset.object=String(id)
+          visit.setAttribute('aria-pressed','false')
+          visit.title=display(id)+' · '+count(retained)+' B retained · '+count(own)+' B own'
+          visit.append(span('','#'+(id+1)),small(count(covered)+' covered'),box('prSnapshotBar',meter),
+            span('',bytes(retained)),small(bytes(own)+' own'))
+          body.append(visit)
+        }
+        const next=start+page.length
+        if(next<ids.length){
+          const buttonMore=button('More instances',()=>{buttonMore.remove();more(next)},'prMore textBtn')
+          body.append(buttonMore)
+        }
+      }
+      more(0)
     }
 
     function render(){
       clearTimeout(queryTask)
-      const ranked=cr('profiler.retainedRanking',rankable,raw.livePayload,search.value,local.checked,order,descending)
+      const query=search.value.trim()
+      const filtered=exact.checked&&query?rankable.filter(item=>(classes?item.name:nameOf(rows[item.id].peak))===query):rankable
+      const ranked=cr('profiler.retainedRanking',filtered,raw.livePayload,query,local.checked,order,descending,measure.value,group.value)
+      const change=['payload','retained'].includes(measure.value)?delta:signed
       const list=box('prScroll prList')
       const columns=box('prColumns',span('',(classes?'Class':'Object')+' · '+count(ranked.length)))
       function header(key,label,title){
@@ -1133,7 +1510,7 @@ const profiler=(()=>{
       else header('covered','Covered','Number of reachable objects dominated, including this one')
       header('payload','Own','Serialized fields or array elements excluding referenced objects')
       header('retained','Retained','Payload of all dominated objects, including their own payload')
-      if(baseline)header('change','Δ retained','Change in retained payload by class, compared with the baseline')
+      if(baseline)header('change','Δ '+measures[measure.value].toLowerCase(),'Change by class compared with the baseline')
       table.style.setProperty('--pr-count',columns.children.length-1)
       table.replaceChildren(columns,list)
       context.replaceChildren(msg((classes?'Classes · '+count(raw.classes.length)+' of '+count(raw.typeCount):
@@ -1142,7 +1519,7 @@ const profiler=(()=>{
           'A dominator lies on every root path. Retained totals overlap.'))
       if(!ranked.length){
         list.append(blank('No matching rows','Try a shorter name or remove a filter.',
-          button('Clear filters',()=>{search.value='';local.checked=false;render()},'soft')))
+          button('Clear filters',()=>{search.value='';local.checked=false;exact.checked=false;group.value='all';render()},'soft')))
         drawer.replaceChildren()
         return
       }
@@ -1166,7 +1543,7 @@ const profiler=(()=>{
           meter.style.width=bounded(rank.share,0,100)+'%'
           el.append(span('prName',meter,row.local&&span('prSourceMark'),span('clip',row.name),small(pct(rank.share))),
             span('',count(classes?row.objects:row.covered)),span('',bytes(row.payload)),span('',bytes(row.retained)))
-          if(baseline)el.append(span(color(rank.change),delta(rank.change)))
+          if(baseline)el.append(span(color(rank.change),change(rank.change)))
           const loc=source(classes?row.name:nameOf(row.peak))
           el.ondblclick=()=>loc&&goTo(report,loc)
           el.onkeydown=e=>{
@@ -1188,33 +1565,37 @@ const profiler=(()=>{
         list.append(fragment)
       }
       append(0)
-      select(rows[current.id])
+      const selectedRow=rows[current.id]
+      select(selectedRow)
+      if(classes&&ranked.length===1){
+        snapshotHistory(list,report,baseline,selectedRow.name,measure.value,(peer,metric)=>{
+          search.value=selectedRow.name;exact.checked=true;measure.value=metric;chooseBaseline(peer)
+        })
+        linkedObjects(list,selectedRow)
+      }
     }
   }
 
   // Keep class counts independent of JFR's sampled allocation weights.
   // "Class" here means a binary name across every class loader in one JVM.
-  function heapView(report){
-    const {raw}=report,lookup=sourceLookup(report)
+  function heapView(report,findType,priorReport){
+    const {raw}=report
+    let lookup=sourceLookup(report)
     const complete=raw.classCount===raw.classes.length
     const sizeDelta=n=>(n>0?'+':n<0?'−':'')+bytes(Math.abs(n))
     const color=n=>n>0?'prUp':n<0?'prDown':''
-    const names=new Map(),locations=new Map()
-    const peers=history.filter(item=>item.raw.format===JFR&&item.raw.entry===raw.entry)
-    for(const peer of peers)for(const point of peer.raw.points){
-      if(point[1]!==2||point[4]<0)continue
-      const name=objectName(peer.raw.types[point[4]])
-      if(!names.has(name))names.set(name,peer)
-    }
-    let rows=[],baseline=null,order='size',descending=true,selected='',queryTask
-    const toolbar=recordingToolbar(report,peer=>{
+    const locations=new Map()
+    let rows=[],baseline=priorReport?.raw,order=baseline?'sizeDelta':'size',descending=true,selected=findType,queryTask,historyMeasure='shallow'
+    const toolbar=recordingToolbar(report,chooseBaseline,priorReport)
+    const comparison=toolbar.querySelector('select[aria-label="Compare recording"]')
+    function chooseBaseline(peer){
       baseline=peer?.raw
+      comparison.value=peer?.id||''
       group.disabled=!baseline
       group.value='all'
       order=baseline?'sizeDelta':'size';descending=true
-      selected=''
       rebuild()
-    })
+    }
     const notices=box('prNotices',tag('All objects'),msg((report.imported?'Opened from file. ':'')+
       'Includes unreachable objects awaiting collection. Shallow size excludes referenced objects.'))
     if(!complete)notices.append(msg('Only the '+count(raw.classes.length)+' largest classes are shown. Comparison is unavailable.','warning'))
@@ -1222,10 +1603,13 @@ const profiler=(()=>{
     const summary=box('prStats')
     const group=dropdown('Class change',[['all','All changes'],['larger','Grew in size'],['smaller','Shrank in size'],
       ['new','Added classes'],['removed','Removed classes']],'all',render)
-    group.disabled=true
+    group.disabled=!baseline
     const local=field('Project only','','','checkbox')
     local.onchange=render
-    const search=field('Filter classes','','Filter classes','search')
+    const exact=field('Exact class name','','','checkbox')
+    exact.checked=!!findType
+    exact.onchange=render
+    const search=field('Filter classes',findType,'Filter classes','search')
     search.className='prQuery';search.maxLength=400
     search.oninput=()=>{clearTimeout(queryTask);queryTask=setTimeout(render,90)}
     search.onkeydown=e=>{
@@ -1233,7 +1617,7 @@ const profiler=(()=>{
       if(e.key==='Escape'&&search.value){e.preventDefault();search.value='';render()}
     }
     const filters=box('prViewBar prHeapFilters',el('strong','','Classes'),grow(),group,
-      el('label','row prCheck',local,'Project only'),search)
+      el('label','row prCheck',local,'Project only'),el('label','row prCheck',exact,'Exact name'),search)
     const table=box('prResults prClasses'),drawer=box('prInspect')
     const main=box('prMain',box('prCenter',filters,table),drawer)
     const context=box('prContext')
@@ -1257,6 +1641,9 @@ const profiler=(()=>{
       for(const [binary,c,size] of raw.classes)Object.assign(row(binary),{count:c,size})
       if(baseline)for(const [binary,c,size] of baseline.classes)Object.assign(row(binary),{priorCount:c,priorSize:size})
       rows=[...entries.values()]
+      offerSources(notices,report,lookup.matches,()=>{
+        lookup=sourceLookup(report);locations.clear();rebuild()
+      })
       function tile(label,value,prior,format=count,delta=signed){
         const change=baseline?value-prior:0
         const cell=box('prStat',small(label),box('row',el('strong','',format(value)),baseline&&span('prDelta '+color(change),delta(change))))
@@ -1281,7 +1668,7 @@ const profiler=(()=>{
         const title=item.name+' · '+bytes(item.size)+' · '+pct(portion)
         segment.title=title
         const part=button('',()=>{
-          local.checked=false;group.value='all';search.value=item.name;selected=item.name;render()
+          local.checked=false;group.value='all';search.value=item.name;exact.checked=true;selected=item.name;render()
           table.querySelector('[aria-pressed=true]')?.focus()
         },'prHeapChip')
         part.title=title
@@ -1294,7 +1681,8 @@ const profiler=(()=>{
     }
     function render(){
       clearTimeout(queryTask)
-      const ranked=cr('profiler.heapRanking',rows,raw.bytes,search.value,local.checked,group.value,order,descending)
+      const filtered=exact.checked&&search.value.trim()?rows.filter(item=>item.name===search.value.trim()):rows
+      const ranked=cr('profiler.heapRanking',filtered,raw.bytes,search.value,local.checked,group.value,order,descending)
       const list=box('prScroll prList')
       const columns=box('prColumns',span('','Class · '+count(ranked.length)))
       function header(key,label){
@@ -1316,7 +1704,7 @@ const profiler=(()=>{
           'Project counts include only classes matched to a source declaration.'))
       if(!ranked.length){
         list.append(blank('No matching classes','Try a shorter name or remove a filter.',
-          button('Clear filters',()=>{search.value='';local.checked=false;group.value='all';render()},'soft')))
+          button('Clear filters',()=>{search.value='';local.checked=false;exact.checked=false;group.value='all';render()},'soft')))
         drawer.replaceChildren()
         return
       }
@@ -1333,17 +1721,18 @@ const profiler=(()=>{
         drawer.replaceChildren(identity,facts)
         if(baseline){
           const verdict=!item.priorCount?'Added class':!item.count?'Removed class':'Change from baseline'
-          drawer.append(box('prLinks',small(verdict),
+          drawer.append(box('prLinks',box('row',small(verdict),grow(),swapSnapshots(report,baseline,item.name)),
             msg(signed(rank.countDelta)+' objects · '+sizeDelta(rank.sizeDelta),'prComparison'),
             msg('Before · '+count(item.priorCount)+' objects · '+bytes(item.priorSize))))
         }
         const loc=locations.get(item.name)
+        if(!exact.checked||search.value.trim()!==item.name)drawer.append(button('Focus class',()=>{
+          search.value=item.name;exact.checked=true;group.value='all';render()
+          table.querySelector('.prItem')?.focus()
+        },'soft','target'))
         if(loc)drawer.append(box('prSource',box('row',small('Declaration'),grow(),
           button('Go to source',()=>goTo(report,loc),'textBtn','target')),sourceExcerpt(loc.doc,loc.start,loc.end,2)))
-        const peer=names.get(item.name)
-        if(peer)drawer.append(box('prLinks',small('Sampled in recording #'+peer.id),
-          msg('A separate JFR recording sampled allocations of this class. These counts cannot identify which objects survived.'),
-          button('View allocation sites',()=>view(peer,item.name),'soft','forward')))
+        relatedClasses(drawer,report,item.name)
         drawer.scrollTop=0
       }
       function append(offset){
@@ -1382,12 +1771,16 @@ const profiler=(()=>{
       }
       append(0)
       select(current)
+      if(ranked.length===1)snapshotHistory(list,report,baseline,rows[current.id].name,historyMeasure,(peer,metric)=>{
+        search.value=rows[current.id].name;exact.checked=true;historyMeasure=metric;chooseBaseline(peer)
+      })
     }
   }
-  function view(report,findType=''){
-    if(report.raw.format===HPROF)return retainedView(report)
-    if(report.raw.format===HEAP)return heapView(report)
-    const {raw}=report,source=prepare(report),java=source.java,native=raw.route==='native'
+  function view(report,findType='',priorReport=null,focus=null){
+    if(report.raw.format===HPROF)return retainedView(report,findType,priorReport)
+    if(report.raw.format===HEAP)return heapView(report,findType,priorReport)
+    let source=prepare(report)
+    const {raw}=report,java=source.java,native=raw.route==='native'
     const choices=optionsFor(source)
     const state={
       metric:java?(raw.samples?'java':raw.nativeSamples?'native':raw.allocationEvents?'alloc':raw.waits?.length?'wait':
@@ -1405,6 +1798,7 @@ const profiler=(()=>{
     if(findType&&java){state.metric='alloc';state.object=findType}
     if(state.metric==='wait')state.view='threads'
     if(state.metric==='io')state.view='events'
+    if(focus)Object.assign(state,focus)
     let baseline=null,model,prior,entries,zoom,memory,timing,queryTask
     const toolbar=recordingToolbar(report,peer=>{
       baseline=peer?prepare(peer):null
@@ -1424,7 +1818,7 @@ const profiler=(()=>{
     const message=box('prContext')
     const container=box('prContent',toolbar,notices,summary,review,box('prMetricRow',metrics,filters),graph,selection,main,message)
     const thread=java?reportPicker('Sample thread',[['all','All threads'],...source.threads.map(id=>[id,prettyThread(id)])],
-      'all',value=>{state.thread=value;rebuild()}):null
+      state.thread,value=>{state.thread=value;rebuild()}):null
     const waitFilter=java?dropdown('Wait category',[['-1','All waits'],...waitNames.map((name,i)=>[i,name])],
       state.waitKind,value=>{state.waitKind=value;rebuild()}):null
     const ioFilter=raw.io?dropdown('I/O category',[['-1','All I/O'],...ioNames.map((name,i)=>[i,name])],
@@ -1491,6 +1885,18 @@ const profiler=(()=>{
       Object.assign(state,{scope,leaf:false,reverse,selected:scope?.key,view:'tree',query:'',local:false})
       rebuild()
     }
+    function projectThrough(row){
+      const scope={key:row.key,name:row.name,descriptor:row.descriptor}
+      Object.assign(state,{scope,leaf:false,selected:null,view:'project',query:'',local:false,sort:'own',descending:true})
+      rebuild()
+    }
+    function stacksAt(row,leaf=null){
+      const scope={key:row.key,name:row.name,descriptor:row.descriptor}
+      Object.assign(state,{scope,byLine:true,leaf:false,reverse:false,selected:leaf?.key||row.key,
+        view:leaf?'hot':'tree',query:'',local:false,sort:'own',descending:true})
+      rebuild()
+      if(leaf)table.querySelector('.prItem[aria-pressed="true"]')?.scrollIntoView({block:'nearest'})
+    }
     function groupBy(value,row=null,line=null){
       const byLine=value==='line'
       const options={byLine,scope:null,leaf:false,selected:null}
@@ -1548,7 +1954,7 @@ const profiler=(()=>{
         const mapped=raw.samples-raw.runnerSamples-raw.systemSamples-raw.unknownSamples
         tags.push(tag(count(mapped)+' of '+count(raw.samples)+' CPU samples mapped',
           count(raw.runnerSamples)+' measurement loop · '+count(raw.systemSamples)+' system libraries · '+count(raw.unknownSamples)+' unresolved'))
-        if(raw.partialStacks)tags.push(msg(count(raw.partialStacks)+' incomplete stack paths','warning'))
+        if(raw.partialStacks)tags.push(msg(count(raw.partialStacks)+(raw.partialStacks===1?' incomplete stack path':' incomplete stack paths'),'warning'))
       }
       if(raw.origin==='attached'&&!report.imported)tags.push(msg('Attached JVM. Check that source matches.'))
       if(report.imported)tags.push(msg('Opened from file. Check that source matches.','warning'))
@@ -1564,6 +1970,12 @@ const profiler=(()=>{
         if(b.dropped||b.droppedIO||b.droppedWaits||b.trimmed||b.truncated)tags.push(msg('Baseline includes omissions.','warning'))
       }
       notices.replaceChildren(...tags)
+      offerSources(notices,report,source.matches,()=>{
+        source=prepare(report)
+        const peer=history.find(item=>item.raw===baseline?.raw)
+        if(peer)baseline=prepare(peer)
+        rebuild()
+      })
       filters.replaceChildren(...(mem?[chart]:activity?[signalPicker,thread]:
         wait?[waitFilter,thread]:io?[ioFilter,ioMeasure,thread]:alloc?[allocationClass(),thread]:java?[thread]:native?[clock]:[]))
       if(narrowed||wait&&state.waitKind!=='-1'||io&&state.ioKind!=='-1'||alloc&&state.object||state.scope)
@@ -1628,7 +2040,9 @@ const profiler=(()=>{
         timeline(model.series,java?format():ms,java?metricLabel[state.metric]:'Batch mean per call',prior?.series))
       if(!entries.some(row=>row.key===state.selected))state.selected=null
       state.limit=150
-      const description=java?
+      const description=project()?
+        'Each stack counts once at its deepest matched project line. In callees counts work ending deeper in the stack.':
+        java?
         io?'Whole I/O events are grouped by finish time. Durations can overlap. Impulse requests a 1 ms threshold. Other recordings may differ.':
         wait?'Completed waits ≥ 1 ms. Overlapping waits add across threads. A parked or sleeping thread can be idle by design.':
         state.metric==='alloc'||state.metric==='types'?
@@ -1644,6 +2058,9 @@ const profiler=(()=>{
       if(state.byLine&&prior)message.append(msg('Line numbers must match across versions.'))
       if(state.metric==='sites'&&prior)message.append(msg('Sites match by function and byte range. Editing source can move them.'))
       if(prior&&state.view==='hot')message.append(msg('Δ pp = change in self share, in percentage points.'))
+      if(prior&&project())message.append(msg(canCompare()?
+        'Δ pp compares the share attributed to matching source lines. Check both source revisions.':
+        'Both recordings need matching project source to compare line shares.'))
       if(prior&&state.view==='changes')message.append(msg('Δ pp measures share in percentage points. An increase can come from less work elsewhere.'))
       if(wait&&baseline&&!prior)message.append(msg('The baseline has no wait recording.','warning'))
       if(io&&baseline&&!prior)message.append(msg('The baseline has no I/O recording.','warning'))
@@ -1803,14 +2220,15 @@ const profiler=(()=>{
     const sortLabel=(label,key)=>label+(state.sort===key?state.descending?' ↓':' ↑':'')
     const format=()=>state.metric==='io'?({duration:nanos,size:bytes,count})[state.ioMeasure]:weights(state.metric)
     const types=()=>state.metric==='types'
-    const leafLabel=()=>state.metric==='calls'?'Calls':state.metric==='ops'&&raw.data?'Hits':'Self'
+    const project=()=>state.view==='project'
+    const leafLabel=()=>project()?'Attributed':state.metric==='calls'?'Calls':state.metric==='ops'&&raw.data?'Hits':'Self'
     const extraLabel=()=>java?'Events':'Calls'
-    const labelFor=()=>java?types()?'Object type':state.byLine?'Source line':'Method':raw.data||state.metric==='sites'?'Expression':'Function'
-    const canCompare=()=>!!(prior?.root.total&&model.root.total)
+    const labelFor=()=>project()?'Project line':java?types()?'Object type':state.byLine?'Source line':'Method':raw.data||state.metric==='sites'?'Expression':'Function'
+    const canCompare=()=>!!(prior?.root.total&&model.root.total&&(!project()||model.mapped&&prior.mapped))
     function body(){
       const waits=state.metric==='wait',io=state.metric==='io'
       if(io&&!model.root.total&&model.events&&state.view!=='changes')state.view='events'
-      if(!entries.length||!model.root.total&&!prior?.root.total&&!(io&&model.events)){
+      if(!entries.length&&!project()||!model.root.total&&!prior?.root.total&&!(io&&model.events)){
         const note=io?'Choose another thread, operation or time range. Fast I/O may be below the recording threshold.':
           waits?'Only completed waits of at least 1 ms are recorded. Select another thread or a longer interval.':
           java?state.metric==='native'?'No native method stack was sampled. Select Java stacks or try a workload that calls native methods.':
@@ -1824,36 +2242,42 @@ const profiler=(()=>{
       }
       const controls=box('prViewBar')
       function switcher(key,label,symbol){
-        const node=button(label,()=>{state.view=key;rebuild()},'prViewButton',symbol)
+        const node=button(label,()=>{
+          if(project()||key==='project')Object.assign(state,{query:'',local:false,sort:'own',descending:true})
+          state.view=key
+          rebuild()
+        },'prViewButton',symbol)
         node.setAttribute('aria-pressed',String(state.view===key))
         return node
       }
       if(waits)controls.append(switcher('threads','Threads','pulse'))
       if(io)controls.append(switcher('events','Events','pulse'))
       if(!io||model.root.total||prior?.root.total)controls.append(switcher('hot','Hotspots','list'))
+      if(source.hasProject&&!types()&&(!io||model.root.total||prior?.root.total))
+        controls.append(switcher('project','Project code','target'))
       if(prior)controls.append(switcher('changes','Changes','compare'))
       if(!raw.data&&(!io||model.root.total))controls.append(switcher('flame','Flame graph','wave'),switcher('tree','Call tree','nodes'))
       controls.append(grow())
-      if(java&&!types()&&state.view!=='threads'&&state.view!=='events'){
+      if(java&&!types()&&!project()&&state.view!=='threads'&&state.view!=='events'){
         const group=dropdown('Group hotspots by',[['method','Methods'],['line','Source lines']],
           state.byLine?'line':'method',groupBy)
         group.title='Group sampled stacks by method or exact line. Clears the active path filter.'
         controls.append(group)
       }
-      if(state.view==='hot'||state.view==='changes'){
+      if(state.view==='hot'||state.view==='changes'||project()){
         filterInput=field('Filter hotspots',state.query,java?'Filter methods or types':'Filter by name','search')
         filterInput.maxLength=400
         filterInput.className='prQuery'
         filterInput.oninput=()=>{
           state.query=filterInput.value;state.limit=150
           clearTimeout(queryTask)
-          queryTask=setTimeout(()=>{if(state.view==='hot'||state.view==='changes')renderRows()},entries.length>500?100:0)
+          queryTask=setTimeout(()=>{if(state.view==='hot'||state.view==='changes'||project())renderRows()},entries.length>500?100:0)
         }
         filterInput.onkeydown=e=>{
           if(e.key==='Enter')table.querySelector('.prItem')?.focus()
           if(e.key==='Escape'&&filterInput.value){e.preventDefault();filterInput.value='';filterInput.oninput()}
         }
-        if(java&&!types()){
+        if(java&&!types()&&!project()){
           const local=field('Project only','','','checkbox')
           local.checked=state.local
           local.onchange=()=>{state.local=local.checked;state.limit=150;renderRows()}
@@ -1874,7 +2298,7 @@ const profiler=(()=>{
       }
       main.replaceChildren(content,drawer)
       content.replaceChildren(controls,table)
-      if(state.view==='hot'||state.view==='changes')renderRows()
+      if(state.view==='hot'||state.view==='changes'||project())renderRows()
       else if(state.view==='events')ioEvents()
       else if(state.view==='threads')threads()
       else if(state.view==='tree')tree()
@@ -1929,6 +2353,7 @@ const profiler=(()=>{
       // Cradle ranks the same model for keyboard search and column sorting.
       const rows=entries.filter(row=>!types()||row.type).map(row=>{
         const base={id:row.id,name:frameLabel(row).slice(0,400),local:!!row.loc}
+        if(project())return {...base,own:row.own,total:row.atLine,count:row.below,prior:row.prior}
         if(!changes)return {...base,own:row.own,total:row.total,count:row.count,prior:row.prior}
         const before=prior.rows.get(row.key)
         return {...base,before:before?.[state.basis]||0,after:row[state.basis],
@@ -1972,6 +2397,12 @@ const profiler=(()=>{
         header('earlier','Baseline','Sort by share in the previous run')
         header('current','Current','Sort by share in this run')
         header('shift','Δ pp','Sort by signed difference in percentage points')
+      }else if(project()){
+        cols.append(span('',title))
+        header('own','Attributed','All stacks assigned to this project line')
+        header('total','At line','Stacks ending on this project line')
+        header('count','In callees','Stacks ending in deeper frames with no matched project line')
+        if(prior)header('change','Δ pp','Change in attributed share (percentage points)')
       }else{
         cols.append(span('',title))
         header('own',leafLabel(),'Sort by cost attributed to the leaf')
@@ -1983,6 +2414,19 @@ const profiler=(()=>{
       table.style.setProperty('--pr-count',cols.children.length-1)
       table.replaceChildren(cols,list)
       if(changes)table.prepend(changeControls())
+      if(project()){
+        const coverage=box('prProjectCoverage',
+          msg(format()(model.mapped)+' of '+format()(model.root.total)+' mapped'),
+          msg(format()(model.root.total-model.mapped)+' without a project line'))
+        if(prior)coverage.append(msg(format()(prior.mapped)+' of '+format()(prior.root.total)+' mapped in baseline'))
+        table.prepend(coverage)
+        if(!entries.length){
+          list.append(blank('No project lines in these stacks','Try another thread or interval. A matching source file and a recorded line number are required.',
+            button('All hotspots',()=>{resetRange();state.view='hot';rebuild()},'soft')))
+          drawer.replaceChildren()
+          return
+        }
+      }
       if(!ranked.length){
         list.append(blank('No matching '+labelFor().toLowerCase()+'s','Try a shorter name or clear filters.',
           button('Clear filters',()=>{Object.assign(state,{query:'',local:false,group:'all',minShift:0});body()},'soft')))
@@ -1998,13 +2442,16 @@ const profiler=(()=>{
           node.setAttribute('aria-pressed',String(current.id===row.id))
           if(changes)changeCells(node,row,rank,scale)
           else{
-            node.title=row.name+(row.descriptor||'')+' · '+pct(rank.share)+' self'
+            node.title=row.name+(row.descriptor||'')+' · '+pct(rank.share)+(project()?' attributed':' self')
             const meter=span('prMeter')
             meter.style.width=bounded(rank.share,0,100)+'%'
             const name=span('prName',meter,row.loc&&span('prSourceMark'),span('clip',frameLabel(row)),small(pct(rank.share)))
             node.append(name,span('',format()(row.own)))
-            if(!raw.data&&!types())node.append(span('',format()(row.total)))
-            if(['ops','alloc','types','wait','io'].includes(state.metric)&&!raw.data)node.append(span('',count(row.count)))
+            if(project())node.append(span('',format()(row.atLine)),span('',format()(row.below)))
+            else{
+              if(!raw.data&&!types())node.append(span('',format()(row.total)))
+              if(['ops','alloc','types','wait','io'].includes(state.metric)&&!raw.data)node.append(span('',count(row.count)))
+            }
             if(prior)node.append(span(canCompare()?rank.change>0?'prUp':rank.change<0?'prDown':'':'',canCompare()?signed(rank.change):'—'))
           }
           node.ondblclick=()=>row.loc&&jump(row.loc)
@@ -2621,16 +3068,26 @@ const profiler=(()=>{
       const before=prior?.rows.get(row.key)
       const self=share(row.own,model.root.total),inclusive=share(row.total,model.root.total)
       const delta=self-share(before?.own||0,prior?.root.total||0)
-      const title=row.type?'Object type':java?state.byLine?'Source line':'Stack frame':row.external?'Outside Cradle':labelFor()
+      const title=project()?'Project line':row.type?'Object type':java?state.byLine?'Source line':'Stack frame':row.external?'Outside Cradle':labelFor()
       const metric=(name,amount,fraction)=>box('prFact',small(name),el('strong','',format()(amount)),small(pct(fraction)))
       const facts=box('prFacts',metric(leafLabel(),row.own,self))
-      if(!row.type&&!raw.data)facts.append(metric('Inclusive',row.total,inclusive))
+      if(project())facts.append(metric('In callees',row.below,share(row.below,model.root.total)))
+      else if(!row.type&&!raw.data)facts.append(metric('Inclusive',row.total,inclusive))
       const identity=box('prIdentity',small(title),code(row.name),row.descriptor&&small(row.descriptor))
       drawer.replaceChildren(identity,facts)
-      if(!raw.data&&!row.type&&!types()&&!row.removed&&!row.external&&row.key!=='?'){
+      if(project()&&!row.removed){
+        const allPaths=button('All paths through line',()=>stacksAt(row),'soft','nodes')
+        allPaths.title='Inspect all stacks through this line. Replaces the current path filter.'
+        drawer.append(allPaths)
+      }else if(!raw.data&&!row.type&&!types()&&!row.removed&&!row.external&&row.key!=='?'){
         drawer.append(box('prPathButtons',
           button('View callers',()=>pathsThrough(row,true),'soft','back'),
           button('View callees',()=>pathsThrough(row),'soft','forward')))
+        if(source.hasProject&&!row.loc){
+          const callers=button('Find project code',()=>projectThrough(row),'soft','target')
+          callers.title='Show the deepest matched project line in each stack containing this frame. Replaces the path filter.'
+          drawer.append(callers)
+        }
       }
       function allocationSites(selected=null){
         Object.assign(state,{metric:'alloc',object:row.name,query:'',local:false,view:'hot',selected})
@@ -2642,7 +3099,7 @@ const profiler=(()=>{
         const shift=branch?inclusive-share(before?.total||0,prior.root.total):delta
         const baselineCost=branch?before?.total:before?.own
         const text=row.removed?'Only in the baseline':!before?'Only in this run':canCompare()?
-          signed(shift)+' pp · '+format()(baselineCost)+' baseline '+(branch?'inclusive':'self'):'No samples to compare'
+          signed(shift)+' pp · '+format()(baselineCost)+' baseline '+(project()?'attributed':branch?'inclusive':'self'):'No samples to compare'
         drawer.append(msg(text,'prComparison'))
         if(state.view==='changes'&&java&&canCompare()){
           const note=events(prior.events)+' → '+events(model.events)+' across the compared stacks.'
@@ -2650,7 +3107,7 @@ const profiler=(()=>{
         }
       }
       if(row.loc){
-        const source=box('prSource')
+        const block=box('prSource')
         const locations=[...row.sites].sort((a,b)=>b[1]-a[1])
         const where=loc=>fileName(loc.path)+':'+loc.line
         function show(loc){
@@ -2661,15 +3118,20 @@ const profiler=(()=>{
             span('clip',where(loc))
           picker.title=loc.path+':'+loc.line
           const excerpt=sourceExcerpt(loc.doc,loc.start,loc.end,2)
-          source.replaceChildren(box('row',picker,grow(),open))
+          block.replaceChildren(box('row',picker,grow(),open))
           if(loc.expression){
             const end=Math.min(loc.start+180,loc.end)
             const expression=highlighted(loc.doc.source.slice(loc.start,end)+(end<loc.end?'…':''))
             expression.classList.add('prExpression')
             expression.setAttribute('aria-label','Recorded expression')
-            source.append(expression)
+            block.append(expression)
           }
-          source.append(excerpt)
+          block.append(excerpt)
+          if(!row.removed&&!types()&&row.total>0){
+            const heat=button('Show editor heatmap',()=>pinHeat(report,source,state,format(),loc),'soft prPinHeat','pulse')
+            heat.title='Show '+(project()?'attributed':'inclusive')+' shares of this selection in the gutter. Search and ranking do not change the measured stacks.'
+            block.append(heat)
+          }
           requestAnimationFrame(()=>{
             if(!excerpt.isConnected)return
             const mark=excerpt.querySelector('.here .navMark')
@@ -2678,9 +3140,29 @@ const profiler=(()=>{
           })
         }
         show(row.loc)
-        drawer.append(source)
+        drawer.append(block)
       }else if(!row.removed&&!row.type&&!row.external){
         drawer.append(msg(stale(report)?'The recorded source has changed.':'No unambiguous project source location for this frame.'))
+      }
+      if(java&&!row.removed)relatedClasses(drawer,report,row.type?row.name:state.metric==='alloc'?state.object:'')
+      if(project()&&!row.removed&&row.leaves.size){
+        const leaves=[...row.leaves.values()].sort((a,b)=>b.weight-a.weight)
+        const section=box('prLinks prProjectLeaves',small('Where callees ended'))
+        function page(offset){
+          for(const leaf of leaves.slice(offset,offset+12)){
+            const link=button('',()=>stacksAt(row,leaf),'prLink')
+            const name=leaf.name+(leaf.descriptor||'')
+            link.title=name+'\nInspect this leaf among all paths through the selected line.'
+            link.append(span('clip',leaf.name),grow(),span('',format()(leaf.weight)))
+            section.append(link)
+          }
+          if(leaves.length>offset+12){
+            const more=button('More callees · '+count(leaves.length-offset-12),()=>{more.remove();page(offset+12)},'textBtn')
+            section.append(more)
+          }
+        }
+        page(0)
+        drawer.append(section)
       }
       if(row.lines?.size&&!row.removed){
         const section=box('prLinks prLineHeat',box('prHeatRow',small('Line'),small('Self'),small('Inclusive')))
@@ -2702,7 +3184,7 @@ const profiler=(()=>{
         }
         page(0)
         drawer.append(section)
-      }else if(row.methodKey&&!row.removed){
+      }else if(row.methodKey&&!row.removed&&!project()){
         drawer.append(button('Show whole method',()=>groupBy('method',row),'textBtn','back'))
       }
       function links(label,items){
@@ -2747,5 +3229,5 @@ const profiler=(()=>{
     }
     rebuild()
   }
-  return {open,receive,unmount}
+  return {open,receive,unmount,lineMarks,openLine}
 })()

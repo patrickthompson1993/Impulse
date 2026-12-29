@@ -94,6 +94,7 @@ function beginLoad(space,path,buffer,promise) {
     if(buffer.loaded||buffer._breakpoints)doc.breakpoints=buffer.breakpoints
     if(buffer.loaded||buffer._bookmarks)doc.bookmarks=buffer.bookmarks
     space.docs.set(path,doc)
+    if(typeof fileSearchState!=='undefined'&&fileSearchState?.space===space)releaseSearchBuffer(fileSearchState,buffer,doc)
     return doc
   }).finally(()=>{buffer.loading=null})
   return buffer.loading

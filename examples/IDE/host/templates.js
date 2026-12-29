@@ -1,6 +1,6 @@
 // Data only. A template cannot execute a script, read files or expand an
 // environment variable. Offsets here and in EditBuffer are UTF-16.
-const templateLang=path=>path&&isSource(path)?'cradle':/\.java$/i.test(path)?'java':/\.kts?$/i.test(path)?'kotlin':''
+const templateLang=path=>path&&isSource(path)?'cradle':/\.java$/i.test(path)?'java':/\.kts?$/i.test(path)?'kotlin':pluginLanguages.get(path)?.tag||''
 const templateDefaults=new Map(),templateLists=new Map()
 if(typeof window!=='undefined')window.addEventListener('storage',e=>{
   if(!e.key||e.key.startsWith('cradle.ide.templates.'))templateLists.clear()
@@ -110,7 +110,7 @@ function nextTemplateStop(pane,reverse){
 }
 function expandAbbreviation(pane){
   const {start,end}=pane.range(),doc=pane.doc
-  if(start!==end||!hasLanguage(doc.path))return false
+  if(start!==end||!hasLanguage(doc.path)&&!pluginLanguages.get(doc.path))return false
   const prefix=doc.source.slice(doc.starts[doc.row(start)],start).trimStart()
   if(!prefix||prefix.length>52||/\w/.test(doc.source[start]||''))return false
   const item=templateCatalog(templateLang(doc.path)).find(t=>t.label===prefix&&!t.body.includes('$SELECTION'))
@@ -120,7 +120,7 @@ function expandAbbreviation(pane){
 }
 function showTemplateLibrary(wrap=false){
   const pane=S.active,doc=pane?.doc,lang=templateLang(doc?.path)
-  if(!lang)return notify('Open a Cradle, Java or Kotlin file to use live templates.')
+  if(!lang)return notify('Open a file with template support.')
   const {start,end}=pane.range(),rev=doc.rev
   if(wrap&&start===end)return notify('Select an expression or block of code to surround.')
   const selection=doc.source.slice(start,end)

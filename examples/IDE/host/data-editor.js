@@ -2,7 +2,7 @@
 // A catalog contains identifiers and types, never rows or HTTP responses.
 const requestFile=path=>/\.(?:rest|http)$/i.test(path)
 const serviceSource=path=>/\.(?:sql|http|rest|properties|ya?ml|xml)$/i.test(path)
-const canSuggest=path=>hasLanguage(path)||serviceSource(path)
+const canSuggest=path=>hasLanguage(path)||serviceSource(path)||!!pluginLanguages.get(path)
 const canHighlight=path=>canSuggest(path)||/\.(?:[cm]?[jt]sx?|json)$/i.test(path)
 let sqlVocabulary,httpVerbs
 const sqlWords=()=>sqlVocabulary??=new Set(cr('editing.sqlWords'))

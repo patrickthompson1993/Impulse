@@ -1,7 +1,7 @@
 
 let helpID=0,helpTimer,completion=null,assistView=null,assistJobs=null
 function languageHelp(doc,op,args){
-  if(serviceSource(doc.path)||!hasLanguage(doc.path)||typeof plugins==='undefined'||!plugins.assist)return null
+  if(serviceSource(doc.path)||(!hasLanguage(doc.path)&&!pluginLanguages.get(doc.path))||typeof plugins==='undefined'||!plugins.assist)return null
   const jobs=assistJobs||new AbortController()
   const work=plugins.assist(doc,op,args,jobs.signal)
   if(!work)return null
@@ -46,7 +46,7 @@ async function languageAt(pane,offset){
   const doc=pane.doc,source=doc.source
   const project=S.context?.byPath[doc.path]||''
   const t=performance.now()
-  const answer=serviceSource(doc.path)?serviceCompletions(doc,offset):isJvm(doc.path)?await jvm.complete(doc,offset):await ask({method:'complete',source,project,offset:byteOffset(source,offset)})
+  const answer=pluginLanguages.get(doc.path)?pluginLanguages.complete(doc,offset):serviceSource(doc.path)?serviceCompletions(doc,offset):isJvm(doc.path)?await jvm.complete(doc,offset):await ask({method:'complete',source,project,offset:byteOffset(source,offset)})
   measure('completion',performance.now()-t)
   return answer
 }
@@ -66,7 +66,7 @@ async function offer(pane=S.active,mode='explicit') {
   anchorAssist(pane)
   const token=helpID,doc=pane.doc,{start}=pane.range(),source=doc.source
   const answer=await languageAt(pane,start)
-  if(token!==helpID||pane!==S.active||source!==doc.source||doc!==pane.doc||start!==pane.range().start)return
+  if(answer.suppress||token!==helpID||pane!==S.active||source!==doc.source||doc!==pane.doc||start!==pane.range().start)return
   const {signature,prefix='',span:where,expected}=answer
   if(mode==='signature'){
     if(signature){
@@ -183,6 +183,7 @@ async function showHover(pane,position) {
   const ticket=helpID,version=doc.rev
   try{
     const answer=await languageAt(pane,word.end)
+    if(answer.suppress)return
     if(ticket!==helpID||pane.hoverAt!==position||pane.doc!==doc||completion)return
     const hover=answer.hover
     const contents=box('stack')

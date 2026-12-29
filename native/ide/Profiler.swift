@@ -675,7 +675,7 @@ private struct NativeProfileMap {
         var slots: [Int] = []
     }
 
-    func aggregate(stacks: [[UInt64]], addresses: [UInt64], symbols: String) -> Payload {
+    func aggregate(stacks: [[UInt64]], ticks: [Int], addresses: [UInt64], symbols: String) -> Payload {
         var locations: [UInt64: Site] = [:]
         var harness = Set<UInt64>()
         let groups = symbols.components(separatedBy: "|\n")
@@ -686,7 +686,7 @@ private struct NativeProfileMap {
                 var site = Site()
                 for line in groups[index].split(separator: "\n").reversed() {
                     guard let first = line.split(separator: " ", maxSplits: 1).first else { continue }
-                    if ["main", "run", "measure", "sample", "invoke", "now", "cpu"].contains(String(first)) {
+                    if ["main", "run", "measure", "sample", "invoke", "now", "cpu", "tick"].contains(String(first)) {
                         harness.insert(address)
                     }
                     guard let name = names[String(first)] else { continue }
@@ -700,20 +700,26 @@ private struct NativeProfileMap {
                 if !site.path.isEmpty { locations[address] = site }
             }
         }
-        var counts: [Site: Int] = [:]
+        var points: [Site: [Int]] = [:]
+        // A point stores only its relative time and its work-table row.
+        // Negative rows distinguish the runner, libraries and unresolved PCs.
+        var rows = [Int](repeating: -2, count: stacks.count)
         var runner = 0, unknown = 0, system = 0
         var stacked = 0, inlined = 0, partial = 0, frameBudget = 10_000
         // Each physical stack starts with the interrupted instruction. Never
         // connect callers across an unresolved gap. Retain the leaf even
         // when a bounded path must omit its callers.
-        let groupsByStack = Dictionary(grouping: stacks, by: { $0 }).mapValues(\.count)
+        let groupsByStack = Dictionary(grouping: stacks.indices, by: { stacks[$0] })
         let ordered = groupsByStack.sorted {
-            $0.value == $1.value ? $0.key.lexicographicallyPrecedes($1.key) : $0.value > $1.value
+            $0.value.count == $1.value.count ? $0.key.lexicographicallyPrecedes($1.key) : $0.value.count > $1.value.count
         }
-        for (stack, frequency) in ordered {
+        for (stack, ids) in ordered {
+            let frequency = ids.count
             guard let leaf = stack.first, leaf != 0 else { system += frequency; continue }
             guard let first = locations[leaf] else {
-                if harness.contains(leaf) { runner += frequency } else { unknown += frequency }
+                let known = harness.contains(leaf)
+                if known { runner += frequency } else { unknown += frequency }
+                for id in ids { rows[id] = known ? -1 : -3 }
                 continue
             }
             var chain = [first]
@@ -730,26 +736,30 @@ private struct NativeProfileMap {
                 site.path.append(contentsOf: frame.path)
                 site.slots.append(contentsOf: frame.slots)
             }
-            if site.path.count > 128 || site.path.count > frameBudget && counts[site] == nil {
+            if site.path.count > 128 || site.path.count > frameBudget && points[site] == nil {
                 site.path = Array(site.path.suffix(1))
                 site.slots = Array(site.slots.suffix(1))
                 complete = false
             } else {
                 if chain.count > 1 { stacked += frequency }
                 if chain.contains(where: { $0.path.count > 1 }) { inlined += frequency }
-                if counts[site] == nil { frameBudget -= site.path.count }
+                if points[site] == nil { frameBudget -= site.path.count }
             }
-            counts[site, default: 0] += frequency
+            points[site, default: []].append(contentsOf: ids)
             if !complete { partial += frequency }
         }
-        let work: [Payload] = counts.sorted {
-            if $0.value != $1.value { return $0.value > $1.value }
+        let work: [Payload] = points.sorted {
+            if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
             if $0.key.path != $1.key.path { return $0.key.path.lexicographicallyPrecedes($1.key.path) }
             return $0.key.slots.lexicographicallyPrecedes($1.key.slots)
-        }.map { ["path": $0.key.path, "slots": $0.key.slots, "count": $0.value] }
+        }.enumerated().map { row, point in
+            for id in point.value { rows[id] = row }
+            return ["path": point.key.path, "slots": point.key.slots, "count": point.value.count]
+        }
+        let marks = ticks.indices.map { [ticks[$0], rows[$0]] }
         return ["samples": stacks.count, "systemSamples": system, "runnerSamples": runner,
                 "unknownSamples": unknown, "stackSamples": stacked, "inlineSamples": inlined,
-                "partialStacks": partial, "work": work]
+                "partialStacks": partial, "work": work, "sampleMarks": marks]
     }
 }
 
@@ -835,6 +845,9 @@ extension ExternalProfile {
             try invoke(clang, "Clang diagnostic link", ["trace.o", "methods.o", "-o", "trial"])
             let sampled = try json(invoke(url("trial"), "Native sampling", ["sample"], timeout: 15, limit: 2 * 1024 * 1024))
             guard let stacks = sampled["stacks"] as? [[UInt64]], stacks.count <= 2048,
+                  let ticks = sampled["ticks"] as? [Int], ticks.count == stacks.count,
+                  let span = sampled["span"] as? Int, (1...15_000_000_000).contains(span),
+                  ticks.allSatisfy({ (0...span).contains($0) }), zip(ticks, ticks.dropFirst()).allSatisfy({ $0 <= $1 }),
                   stacks.allSatisfy({ (1...32).contains($0.count) }) else {
                 throw IDEError("The native profiler returned an invalid sample series.")
             }
@@ -854,7 +867,8 @@ extension ExternalProfile {
             }
             try check()
             var report = NativeProfileMap(definitions: definitions, source: source)
-                .aggregate(stacks: stacks, addresses: addresses, symbols: symbols)
+                .aggregate(stacks: stacks, ticks: ticks, addresses: addresses, symbols: symbols)
+            report["sampleSpanNs"] = span
             let denominator = Double(iterations) * 1e6
             report["format"] = "impulse.cradle.1"
             report["route"] = "native"

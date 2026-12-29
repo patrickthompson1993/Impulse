@@ -69,7 +69,7 @@ Use **Open JFR** to read an existing, complete local `.jfr` file up to 96 MiB wi
 
 With the service running, choose **Heap histogram**, select its PID and confirm **Count objects**. Counting can pause the service. Repeat after exercising the workload and choose the first snapshot under **Compare recording**. Confirm you chose the same process each time. Reports are paired by displayed entry name, which multiple processes can share.
 
-Sort by **Δ size** or **Δ objects** and choose **Grew in size**, **Shrank in size**, **Added classes** or **Removed classes**. Select a class to inspect its earlier count, shallow size and source declaration when available. **Project only** includes classes and arrays matched to an unambiguous source declaration. When another JFR recording of the same target sampled the class, **View allocation sites** opens those samples.
+Sort by **Δ size** or **Δ objects** and choose **Grew in size**, **Shrank in size**, **Added classes** or **Removed classes**. Select a class to inspect its earlier count, shallow size and source declaration when available. **Project only** includes classes and arrays matched to an unambiguous source declaration. Choose **Swap snapshots** to examine the earlier snapshot while keeping the selected class in view.
 
 The JDK histogram counts all objects, including unreachable objects awaiting collection. Each size covers the object itself and excludes its references. The report groups matching binary names across class loaders and omits object contents. Growth alone cannot establish a leak or identify which individual objects survived. On exceptionally large heaps the viewer keeps up to 16,000 of the largest classes, labels incomplete results and disables comparison.
 
@@ -81,6 +81,7 @@ On desktop, choose **Open HPROF** and select an existing, uncompressed HotSpot `
 2. Follow the immediate dominator to see the closest object every recorded route from a garbage collection (GC) root must cross. An object can have several direct references yet only one immediate dominator. Inspect its largest dominated children to see what would lose its path to the roots if that object disappeared.
 3. Follow **Shortest path toward a GC root** to inspect one concrete chain of references, including static fields and array elements. Other paths may exist. **Back to previous selection** retraces the inspection. **Go to source** opens a matching class declaration.
 4. In **Classes**, compare two dumps of the same workload. Both reports need complete class lists and matching ID widths. Class names combine loaders. Rows such as `#2` identify objects only within one report. The comparison uses class names, so it cannot establish that a particular object survived.
+5. Choose a change measure. **Retained** ranks changes in payload held by each class, **Own** counts its serialized fields or elements, **Instances** counts all of its objects, **Reachable** counts those with root paths and **Covered** includes dominated objects of other classes. Filter by increase, decrease, newly present or removed classes. The inspector shows before, after and change for all five measures. **Swap snapshots** opens the other side, including its own largest retaining instance and root path when available.
 
 **Reading the sizes.** Own payload counts the serialized instance fields or array elements, using the dump's four- or eight-byte ID width for references. Class objects contribute zero own payload. Actual heap sizes can differ because of compressed references, JVM headers and alignment. [OpenJDK heap dump format](https://github.com/openjdk/jdk21u/blob/master/src/hotspot/share/services/heapDumper.cpp)
 
@@ -89,6 +90,19 @@ Retained payload adds the reachable objects dominated by a row, including the ro
 **Graph details** reports unresolved references, skipped links and truncated paths. The analysis models runtime class and loader links, excludes `java.lang.ref.Reference.referent`, and ignores unresolved targets. Unrecorded or excluded references can change ownership. Unreachable objects contribute only to class counts and own payload.
 
 The reader accepts a single unsegmented or segmented HPROF 1.0.1 or 1.0.2 dump up to 256 MiB. It rejects graphs above 1.5 million objects, 8 million links, 500,000 roots, 65,536 classes or 1.5 million fields. It calculates dominance on the full accepted graph. The shareable summary keeps up to 2,000 largest reachable objects, 3,000 class groups and 18,000 linked inspection rows, including up to 12 leading children per primary object. A warning identifies missing paths. Object contents, original object IDs, field names and file paths stay out of the summary.
+
+### Connect allocation sites to retained objects
+
+Keep the JFR recording, histogram and dump summary in the same Profiler session. For example, to investigate a growing population of byte arrays, follow these steps.
+
+1. Select **Object types** in JFR and choose `byte[]`. The inspector lists matching histogram and dump entries across the six most recent recordings. Confirm each recording number and workload before using it. Impulse can match class names across unrelated JVMs and loaders.
+2. Choose **View heap counts** to check the exact shallow count at a snapshot. If two complete histograms match, select the earlier one under **Compare recording**.
+3. Choose **View retained objects** to inspect the matching class in a dump. If you started from a class list instead, select **Focus class**. **Exact name** separates the selected class from similarly named inner classes and higher-dimensional arrays.
+4. In **Class history**, choose a measure and select a snapshot bar as the baseline. Bars show the selected measure relative to its largest value across compatible snapshots. The order and time reflect when you opened each recording. Check the capture order before interpreting growth. Only complete class lists can participate. **Absent** means the class does not appear in that list.
+5. In **Instances in report**, select a specific object to see its owner and root path. The heading counts the reachable instances present in this summary and the total reachable in the dump. Use **More instances** for the next 20 included objects. **Back to previous selection** returns to the class.
+6. Choose **View allocation sites** to return to the sampled stacks that allocated that type. With multiple recordings, select a number first. The summary reflects the entire selected recording, including samples outside earlier thread and time filters.
+
+JFR estimates allocation during a time interval. A histogram counts objects at an instant. A dump records an object graph and its serialized payload. The links use the class name only. They cannot tell which allocation produced a specific surviving object. Missing samples or truncated summaries can leave a class without a link.
 
 ### Compare activity across threads
 
@@ -124,6 +138,25 @@ Impulse assigns the entire operation to its finish time. A read that ends just i
 1. Choose a JVM method in **Hotspots**. The line table in the inspector ranks its observed lines by self weight, with a bar for inclusive weight. A single recursive sample can touch two different lines. Each line counts once even if the same stack visits it repeatedly.
 2. Choose a row, or change **Methods** to **Source lines**. This groups stacks by class, method signature and line number. Missing line information stays in its own group. Changing the grouping clears the current path filter.
 3. Use **View callers** to trace just that line through its callers. **Self only** narrows the tree to stacks ending on the selected line. Choose **Show whole method** to return to the method and see the other observed lines.
+
+### Find the project code behind a library call
+
+In a JVM recording, select an external method in **Hotspots** and choose **Find project code**. This keeps only stacks passing through that method. Use **Self only** to require the method at the end of a stack. To start with all measured stacks instead, choose **Project code** directly.
+
+- Each stack contributes once to its deepest matched source line. **At line** counts work ending there. **In callees** counts work ending farther down the stack, for example in a library. Their sum is **Attributed**. A recursive stack still counts once.
+- The coverage bar includes stacks with no matching source in the denominator. Unresolved frames may reflect missing line numbers, unloaded source, duplicate names across modules, compiler transformations or files outside this workspace. A Java file can declare multiple classes. The same index used by the editor also recognizes nested classes and Kotlin file facades.
+- Choose a callee in the inspector or **All paths through line** to investigate all stacks through that source location. This replaces the previous method filter. A stack can pass through this line yet be attributed to a deeper project line.
+- With a baseline, **Δ pp** compares the share attributed to matching method signatures and lines. Compare the coverage of both recordings before drawing conclusions. The regular **Project only** checkbox just hides unmapped hotspots and preserves the original self and inclusive measurements.
+
+When the JVM index cache is enabled, a match can exist before its source has been read. Choose **Load matched sources** in a recording, heap histogram or heap dump. Each click reads up to 64 unambiguous Java or Kotlin files with a combined listed size of up to 4 MiB. Impulse verifies the disk stamps, refreshes source links and keeps your filters. Repeat to load the next batch. Opening a report alone never reads extra files. A report cannot supply a path for this action.
+
+### Show costs directly in the editor
+
+Choose a hotspot with a source location, then **Show editor heatmap**. Impulse jumps to that code and adds badges beside measured lines across matching files. Hover over a badge to see the inclusive share, raw amount and work ending on the line. Click to reopen the hotspot with the original measurement filters. When several sites share a line, the badge opens the busiest one.
+
+The denominator includes all stacks in the selected metric, thread, time range and call filter, even stacks without a source match. Each line counts once per stack. A caller and its callee may both show 100%. A heatmap opened from **Project code** shows attributed shares instead. A Cradle trace counts work in one traced invocation. Native Cradle and JVM CPU percentages count samples. Allocation percentages use estimated bytes.
+
+Right-click a badge or choose **Remove editor heatmap** in the profiler toolbar to clear it. Impulse also clears badges when a marked document changes, the workspace closes or the recording leaves history. For attached sessions and imported files, check that the source revision matches before relying on a line number.
 
 ### Check what changed
 
@@ -178,4 +211,4 @@ The external fixture attaches only to a test JVM it starts itself. It waits for 
 
 The heap fixture checks graph dominance against a separate reachability calculation on 18,000 seeded graphs and a chain of 1.5 million objects. It then reads a real JDK heap dump containing a cycle, inherited fields, shared and exclusive arrays, and a weak reference. The browser test verifies the owner's expected payload and opens its declaration from the shortest path.
 
-The browser test opens the measured reports offline and replays them through the desktop bridge contract. It exercises filtering, source navigation, comparison, range selection, malformed input and JSON export. Timing and sample counts vary on every run.
+The browser test opens the measured reports offline and replays them through the desktop bridge contract. It follows an array class from JFR into the heap dump and histogram. Additional controlled reports test class history, baseline changes, object selection and recording eviction. It also exercises filtering, source navigation, range selection, malformed input and JSON export. Timing and sample counts vary on every run.

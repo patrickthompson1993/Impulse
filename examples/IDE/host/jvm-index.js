@@ -437,6 +437,37 @@ const jvmIndex=(()=>{
     }
     if(!Array.isArray(signatures)||signatures.length>methods.length)return false
     const offset=x=>Number.isSafeInteger(x)&&x>=0,flag=x=>x===0||x===1,declared=new Set()
+    if(packet.contracts!==undefined||packet.overrides!==undefined||packet.hierarchy!==undefined){
+      const roles=new Map(methods.map(row=>[row[1].join(),row[0]]))
+      if(roles.size!==methods.length)return false
+      for(const key of ['contracts','overrides','hierarchy']){
+        const links=packet[key]===undefined?[]:packet[key]
+        const contract=key==='contracts'
+        if(!Array.isArray(links)||links.length>(contract?methods.length:200000))return false
+        const seen=new Set()
+        for(const edge of links){
+          if(!Array.isArray(edge)||edge.length!==(contract?5:4)||!edge.every(offset))return false
+          const a=edge.slice(0,2).join(),b=edge.slice(2,4).join()
+          const child=roles.get(a),parent=roles.get(b),id=contract?a:edge.join()
+          if(a===b||seen.has(id)||child===undefined||parent===undefined||
+            (key==='hierarchy'?child<4:child>1)||(key==='overrides'?parent>1:parent<4)||
+            contract&&(edge[0]!==edge[2]||edge[4]>7||(edge[4]&5)===5))return false
+          seen.add(id)
+        }
+      }
+    }
+    if(packet.placement!==undefined){
+      const row=packet.placement
+      if(!packet.selection||!Array.isArray(row)||row.length!==3||!row.every(offset)||
+        row[0]>=row[1]||row[2]>2||row[0]>packet.selection?.[0]?.[1]||row[1]<packet.selection?.[0]?.[2])return false
+    }
+    if(packet.constants!==undefined){
+      if(!Array.isArray(packet.constants)||packet.constants.length>methods.length)return false
+      for(const row of packet.constants){
+        if(!Array.isArray(row)||row.length!==7||!row.every(offset)||!files[row[0]]||
+          row[2]>=row[1]||row[1]>=row[4]||row[4]>=row[5]||row[5]>row[3]||row[6]<1||row[6]>9)return false
+      }
+    }
     if(packet.selection!==undefined){
       const items=packet.selection,head=items?.[0]
       if(!Array.isArray(items)||items.length>513||!Array.isArray(head)||head.length!==4||!head.every(offset)||
@@ -450,7 +481,7 @@ const jvmIndex=(()=>{
     if(!Array.isArray(bodies)||bodies.length>methods.length||!Array.isArray(movable)||
       movable.length>files.length||movable.some(index=>!offset(index)||!files[index]))return false
     for(const row of bodies){
-      if(!Array.isArray(row)||row.length!==5||!row.every(offset)||!files[row[0]]||row[4]>31||
+      if(!Array.isArray(row)||row.length!==5||!row.every(offset)||!files[row[0]]||row[4]>127||
         row[2]>row[1]||row[1]>=row[3]||declared.has(row.slice(0,2).join()))return false
       declared.add(row.slice(0,2).join())
     }
@@ -486,6 +517,7 @@ const jvmIndex=(()=>{
     if(!java||!kotlin||packets.some(p=>p.interop?.version!==1||!Array.isArray(p.interop.foreign))||
       !Array.isArray(kotlin.interop.exports))return
     const files=java.files.concat(kotlin.files),methods=[],bodies=[],signatures=new Map(),declarations=new Map(),exportable=new Set()
+    const contracts=[],hierarchy=[],overrides=[],blocked=new Set()
     const shift=(p,n)=>[p[0]+n,...p.slice(1)]
     const offset=java.files.length
     const isPoint=(s,files)=>Array.isArray(s)&&s.length===2&&s.every(i=>Number.isSafeInteger(i)&&i>=0)&&!!files[s[0]]
@@ -493,6 +525,10 @@ const jvmIndex=(()=>{
     for(const packet of [java,kotlin]){
       const n=packet===java?0:offset
       for(const body of packet.bodies||[])bodies.push(shift(body,n))
+      const include=(records,dest)=>{
+        for(const [a,b,c,d,...rest] of records||[])dest.push([a+n,b,c+n,d,...rest])
+      }
+      include(packet.contracts,contracts);include(packet.hierarchy,hierarchy);include(packet.overrides,overrides)
       for(const [flag,...points] of packet.methods){
         const row=[flag,...points.map(p=>shift(p,n))],key=row[1].join()
         if(declarations.has(key))return
@@ -516,19 +552,45 @@ const jvmIndex=(()=>{
         exported.set(name,null)
       }else{exported.set(name,row);row[0]=1}
     }
-    const linked=new Set()
+    // A read-only interface declaration also needs a JVM descriptor to link
+    // an override or a call from Java. It does not become editable alone.
+    const domain=new Map()
+    if(kotlin.interop.members!==undefined&&!Array.isArray(kotlin.interop.members))return
+    for(const pair of kotlin.interop.members||[]){
+      if(!Array.isArray(pair)||pair.length!==2||!isKey(pair[0])||!isPoint(pair[1],kotlin.files))return
+      const [name,site]=pair,row=declarations.get(shift(site,offset).join())
+      if(!row||[2,3].includes(row[0]))return
+      if(domain.has(name)){
+        const other=domain.get(name)
+        if(other)blocked.add(other)
+        blocked.add(row);domain.set(name,null)
+      }else domain.set(name,row)
+    }
+    const linked=new Set(),relations=new Set()
     for(const source of [java,kotlin]){
       const n=source===java?0:offset
+      const destination=dest=>n?declarations.get(dest.join()):domain.has(dest)?domain.get(dest):exported.get(dest)
+      if(source.interop.parents!==undefined&&!Array.isArray(source.interop.parents))return
+      for(const edge of source.interop.parents||[]){
+        if(!Array.isArray(edge)||edge.length!==3||![0,1].includes(edge[0])||!isPoint(edge[1],source.files)||
+          (n?!isPoint(edge[2],java.files):!isKey(edge[2])))return
+        const [method,site,dest]=edge,child=declarations.get(shift(site,n).join()),parent=destination(dest)
+        if(!child)return
+        if(!parent){if(method)blocked.add(child);continue}
+        const link=child[1].concat(parent[1]),key=link.join()
+        if(!relations.has(key))(method?overrides:hierarchy).push(link)
+        relations.add(key)
+      }
       for(const group of source.interop.foreign){
         if(!Array.isArray(group)||group.length!==4)return
         const [dest,eligible,sites,calls]=group
         if(![0,1].includes(eligible)||!Array.isArray(sites)||!(calls===null||Array.isArray(calls))||
           (n?!isPoint(dest,java.files):!isKey(dest)))return
-        const row=n?declarations.get(dest.join()):exported.get(dest)
+        const row=destination(dest)
         if(!row)continue // SDK, dependency or unsupported declaration.
         if(row[0]>=2||linked.has(row))return
         linked.add(row)
-        if(!eligible)row[0]=0
+        if(!eligible){row[0]=0;blocked.add(row)}
         for(const site of sites){
           if(!Array.isArray(site)||!isPoint(site.slice(0,2),source.files))return
           row.push(shift(site,n))
@@ -542,7 +604,13 @@ const jvmIndex=(()=>{
         }
       }
     }
-    const result={language:'JVM',files,methods,bodies,signatures:[...signatures.values()]}
+    for(const row of contracts){
+      const decl=declarations.get(row.slice(0,2).join())
+      if(blocked.has(decl)){row[4]=row[4]&2|4;decl[0]=0}
+    }
+    const result={language:'JVM',files,methods,bodies,contracts,hierarchy,overrides,signatures:[...signatures.values()]}
+    result.constants=[...(java.constants||[]),...(kotlin.constants||[]).map(row=>shift(row,offset))]
+    if(java.placement||kotlin.placement)result.placement=java.placement||kotlin.placement
     if(java.selection&&kotlin.selection)return
     if(java.selection)result.selection=java.selection
     if(kotlin.selection)result.selection=[shift(kotlin.selection[0],offset),...kotlin.selection.slice(1)]
@@ -600,7 +668,7 @@ const jvmIndex=(()=>{
       const path=files[index].path,item=byFile.get(path)?.get(offset)
       if(item&&item.target.start===offset&&item.target.path===path&&
         end<=db.sources[path]?.length&&end>=offset+item.target.word.length)
-        item.body={start,end,static:!!(bits&1),private:!!(bits&2),public:!!(bits&4),local:!!(bits&8),movable:!!(bits&16)}
+        item.body={start,end,static:!!(bits&1),private:!!(bits&2),public:!!(bits&4),local:!!(bits&8),movable:!!(bits&16),abstract:!!(bits&32),intHelper:!!(bits&64)}
     }
     for(const row of packet.signatures||[]){
       const [index,start]=row[0],path=files[index].path
@@ -609,8 +677,72 @@ const jvmIndex=(()=>{
         item.signature={files:packet.files,row}
     }
     const table={byFile,byMethod,current,compiler,templates,methods,variables,packet}
+    linkHierarchy(table)
     if(mixed||kt)db.k2=table
     if(mixed||!kt)db.javac=table
+  }
+  // Edges come from compiler identities, never class or method names alone.
+  // Keep the graph separate from the disk cache and discard it as soon as
+  // a file changes. Only source declarations have navigable coordinates.
+  function linkHierarchy({packet,byFile}){
+    const declared=(file,offset)=>{
+      const path=packet.files[file],item=byFile.get(path)?.get(offset)
+      return item?.target.path===path&&item.target.start===offset?item:undefined
+    }
+    for(const [file,offset,ownerFile,point,flags] of packet.contracts||[]){
+      const item=declared(file,offset),owner=declared(ownerFile,point)
+      if(!item)continue
+      const property=item.mixed&&item.target.path.endsWith('.java')&&/^(get|set|is)[A-Z]/.test(item.target.word)
+      item.contract={owner,editable:!!(owner&&(flags&1)&&!property),abstract:!!(flags&2),external:!!(flags&4)}
+      if(item.contract.external)item.rename=false
+      if(owner)(owner.members??=[]).push(item)
+    }
+    for(const relation of ['hierarchy','overrides']){
+      for(const [a,b,c,d] of packet[relation]||[]){
+        const child=declared(a,b),parent=declared(c,d),method=relation==='overrides'
+        if(method){
+          if(child)child.rename=false
+          if(parent)parent.rename=false
+        }
+        if(!child||!parent||method&&child.target.word!==parent.target.word){
+          if(child)child.incomplete=true
+          if(parent)parent.incomplete=true
+          continue
+        }
+        ;(child.parents??=new Set()).add(parent)
+        ;(parent.children??=new Set()).add(child)
+      }
+    }
+  }
+  function walkHierarchy(root,directions){
+    const seen=new Set([root]),queue=[{item:root,depth:0}]
+    for(let i=0;i<queue.length;i++){
+      const {item,depth}=queue[i]
+      for(const direction of directions)for(const next of item[direction]||[]){
+        if(seen.has(next))continue
+        queue.push({item:next,depth:depth+1})
+        seen.add(next)
+      }
+    }
+    return queue
+  }
+  function hierarchy(item,concrete=false){
+    if(!item||!['class','interface','method'].includes(item.target.kind))
+      throw Error('Select a project class, interface or method declaration, or one of its resolved uses.')
+    const method=item.target.kind==='method'
+    const parents=concrete?[]:walkHierarchy(item,['parents']).slice(1)
+    const children=walkHierarchy(item,['children']).slice(1).filter(({item})=>!concrete||
+      (method?item.contract&&!item.contract.abstract:item.target.kind==='class'&&item.body&&!item.body.abstract))
+    const members=method||concrete?[]:Array.from(item.members||[],item=>({item,depth:0}))
+    return {parents,children,members,method}
+  }
+  function family(binding){
+    if(binding?.target.kind!=='method'||!binding.children&&!binding.parents)return
+    const members=walkHierarchy(binding,['parents','children']).map(x=>x.item)
+    const complete=!members.some(x=>x.incomplete||x.contract?.external)
+    const supported=members.every(x=>x.contract?.editable&&x.target.word===binding.target.word&&
+      !x.sites.some(s=>s.sharedImport)&&!x.target.junit&&!x.target.runnable)
+    return {mode:cr('jvm.familyMode',members.length,complete,supported),members,sites:members.flatMap(x=>x.sites)}
   }
   function binding(db,file,token){
     const table=file.style.java?db.javac:db.k2
@@ -678,6 +810,61 @@ const jvmIndex=(()=>{
     }
     return {edits,begin,peers,project}
   }
+  // A family edit must preserve every source reference and override in the
+  // compiler's graph. Recompilation alone can silently rebind an overload.
+  function projectedGraph(packet,project,membersOnly=false){
+    const fingerprints=new Set()
+    const at=(file,offset)=>project(packet.files[file],offset)
+    for(const [flags,decl,...refs] of packet.methods){
+      if(membersOnly&&(flags===2||flags===3))continue
+      const owner=at(...decl)
+      if(!owner)return
+      const sites=refs.map(ref=>at(...ref))
+      if(sites.some(s=>!s))return
+      fingerprints.add(JSON.stringify(['declaration',owner,flags,refs.length]))
+      sites.forEach((site,i)=>fingerprints.add(JSON.stringify(['use',owner,site,refs[i][2]||0])))
+    }
+    for(const relation of ['contracts','overrides','hierarchy']){
+      for(const [a,b,c,d,bits] of packet[relation]||[]){
+        const child=at(a,b),base=at(c,d)
+        if(!child||!base)return
+        fingerprints.add(JSON.stringify([relation,child,base,bits]))
+      }
+    }
+    return fingerprints
+  }
+  function familyPlan(db,binding,replacement){
+    const {target}=binding,table=target.path.endsWith('.kt')?db.k2:db.javac
+    const group=family(binding)
+    if(!table?.current()||table.byMethod.get(target)!==binding||group?.mode!=='verify')
+      throw Error('This override family is incomplete or changed. Sync and check the hierarchy again.')
+    if(!/^[A-Za-z_]\w*$/.test(replacement)||db.names.has(replacement)||
+      group.members.some(x=>db.files.get(x.target.path)?.style.keywords.has(replacement)))
+      throw Error('Choose a new method name valid in all affected languages.')
+    const build=transform(db,target),positions=new Map(),byFile=new Map()
+    for(const site of group.sites){
+      if(!byFile.has(site.path))byFile.set(site.path,[])
+      byFile.get(site.path).push(site)
+    }
+    for(const [path,sites] of byFile){
+      const out=build.begin(path)
+      let cursor=0
+      for(const site of sites.sort((a,b)=>a.start-b.start)){
+        if(site.start<cursor||out.source.slice(site.start,site.end)!==target.word)
+          throw Error('An override or caller changed. Sync and repeat the rename.')
+        out.copy(cursor,site.start)
+        positions.set(path+'\0'+site.start,path+'\0'+out.position)
+        out.write(replacement)
+        cursor=site.end
+      }
+      out.copy(cursor,out.source.length)
+      out.finish()
+    }
+    const graph=projectedGraph(table.packet,(path,start)=>positions.get(path+'\0'+start)||build.project({path,start}))
+    if(!graph)throw Error('Could not verify every method and caller. Sync and repeat the rename.')
+    return {edits:build.edits,family:graph,files:new Set(table.packet.files),
+      proof:group.members.length+' related declarations · project callers and overrides verified · check external callers'}
+  }
   function methodSpan(db,binding){
     const {target,body}=binding,source=db.sources[target.path]
     if(!body||typeof source!=='string'||body.start>target.start||body.end<target.start+target.word.length||
@@ -743,6 +930,184 @@ const jvmIndex=(()=>{
     if(captures.size>32)throw Error('Extract a smaller calculation with at most 32 inputs.')
     const result=cr('jvm.extractionType',kt,head[3])
     return {binding,table,kt,selection,captures:[...captures.values()],uses,result,typeCode:head[3]}
+  }
+  function localPlan(db,info,name){
+    const {table,kt,selection,uses,result,typeCode}=info,{path,start,end}=selection
+    const style=db.files.get(path)?.style,placement=table.packet.placement
+    if(!table.current())throw Error('Source changed. Repeat the extraction.')
+    if(!placement)throw Error('Select a return value or local initializer inside a block. Avoid conditional or earlier side effects.')
+    if(!/^[\p{L}_][\p{L}\p{N}_]*$/u.test(name)||style.keywords.has(name)||style.types.has(name)||name==='_')
+      throw Error('Use a variable name beginning with a letter or underscore.')
+    if(db.files.get(path).tokens.some(t=>t.v===name))
+      throw Error('Choose a new name. '+name+' already appears in this file.')
+    const [statement,stop,kind]=placement,build=transform(db,{path}),out=build.begin(path),{source}=out
+    if(statement>=start||stop>source.length||stop<end||kind&&(!kt||stop!==end||!/^=\s*$/.test(source.slice(statement,start))))
+      throw Error('Could not verify the containing statement. Select a simpler calculation.')
+    const prefix=cr('jvm.localBinding',kt,name,result)
+    const point=offset=>path+'\0'+offset
+    const line=source.lastIndexOf('\n',statement-1)+1,indent=/^[ \t]*/.exec(source.slice(line))[0]
+    const split=source.slice(line,statement)===indent
+    const newline=source.includes('\r\n')?'\r\n':'\n'
+    const nested=indent+(indent.includes('\t')?'\t':'    ')
+    if(kind){
+      const head=source.slice(0,statement).trimEnd().length
+      out.copy(0,head)
+      out.write((kind===2?': '+result:'')+' {'+newline+nested)
+    }else out.copy(0,statement)
+    const declaration=point(out.position+(kt?4:prefix.length-name.length-3))
+    out.write(prefix)
+    const expression={path,start:out.position}
+    const references=uses.map(({token,capture})=>[out.position+(token.start-start),capture.code])
+    out.copy(start,end)
+    expression.end=out.position
+    if(kind)out.write(newline+nested+'return ')
+    else{
+      if(!kt||!split)out.write(';')
+      out.write(split?newline+indent:' ')
+      out.copy(statement,start)
+    }
+    const use=point(out.position)
+    out.write(name)
+    if(kind)out.write(newline+indent+'}')
+    out.copy(end,source.length)
+    out.finish()
+    return {edits:build.edits,declaration,expected:new Set([declaration,use]),files:new Set(table.packet.files),
+      flag:2,peers:build.peers(),selection:expression,typeCode,references,result,
+      proof:'compiled and confirmed '+result+' initializer and local reference'}
+  }
+  function inlinePlan(db,binding){
+    if(!binding?.rename||binding.target.kind!=='variable')throw Error('Choose an immutable local declaration or one of its uses.')
+    const {target,sites}=binding,{path,start,word}=target,file=db.files.get(path),kt=file.style.kt
+    const table=kt?db.k2:db.javac
+    if(!table?.current())throw Error('Sync the current sources before inlining.')
+    const {files,constants}=table.packet
+    const row=constants?.find(([index,offset])=>files[index]===path&&offset===start)
+    if(!row)throw Error('Choose a final Java local initialized with a literal calculation or a Kotlin val initialized with a literal.')
+    const [,,begin,stop,first,last,code]=row
+    const build=transform(db,target),out=build.begin(path),{source}=out
+    const literal=source.slice(first,last),uses=sites.filter(s=>s.path!==path||s.start!==start)
+    if(!uses.length)throw Error('This constant has no uses to inline.')
+    if(stop>source.length||last-first>16384||uses.length*(last-first)>512000||
+        source.slice(start,start+word.length)!==word||!/^\s*=\s*$/.test(source.slice(start+word.length,first).replace(/^\s*:\s*[\w.]+/,''))
+        ||/\/[/*]|\\u|"""/.test(source.slice(begin,stop)))
+      throw Error('Choose a small declaration without embedded comments or escaped source tokens.')
+    let from=begin,to=stop
+    if(kt&&source[to]===';')to++
+    const line=source.lastIndexOf('\n',from-1)+1
+    const tail=/^[ \t]*(?:\r?\n|$)/.exec(source.slice(to))
+    if(tail&&/^[ \t]*$/.test(source.slice(line,begin))){
+      from=line
+      to+=tail[0].length
+    }else while(/[ \t]/.test(source[to]||''))to++
+    out.copy(0,from)
+    const replacement=cr('jvm.inlineLiteral',kt,literal,code)
+    for(const use of uses){
+      const token=at(file,use.start)
+      if(use.path!==path||use.start<to||use.end>source.length||token?.v!==word||token.start!==use.start||
+          token.end!==use.end||source.slice(use.start,use.end)!==word)
+        throw Error('Inlining requires ordinary references in this file. Check string templates and escaped names.')
+      out.copy(to,use.start)
+      out.write(replacement)
+      to=use.end
+    }
+    out.copy(to,source.length)
+    out.finish()
+    return {edits:build.edits,files:new Set(files),deleted:true,expected:new Set(),peers:build.peers(),
+      proof:'compiled after replacing '+uses.length+' local '+(uses.length===1?'reference':'references')}
+  }
+  function inlineMethodPlan(db,binding){
+    const reason='Choose a private static Java method or private top-level Kotlin function over integers.'
+    if(!binding?.rename||binding.target.kind!=='method'||family(binding))throw Error(reason)
+    const {target,body}=binding,{path}=target,file=db.files.get(path),source=db.sources[path]
+    const kt=file.style.kt,table=kt?db.k2:db.javac
+    if(!table?.current()||table.byMethod.get(target)!==binding)throw Error('Sync the current sources before inlining.')
+    const eligible=body?.intHelper&&body.private&&body.static&&!body.local&&!!binding.signature
+    if(!eligible)throw Error(reason)
+    const {header,parameters,calls}=signatureInfo(db,binding),span=methodSpan(db,binding)
+    const clean=text=>!/(?:\/[/*]|\\u|\+\+|--|@)/.test(text)
+    const bounded=span.end-span.start<=4096&&calls.length<=512&&parameters.length<=32
+    const pure=calls.every(c=>c.path===path&&c.items.every(item=>item.harmless))
+    const mode=cr('jvm.inlineMethodMode',eligible,calls.length,pure,bounded)
+    if(mode==='unused')throw Error('No direct calls to inline. Use Safe Delete to remove an unused helper.')
+    if(mode==='effects')throw Error('Calls must use simple integer inputs in this file. Store side effects in separate statements first.')
+    if(mode!=='verify')throw Error('Inline a smaller helper with at most 32 parameters and 512 calls.')
+    const unsupported='Choose a single return expression with only integer literals, parameters, parentheses, +, − and ×.'
+    const after=source.slice(header.close+1,span.end)
+    const expr=kt?(after.match(/^\s*(?::\s*(?:kotlin\.)?Int\s*)?=\s*([\s\S]+?)\s*$/)||
+      after.match(/^\s*:\s*(?:kotlin\.)?Int\s*\{\s*return\s+([\s\S]+?)\s*;?\s*\}\s*$/)):
+      after.match(/^\s*\{\s*return\s+([\s\S]+?)\s*;\s*\}\s*$/)
+    const prefix=source.slice(span.start,target.start).trim()
+    if(!expr||!clean(source.slice(span.start,span.end))||
+      !(kt?/^private\s+fun$/:/^(?:private\s+static|static\s+private)\s+int$/).test(prefix))throw Error(unsupported)
+    const expression=expr[1],start=header.close+1+after.lastIndexOf(expression),end=start+expression.length
+    const tokens=file.tokens.filter(t=>t.start>=start&&t.end<=end),inputs=[]
+    const lookup=where=>table.byFile.get(path)?.get(where)?.target
+    const digits=/^(?:0|[1-9][0-9_]*)$/
+    let cursor=start,operand=true
+    for(const token of tokens){
+      if(source.slice(cursor,token.start).trim())throw Error(unsupported)
+      cursor=token.end
+      if(token.v==='('&&operand)continue
+      if(token.v===')'&&!operand)continue
+      if(['+','-'].includes(token.v)||token.v==='*'&&!operand){operand=true;continue}
+      if(!operand)throw Error(unsupported)
+      operand=false
+      if(token.color==='num'&&digits.test(token.v))continue
+      const origin=lookup(token.start)
+      const p=parameters.find(p=>p.name===token.v&&origin?.kind==='parameter'&&origin.path===path&&
+        p.from<=origin.start&&origin.start<p.to)
+      if(!p)throw Error(unsupported)
+      inputs.push({from:token.start-start,to:token.end-start,index:p.index})
+    }
+    if(operand||cursor!==end||inputs.length>128||parameters.some(p=>!inputs.some(a=>a.index===p.index)))throw Error(unsupported)
+    const build=transform(db,target),out=build.begin(path),claims=[]
+    // A substituted parameter can occur repeatedly. Project each read back
+    // to the original caller variable so a new binding fails verification.
+    const edits=[{start:span.from,end:span.to},...calls.map(call=>({start:call.start,end:call.close+1,call}))]
+    let pos=0,size=0
+    for(const edit of edits.sort((a,b)=>a.start-b.start)){
+      if(edit.start<pos)throw Error('Inline a nonrecursive helper without nested calls to itself.')
+      out.copy(pos,edit.start)
+      pos=edit.end
+      if(!edit.call)continue
+      const token=at(file,edit.start),prior=file.tokens[token?.i-1]?.v
+      if(token?.v!==target.word||token.start!==edit.start||prior==='.'||prior===':'||
+         !clean(source.slice(edit.start,edit.end)))throw Error('Inline ordinary calls without qualifiers, comments or escapes.')
+      const values=new Map()
+      for(const arg of edit.call.items){
+        const raw=arg.named?arg.text.replace(/^[\p{L}_][\p{L}\p{N}_]*\s*=\s*/u,''):arg.text
+        if(!/^[+-]?(?:0|[1-9][0-9_]*)$/.test(raw)){
+          const origin=lookup(arg.to-raw.length)
+          if(!origin||origin.word!==raw||origin.path!==path||!['variable','parameter'].includes(origin.kind))
+            throw Error('Use integer literals, Java primitive locals or integer parameters at every call.')
+          values.set(arg.index,{raw,origin})
+        }else values.set(arg.index,{raw})
+      }
+      let value='',copied=0
+      for(const input of inputs){
+        value+=expression.slice(copied,input.from)
+        const arg=values.get(input.index)
+        if(!arg)throw Error('Could not match every input. Sync and try again.')
+        const text=cr('jvm.inlineInput',kt,arg.raw)
+        if(arg.origin)claims.push([arg.origin,path+'\0'+(out.position+1+value.length+text.lastIndexOf(arg.raw))])
+        value+=text
+        copied=input.to
+      }
+      const replacement=cr('jvm.inlineLiteral',kt,value+expression.slice(copied),1)
+      size+=replacement.length
+      if(size>512000)throw Error('This expansion is too large to preview safely.')
+      out.write(replacement)
+    }
+    out.copy(pos,source.length)
+    out.finish()
+    const peers=build.peers()
+    for(const [owner,site] of claims){
+      const uses=peers.get(build.project(owner))
+      if(!uses)throw Error('Could not verify the input binding. Sync and try again.')
+      uses.push(site)
+    }
+    return {edits:build.edits,files:new Set(table.packet.files),deleted:true,exact:true,expected:new Set(),peers,
+      proof:'compiled '+calls.length+' inlined '+(calls.length===1?'call':'calls')+' · confirmed surviving references · check reflection'}
   }
   function extractionPlan(db,info,name){
     const {binding,table,kt,selection,captures,uses,result,typeCode}=info
@@ -950,7 +1315,20 @@ const jvmIndex=(()=>{
   // purity bit. The editor independently checks the intervening source so it
   // cannot silently discard a comment, spread, alias or unsupported use.
   function signatureInfo(db,binding){
-    if(!binding?.rename||!binding.signature)
+    const group=family(binding)
+    if(!group)return signatureShape(db,binding,false)
+    if(group.mode!=='verify')throw Error('A declaration in this override family is outside the project or cannot be edited.')
+    const related=group.members.map(member=>signatureShape(db,member,true))
+    const first=related[0]
+    if(related.some(shape=>shape.parameters.length!==first.parameters.length))
+      throw Error('The compiler could not match every parameter across these methods.')
+    // A parameter can be unused in the interface but essential in an override.
+    // Preserve each declaration's own parameter names, modifiers and types.
+    const parameters=first.parameters.map((p,i)=>({...p,used:related.some(s=>s.parameters[i].used)}))
+    return {...first,parameters,related,calls:related.flatMap(s=>s.calls)}
+  }
+  function signatureShape(db,binding,related){
+    if((related?!binding?.contract?.editable:!binding?.rename)||!binding.signature)
       throw Error('Choose a directly called method without defaults, varargs, type parameters or callable references.')
     const {target,sites,signature:{files,row}}=binding
     const kotlin=target.path.endsWith('.kt'),types=cr('jvm.parameterTypes',kotlin)
@@ -996,38 +1374,38 @@ const jvmIndex=(()=>{
     return {target,binding,header,calls,parameters,kotlin,types}
   }
   function signaturePlan(db,info,items){
-    const {target,binding,header,calls,parameters,kotlin,types}=info
+    const {target,binding,calls,parameters,kotlin,types}=info
+    const related=info.related||[info]
     const current=kotlin?db.k2:db.javac
-    if(!current?.current()||current.byMethod.get(target)!==binding)
+    if(!current?.current()||related.some(part=>current.byMethod.get(part.target)!==part.binding))
       throw Error('The source changed. Sync before changing the signature.')
     if(items.length>128)throw Error('Use at most 128 parameters.')
-    const retained=[],known=new Set(parameters.map(p=>p.name)),additions=[]
+    const retained=[],known=new Set(related.flatMap(part=>part.parameters.map(p=>p.name))),additions=[]
     const patterns={
       int:/^-?(?:0|[1-9]\d*)$/,long:/^-?(?:0|[1-9]\d*)L?$/,
       float:/^-?(?:0|[1-9]\d*)(?:\.\d+)?[fF]$/,double:/^-?(?:0|[1-9]\d*)\.\d+$/,
       boolean:/^(?:true|false)$/,string:/^"(?:[^"\\$\u0000-\u001f]|\\["\\ntrbf])*"$/
     }
-    const declarations=items.map(item=>{
+    for(const item of items){
       if(item.index!==-1){
         if(!Number.isSafeInteger(item.index)||!parameters[item.index]||retained.includes(item.index))
           throw Error('Each existing parameter can appear only once.')
         retained.push(item.index)
-        return parameters[item.index].text
+        continue
       }
       const {name,type,literal}=item
-      if(!/^[A-Za-z_]\w*$/.test(name)||name==='_'||syntax(target.path).keywords.has(name)||known.has(name)||db.names.has(name))
+      if(!/^[A-Za-z_]\w*$/.test(name)||name==='_'||related.some(part=>syntax(part.target.path).keywords.has(name))||known.has(name)||db.names.has(name))
         throw Error('Use an unused identifier for each new parameter.')
       known.add(name)
       if(!types.includes(type)||typeof literal!=='string'||literal.length>512||!patterns[type.toLowerCase()].test(literal))
         throw Error('Enter a '+type+' literal for every call. Expressions and interpolated strings are unsupported.')
       additions.push(item)
-      return cr('jvm.parameterText',kotlin,name,type)
-    })
+    }
     const moved=retained.some((id,i)=>i>0&&id<retained[i-1])
     const removed=parameters.filter(p=>!retained.includes(p.index))
     const dropsEffect=calls.some(c=>c.items.some(a=>!retained.includes(a.index)&&!a.harmless))
-    const named=call=>cr('jvm.canNameArguments',kotlin,call.path.endsWith('.kt'))
-    const movesEffect=moved&&calls.some(c=>!named(c)&&c.items.some(a=>!a.harmless))
+    const named=(part,call)=>cr('jvm.canNameArguments',part.kotlin,call.path.endsWith('.kt'))
+    const movesEffect=moved&&related.some(part=>part.calls.some(c=>!named(part,c)&&c.items.some(a=>!a.harmless)))
     const mode=cr('jvm.signatureMode',kotlin,moved,removed.some(p=>p.used),dropsEffect,movesEffect)
     if(mode==='used')throw Error('Remove the use of '+removed.find(p=>p.used).name+' in the method body before dropping that parameter.')
     if(mode==='drop')throw Error('A removed argument may have side effects. Keep the parameter or evaluate the expression separately.')
@@ -1035,24 +1413,29 @@ const jvmIndex=(()=>{
     if(!['positional','named'].includes(mode))throw Error('The signature could not be checked.')
     if(!moved&&!removed.length&&!additions.length)throw Error('Change at least one parameter.')
     const groups=new Map(),build=transform(db,target),expected=new Set(),shared=new Set(),expectedCalls=new Map()
+    const declarations=new Set()
     let declaration
     function change(part,values,order){
       groups.set(part.path+'\0'+part.start,{...part,values,order})
     }
-    change(header,items.map((p,i)=>p.index<0?{text:declarations[i]}:parameters[p.index]))
-    for(const call of calls){
-      if(mode==='named'&&named(call)){
-        const args=call.items.filter(a=>retained.includes(a.index)),values=[],order=[]
-        for(const a of args){
-          values.push(a.named?a:{...a,prefix:parameters[a.index].name+' = '})
-          order.push(items.findIndex(p=>p.index===a.index))
-        }
-        for(const p of additions){values.push({text:p.name+' = '+p.literal});order.push(items.indexOf(p))}
-        change(call,values,order)
-      }else change(call,items.map(p=>p.index===-1?{text:p.literal}:call.items[p.index]),items.map((_,i)=>i))
+    for(const part of related){
+      change(part.header,items.map(p=>p.index<0?
+        {text:cr('jvm.parameterText',part.kotlin,p.name,part.types[types.indexOf(p.type)])}:part.parameters[p.index]))
+      for(const call of part.calls){
+        if(named(part,call)){
+          const args=call.items.filter(a=>retained.includes(a.index)),values=[],order=[]
+          for(const a of args){
+            values.push(a.named?a:{...a,prefix:part.parameters[a.index].name+' = '})
+            order.push(items.findIndex(p=>p.index===a.index))
+          }
+          for(const p of additions){values.push({text:p.name+' = '+p.literal});order.push(items.indexOf(p))}
+          change(call,values,order)
+        }else change(call,items.map(p=>p.index===-1?{text:p.literal}:call.items[p.index]),items.map((_,i)=>i))
+      }
     }
     const grouped=new Map()
-    for(const site of binding.sites){
+    const allSites=related.flatMap(part=>part.binding.sites)
+    for(const site of allSites){
       if(!grouped.has(site.path))grouped.set(site.path,[])
       grouped.get(site.path).push(site)
     }
@@ -1078,6 +1461,7 @@ const jvmIndex=(()=>{
           const change=groups.get(path+'\0'+s.start)
           if(!change)continue
           if(change.order)expectedCalls.set(key,change.order)
+          else declarations.add(key)
           if(change.close>=end)invalid()
           out.copy(cursor,change.open+1);cursor=change.close
           if(change.values.length)out.write(change.prefix)
@@ -1096,21 +1480,32 @@ const jvmIndex=(()=>{
       render(0,out.source.length,0)
       out.finish()
     }
-    if(!declaration||expected.size!==binding.sites.length||expectedCalls.size!==calls.length||!build.edits[target.path])
+    if(!declaration||declarations.size!==related.length||expected.size!==allSites.length||expectedCalls.size!==calls.length||!build.edits[target.path])
       throw Error('The compiler could not verify every call. Sync and try again.')
-    return {edits:build.edits,declaration,expected,files:new Set(binding.signature.files),flag:1,shared,
+    const plan={edits:build.edits,declaration,declarations,expected,files:new Set(binding.signature.files),flag:1,shared,
       expectedCalls,arity:items.length,peers:build.peers()}
+    if(info.related){
+      plan.family=projectedGraph(current.packet,(path,start)=>build.project({path,start}),true)
+      if(!plan.family)throw Error('The compiler could not verify the hierarchy. Check each override and its callers.')
+      plan.proof='compiled '+related.length+' related declarations · verified '+calls.length+' calls and their argument order · check external callers'
+    }
+    return plan
   }
   // Compilation alone cannot catch a successful call that bound to another
   // overload. Require the new declaration and every use to match one group.
   function matchesCandidate(plan,packets){
     let packet=joinPackets(packets)
-    if(!packet||!plan.deleted&&(!plan.declaration||!plan.expected.size))return false
+    if(!packet||!plan.family&&!plan.deleted&&(!plan.declaration||!plan.expected.size))return false
     if(plan.rename){
       if(!packet.files.includes(plan.rename.to)||packet.files.includes(plan.rename.from))return false
       packet={...packet,files:packet.files.map(path=>path===plan.rename.to?plan.rename.from:path)}
     }
     if(packet.files.length!==plan.files.size||packet.files.some(p=>!plan.files.has(p)))return false
+    if(plan.family){
+      const graph=projectedGraph(packet,(path,start)=>path+'\0'+start,!!plan.expectedCalls)
+      if(!graph||graph.size!==plan.family.size||[...graph].some(link=>!plan.family.has(link)))return false
+      if(!plan.expectedCalls)return true
+    }
     const key=site=>packet.files[site[0]]+'\0'+site[1]
     if(plan.selection){
       const {path,start,end}=plan.selection,head=packet.selection?.[0]
@@ -1119,14 +1514,20 @@ const jvmIndex=(()=>{
       if(plan.references.some(([offset,code])=>references.get(offset)!==code))return false
     }
     if(plan.expectedCalls){
-      const row=packet.signatures?.find(r=>key(r[0])===plan.declaration)
-      if(!row||row[1].length!==plan.arity+2||row.length!==plan.expectedCalls.size+2)return false
-      const seen=new Set()
-      for(const call of row.slice(2)){
-        const site=key(call),order=plan.expectedCalls.get(site)
-        if(!order||seen.has(site)||call.length!==order.length+4||order.some((index,i)=>call[i+4][2]!==index))return false
-        seen.add(site)
+      const targets=plan.declarations||new Set([plan.declaration])
+      const seen=new Set(),heads=new Set()
+      for(const [symbol,params,...calls] of packet.signatures||[]){
+        const id=key(symbol)
+        if(!targets.has(id))continue
+        if(heads.has(id)||params.length!==plan.arity+2)return false
+        heads.add(id)
+        for(const call of calls){
+          const site=key(call),order=plan.expectedCalls.get(site)
+          if(!order||seen.has(site)||call.length!==order.length+4||order.some((index,i)=>call[i+4][2]!==index))return false
+          seen.add(site)
+        }
       }
+      if(heads.size!==targets.size||seen.size!==plan.expectedCalls.size)return false
     }
     let matched=0,peers=0
     const declarations=new Set()
@@ -1134,14 +1535,14 @@ const jvmIndex=(()=>{
       const declaration=key(row[1])
       if(declarations.has(declaration))return false
       declarations.add(declaration)
-      if(declaration!==plan.declaration){
+      if(plan.family||declaration!==plan.declaration){
         const peer=plan.peers?.get(declaration)
         if(peer){
           const actual=new Set(row.slice(1).map(key))
-          if(peer.some(site=>!actual.has(site)))return false
+          if(plan.exact&&actual.size!==peer.length||peer.some(site=>!actual.has(site)))return false
           peers++
         }
-        for(let i=1;i<row.length;i++)if(plan.expected.has(key(row[i]))&&!(row[i][2]===1&&plan.shared?.has(key(row[i]))))return false
+        if(!plan.family)for(let i=1;i<row.length;i++)if(plan.expected.has(key(row[i]))&&!(row[i][2]===1&&plan.shared?.has(key(row[i]))))return false
         continue
       }
       if(row[0]!==plan.flag||row.length!==plan.expected.size+1)return false
@@ -1153,7 +1554,7 @@ const jvmIndex=(()=>{
       if(seen.size!==plan.expected.size)return false
       matched++
     }
-    return peers===(plan.peers?.size||0)&&(plan.deleted?matched===0&&declarations.size===peers:matched===1)
+    return peers===(plan.peers?.size||0)&&(!!plan.family||(plan.deleted?matched===0&&declarations.size===peers:matched===1))
   }
   function resolve(db,file,t,includePossible=false){
     if(!t)return []
@@ -1290,5 +1691,5 @@ const jvmIndex=(()=>{
     return {prefix,items:[...items.values()].sort((a,b)=>a.priority-b.priority||a.label.localeCompare(b.label)).slice(0,90),signature,hover,call}
   }
   return {language,syntax,rowTokens,index,serialize,deserialize,cacheVersion,combine,update,resolve,usages,locate,complete,bindMethods,renamePlan,
-    signatureInfo,signaturePlan,deletePlan,moveInfo,movePlan,extractionInfo,extractionPlan,matchesCandidate}
+    hierarchy,family,familyPlan,signatureInfo,signaturePlan,deletePlan,moveInfo,movePlan,extractionInfo,extractionPlan,localPlan,inlinePlan,inlineMethodPlan,matchesCandidate}
 })()

@@ -19,6 +19,8 @@ public final class ImpulseSymbols {
     // ship a project-wide expression tree or any expression text to the UI.
     private int selectedFile = -1, selectionStart, selectionEnd, resultType;
     private final Map<Integer,Integer> references = new TreeMap<>();
+    private final List<List<Integer>> constants = new ArrayList<>();
+    private List<Integer> placement;
     private static int extractType(TypeMirror type) {
         if (type == null) return 0;
         return switch (type.getKind()) {
@@ -35,7 +37,7 @@ public final class ImpulseSymbols {
         var rows = new StringJoiner(",", ",\"selection\":[", "]");
         rows.add(List.of(selectedFile, selectionStart, selectionEnd, resultType).toString());
         references.forEach((offset, type) -> rows.add(List.of(offset, type).toString()));
-        return rows.toString();
+        return rows.toString() + (placement == null ? "" : ",\"placement\":" + placement);
     }
     private static final class Source extends SimpleJavaFileObject {
         final int index;
@@ -62,6 +64,7 @@ public final class ImpulseSymbols {
         final Set<Site> sharedImports = new TreeSet<>();
         Site declaration;
         boolean eligible;
+        boolean familyCandidate;
         boolean complete = true;
         int begin = -1, end = -1, attributes;
         int open = -1, close = -1;
@@ -85,6 +88,10 @@ public final class ImpulseSymbols {
     private Types types;
     private SourcePositions positions;
     private final StringJoiner foreign = new StringJoiner(",", "[", "]");
+    private final StringJoiner foreignParents = new StringJoiner(",", "[", "]");
+    private final Set<List<Integer>> hierarchy = new LinkedHashSet<>(), overrides = new LinkedHashSet<>();
+    private final List<List<Integer>> contracts = new ArrayList<>();
+    private final Set<Symbol> incompleteFamilies = new HashSet<>();
 
     // Kotlin is compiled before javac sees the Java units. A Kotlin member
     // therefore has no javac source position. Match the JVM binary owner,
@@ -101,16 +108,27 @@ public final class ImpulseSymbols {
             default -> throw new IllegalArgumentException("Could not resolve a JVM parameter type.");
         };
     }
+    private String binaryKey(Element e) {
+        TypeElement owner = e instanceof TypeElement type ? type : (TypeElement)e.getEnclosingElement();
+        var desc = new StringBuilder(elements.getBinaryName(owner));
+        if (e instanceof ExecutableElement method) {
+            desc.append('#').append(method.getSimpleName()).append('(');
+            for (var param : method.getParameters()) desc.append(descriptor(param.asType()));
+            desc.append(')');
+        }
+        return Base64.getEncoder().encodeToString(desc.toString().getBytes(StandardCharsets.UTF_8));
+    }
+    private boolean kotlin(TypeElement owner) {
+        return owner.getAnnotationMirrors().stream().anyMatch(a -> a.getAnnotationType().toString().equals("kotlin.Metadata"));
+    }
     private void linkKotlin() {
         for (var entry : symbols.entrySet()) {
             var m = entry.getValue();
             if (m.declaration != null || !(entry.getKey() instanceof ExecutableElement method) ||
                     !(method.getEnclosingElement() instanceof TypeElement owner) ||
-                    owner.getAnnotationMirrors().stream().noneMatch(a -> a.getAnnotationType().toString().equals("kotlin.Metadata")))
+                    !kotlin(owner))
                 continue;
-            var desc = new StringBuilder(elements.getBinaryName(owner)).append('#').append(m.name).append('(');
-            for (var param : method.getParameters()) desc.append(descriptor(param.asType()));
-            String key = Base64.getEncoder().encodeToString(desc.append(')').toString().getBytes(StandardCharsets.UTF_8));
+            String key = binaryKey(method);
             StringJoiner uses = new StringJoiner(",", "[", "]");
             for (Site s : m.uses) uses.add(s.json(false));
             for (Site s : m.sharedImports)
@@ -118,6 +136,94 @@ public final class ImpulseSymbols {
             String calls = m.editable ? "[" + String.join(",", m.calls) + "]" : "null";
             foreign.add("[\"" + key + "\"," + (m.complete && !unresolvedImports.contains(m.name) ? 1 : 0)
                     + "," + uses + "," + calls + "]");
+        }
+    }
+    private static boolean present(Symbol m) {
+        return m != null && m.complete && m.declaration != null;
+    }
+    private void parent(Element child, Element base, boolean mixed) {
+        Symbol from = symbols.get(child), to = symbols.get(base);
+        boolean method = child instanceof ExecutableElement;
+        if (present(from) && present(to)) {
+            if (from == to) return;
+            var p = from.declaration;
+            var q = to.declaration;
+            (method ? overrides : hierarchy).add(List.of(p.file, p.offset, q.file, q.offset));
+            return;
+        }
+        if (mixed && present(from) && (to == null || to.declaration == null) &&
+                kotlin(method ? (TypeElement)base.getEnclosingElement() : (TypeElement)base)) {
+            foreignParents.add("[" + (method ? 1 : 0) + "," + from.declaration.json(false)
+                    + ",\"" + binaryKey(base) + "\"]");
+        } else if (method) {
+            if (present(from)) incompleteFamilies.add(from);
+            if (present(to)) incompleteFamilies.add(to);
+        }
+    }
+    private final Map<TypeElement,Map<Name,List<ExecutableElement>>> members = new HashMap<>();
+    private Map<Name,List<ExecutableElement>> members(TypeElement owner) {
+        return members.computeIfAbsent(owner, parent -> {
+            var groups = new LinkedHashMap<Name,List<ExecutableElement>>();
+            for (var e : elements.getAllMembers(parent))
+                if (e.getKind() == ElementKind.METHOD && !e.getModifiers().contains(Modifier.STATIC) &&
+                        !e.getModifiers().contains(Modifier.PRIVATE))
+                    groups.computeIfAbsent(e.getSimpleName(), ignored -> new ArrayList<>()).add((ExecutableElement)e);
+            return groups;
+        });
+    }
+    // Use javac's override predicate in the concrete owner, including type
+    // substitutions, covariant returns and inherited implementations. Looking
+    // for identical text would also collect methods with unrelated overloads.
+    private void relationships(boolean mixed) {
+        for (var entry : symbols.entrySet()) {
+            if (!(entry.getKey() instanceof TypeElement owner) || !present(entry.getValue())) continue;
+            var parents = new ArrayList<TypeElement>();
+            for (var raw : types.directSupertypes(owner.asType())) {
+                if (!(types.asElement(raw) instanceof TypeElement base)) continue;
+                parents.add(base);
+                parent(owner, base, mixed);
+            }
+            for (var member : owner.getEnclosedElements()) {
+                if (member.getKind() != ElementKind.METHOD || member.getModifiers().contains(Modifier.STATIC) ||
+                        member.getModifiers().contains(Modifier.PRIVATE)) continue;
+                var method = (ExecutableElement)member;
+                for (var base : parents) {
+                    for (var inherited : members(base).getOrDefault(method.getSimpleName(), List.of())) {
+                        if (elements.overrides(method, inherited, owner)) parent(method, inherited, mixed);
+                    }
+                }
+            }
+            // An existing base-class method can implement an interface in a
+            // subclass even though the subclass declares no method of its own.
+            if (parents.size() > 1 && owner.getKind() == ElementKind.CLASS) {
+                for (var base : parents) {
+                    if (base.getKind() != ElementKind.INTERFACE) continue;
+                    for (var group : members(base).entrySet()) {
+                        for (var method : members(owner).getOrDefault(group.getKey(), List.of())) {
+                            if (owner.equals(method.getEnclosingElement()) || method.getModifiers().contains(Modifier.ABSTRACT)) continue;
+                            for (var inherited : group.getValue())
+                                if (!method.equals(inherited) && elements.overrides(method, inherited, owner))
+                                    parent(method, inherited, mixed);
+                        }
+                    }
+                }
+            }
+        }
+        for (var entry : symbols.entrySet()) {
+            if (!(entry.getKey() instanceof ExecutableElement method) || !present(entry.getValue()) ||
+                    !(method.getEnclosingElement() instanceof TypeElement owner)) continue;
+            Symbol m = entry.getValue(), enclosing = symbols.get(owner);
+            if (!present(enclosing)) continue;
+            var modifiers = method.getModifiers();
+            boolean permitted = !incompleteFamilies.contains(m) && !unresolvedImports.contains(m.name) &&
+                    !m.name.equals("main") && !modifiers.contains(Modifier.NATIVE) &&
+                    !modifiers.contains(Modifier.STATIC) && !modifiers.contains(Modifier.PRIVATE) &&
+                    method.getAnnotationMirrors().stream().allMatch(a -> a.getAnnotationType().toString().equals("java.lang.Override"));
+            m.familyCandidate = permitted;
+            var a = m.declaration;
+            var b = enclosing.declaration;
+            contracts.add(List.of(a.file,a.offset,b.file,b.offset,(permitted ? 1 : 0) |
+                    (modifiers.contains(Modifier.ABSTRACT) ? 2 : 0) | (incompleteFamilies.contains(m) ? 4 : 0)));
         }
     }
 
@@ -267,12 +373,69 @@ public final class ImpulseSymbols {
         }
         new TreePathScanner<Void, Void>() {
             private boolean inImport;
+            // Hoisting before a statement is only safe if every earlier
+            // operand is inert and evaluation cannot be skipped. In particular
+            // do not lift division out of a short circuit, branch or loop.
+            private boolean inert(TreePath path,ExpressionTree expr) {
+                if (expr instanceof LiteralTree) return true;
+                if (!(expr instanceof IdentifierTree)) return false;
+                var e=trees.getElement(new TreePath(path,expr));
+                return e instanceof VariableElement v && extractType(v.asType())!=0 &&
+                        (v.getKind()==ElementKind.LOCAL_VARIABLE || v.getKind()==ElementKind.PARAMETER);
+            }
+            private List<Integer> localPlacement(Tree expression) {
+                var parent=getCurrentPath();
+                Tree item=expression;
+                while (parent!=null) {
+                    Tree outer=parent.getLeaf();
+                    if ((outer instanceof ReturnTree r && r.getExpression()==item) ||
+                            (outer instanceof VariableTree v && v.getInitializer()==item)) {
+                        if (parent.getParentPath()==null || !(parent.getParentPath().getLeaf() instanceof BlockTree)) return null;
+                        int from=(int)positions.getStartPosition(unit,outer), to=(int)positions.getEndPosition(unit,outer);
+                        if (from<0 || to<selectionEnd || to>src.text.length() || src.text.charAt(to-1)!=';') return null;
+                        return List.of(from,to,0);
+                    } else if (outer instanceof BinaryTree binary) {
+                        if (binary.getLeftOperand()!=item && (binary.getKind()==Tree.Kind.CONDITIONAL_AND ||
+                                binary.getKind()==Tree.Kind.CONDITIONAL_OR || !inert(parent,binary.getLeftOperand()))) return null;
+                    } else if (!(outer instanceof ParenthesizedTree || outer instanceof TypeCastTree ||
+                            outer instanceof UnaryTree && Set.of(Tree.Kind.UNARY_PLUS,Tree.Kind.UNARY_MINUS,
+                                    Tree.Kind.LOGICAL_COMPLEMENT,Tree.Kind.BITWISE_COMPLEMENT).contains(outer.getKind()))) return null;
+                    item=outer;
+                    parent=parent.getParentPath();
+                }
+                return null;
+            }
+            private boolean literal(ExpressionTree tree) {
+                if (tree instanceof LiteralTree literal) return literal.getValue()!=null;
+                if (tree instanceof ParenthesizedTree p) return literal(p.getExpression());
+                if (tree instanceof UnaryTree op) return literal(op.getExpression());
+                if (tree instanceof BinaryTree op) return literal(op.getLeftOperand()) && literal(op.getRightOperand());
+                return false;
+            }
+            private void constant(VariableTree tree) {
+                ExpressionTree init=tree.getInitializer();
+                if (init==null || !(getCurrentPath().getParentPath().getLeaf() instanceof BlockTree) ||
+                        !(trees.getElement(getCurrentPath()) instanceof VariableElement local) ||
+                        local.getKind()!=ElementKind.LOCAL_VARIABLE || local.getConstantValue()==null ||
+                        !tree.getModifiers().getAnnotations().isEmpty() || !literal(init)) return;
+                var symbol=symbols.get(local);
+                int type=extractType(local.asType());
+                if (symbol==null || symbol.declaration==null || !symbol.eligible || type==0 ||
+                        type!=extractType(trees.getTypeMirror(new TreePath(getCurrentPath(),init)))) return;
+                int from=(int)positions.getStartPosition(unit,tree), to=(int)positions.getEndPosition(unit,tree);
+                int start=(int)positions.getStartPosition(unit,init), end=(int)positions.getEndPosition(unit,init);
+                if (from<0 || to<=from || to>src.text.length() || start<=from || end>to || end<=start ||
+                        src.text.charAt(to-1)!=';' || src.text.substring(from,start).indexOf(',')>=0) return;
+                constants.add(List.of(src.index,symbol.declaration.offset,from,to,start,end,type));
+            }
             @Override public Void scan(Tree tree, Void unused) {
                 if (src.index == selectedFile && tree instanceof ExpressionTree) {
                     var positions = trees.getSourcePositions();
                     long start = positions.getStartPosition(unit, tree), end = positions.getEndPosition(unit, tree);
-                    if (start == selectionStart && end == selectionEnd)
+                    if (start == selectionStart && end == selectionEnd) {
                         resultType = extractType(trees.getTypeMirror(new TreePath(getCurrentPath(), tree)));
+                        placement = localPlacement(tree);
+                    }
                     if (start >= selectionStart && end <= selectionEnd && end > start && tree instanceof IdentifierTree &&
                             trees.getElement(new TreePath(getCurrentPath(), tree)) instanceof VariableElement variable &&
                             (variable.getKind() == ElementKind.PARAMETER || variable.getKind() == ElementKind.LOCAL_VARIABLE))
@@ -306,7 +469,17 @@ public final class ImpulseSymbols {
                 m.attributes = (mods.contains(Modifier.STATIC) ? 1 : 0)
                         | (mods.contains(Modifier.PRIVATE) ? 2 : 0)
                         | (mods.contains(Modifier.PUBLIC) ? 4 : 0)
-                        | (movable(tree, mods) ? 16 : 0);
+                        | (movable(tree, mods) ? 16 : 0)
+                        | (mods.contains(Modifier.ABSTRACT) ? 32 : 0);
+                // Integer arithmetic is the first source-level inlining case.
+                // Retain compiler evidence even when the names are shadowed.
+                if ((m.attributes & 3) == 3 && !mods.contains(Modifier.SYNCHRONIZED)
+                        && element instanceof ExecutableElement fn && tree instanceof MethodTree method
+                        && fn.getReturnType().getKind() == TypeKind.INT && method.getBody() != null
+                        && method.getBody().getStatements().size() == 1
+                        && method.getBody().getStatements().get(0) instanceof ReturnTree
+                        && fn.getParameters().stream().allMatch(p -> p.asType().getKind() == TypeKind.INT))
+                    m.attributes |= 64;
             }
             // javac models a constructor as <init>. Record its source token
             // against the class, excluding synthetic default constructors.
@@ -365,7 +538,7 @@ public final class ImpulseSymbols {
                 } else m.uses.add(site);
                 if (m.editable && e instanceof ExecutableElement method) {
                     m.editable = !method.isVarArgs() && (declaration
-                            ? m.eligible && parameters(unit, src, getCurrentPath(), m, (MethodTree)tree)
+                            ? parameters(unit, src, getCurrentPath(), m, (MethodTree)tree)
                             : invocation(unit, src, getCurrentPath(), m, site, method));
                 }
             }
@@ -381,6 +554,7 @@ public final class ImpulseSymbols {
             }
             @Override public Void visitVariable(VariableTree t, Void p) {
                 if (t.getType() != null) record(t, t.getType());
+                constant(t);
                 return super.visitVariable(t, p);
             }
             @Override public Void visitMethod(MethodTree t, Void p) {
@@ -445,6 +619,7 @@ public final class ImpulseSymbols {
                 System.exit(1);
             }
             for (var unit : parsed) scan(unit);
+            relationships(mixed);
             if (mixed) linkKotlin();
         }
         // Numeric tuples only. The editor joins these onto its own tokens by
@@ -464,14 +639,16 @@ public final class ImpulseSymbols {
             rows.add(sites.toString());
             if (m.begin >= 0) bodies.add("[" + m.declaration.file + "," + m.declaration.offset + ","
                     + m.begin + "," + m.end + "," + m.attributes + "]");
-            if (eligible && !m.variable && !m.type) {
+            if ((eligible || m.familyCandidate) && !m.variable && !m.type) {
                 String plan = signature(m);
                 if (plan != null) signatures.add(plan);
             }
         }
-        String interop = mixed ? ",\"interop\":{\"version\":1,\"foreign\":" + foreign + "}" : "";
-        Files.writeString(output, "{\"methods\":" + rows + selectedTypes() + ",\"bodies\":" + bodies + ",\"signatures\":" +
-                (rows.length() + bodies.length() + signatures.length() + interop.length() < 8 * 1024 * 1024 - 96 ? signatures : "[]") + interop + "}");
+        String interop = mixed ? ",\"interop\":{\"version\":1,\"foreign\":" + foreign + ",\"parents\":" + foreignParents + "}" : "";
+        String locals=",\"constants\":" + constants + ",\"hierarchy\":" + hierarchy +
+                ",\"overrides\":" + overrides + ",\"contracts\":" + contracts;
+        Files.writeString(output, "{\"methods\":" + rows + selectedTypes() + locals + ",\"bodies\":" + bodies + ",\"signatures\":" +
+                (rows.length() + bodies.length() + locals.length() + signatures.length() + interop.length() < 8 * 1024 * 1024 - 96 ? signatures : "[]") + interop + "}");
     }
     public static void main(String[] args) throws Exception {
         var symbols = new ImpulseSymbols();

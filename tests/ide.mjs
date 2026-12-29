@@ -188,7 +188,7 @@ try{
   await call('replaceAll')
   await $('.searchProject').getByLabel('Find in files',{exact:true}).fill('0.96')
   await p.getByLabel('Replace in files',{exact:true}).fill('2.1')
-  await wait('.searchProject','1 results')
+  await wait('.searchProject','1 result in 1 file')
   await $('.searchProject').getByText('Review replacements').click()
   await $('#dialog[open] .modalFoot .danger').waitFor()
   assert.ok(await $('#dialog[open] .primary').last().isDisabled(),'failing tests must block replacements')

@@ -376,11 +376,13 @@ class Pane {
     const marks=S.problems.filter(d=>d.path===doc.path)
     const symbols=isJvm(doc.path)?jvm.symbols(doc.path):S.symbols.filter(s=>s.path===doc.path)
     const values=isJvm(doc.path)?jvm.annotations(doc.path):pinnedRun?.lines.get(doc.path)
+    const heat=typeof profiler==='undefined'?null:profiler.lineMarks?.(doc)
+    const grammar=pluginLanguages.get(doc.path)
     const brace=kernel.bracket(doc.source.charCodeAt(start))?start:start-1
     const mate=mateOf(doc,brace)
     const mini=S.prefs.minimap&&ink.clientWidth>=390
     this.minimap.hidden=!mini
-    const gutterWidth=kernel.gutter(doc.starts.length)*this.cell()+53
+    const gutterWidth=kernel.gutter(doc.starts.length)*this.cell()+53+(heat?.width||0)
     this.gutter.style.width=gutterWidth+'px'
     const offset=10+first*lh-top
     this.paint.style.transform='translate3d('+(-left)+'px,'+offset+'px,0)'
@@ -415,7 +417,7 @@ class Pane {
       line.className='sourceLine'+active
       const inline=S.prefs.inline&&warning&&warning.message
       const annotations=values?.get(no)
-      const cache=[annotations,text,JSON.stringify(rangeMarks),folded,inline,S.prefs.highlight,doc.path,isJvm(doc.path)?doc.rev+':'+jvm.indexVersion:0]
+      const cache=[annotations,text,JSON.stringify(rangeMarks),folded,inline,S.prefs.highlight,doc.path,grammar,grammar?doc.rev:isJvm(doc.path)?doc.rev+':'+jvm.indexVersion:0]
       if(!item.cache||cache.some((v,i)=>v!==item.cache[i])){
         line.replaceChildren()
         paintLine(line,text,rangeMarks,!S.prefs.highlight||!canHighlight(doc.path),doc,row)
@@ -428,10 +430,10 @@ class Pane {
       const isTest=/^\s*test\s+"/.test(text)&&isSource(doc.path)
       const point=doc.breakpoints.get(no)
       const bookmark=doc.bookmarks.has(no)
-      const markKey=[no,doc.path,text,folded,warning||/[\[{]/.test(text)?doc.rev:0,!!warning,isTest,sym?.name,point?.enabled,point?.condition,bookmark,focusLine].join('|')
+      const markKey=[no,doc.path,text,folded,grammar?.id,warning||/[\[{]/.test(text)?doc.rev:0,!!warning,isTest,sym?.name,point?.enabled,point?.condition,bookmark,focusLine].join('|')
       margin.className='margin'+active
-      if(item.markKey!==markKey||item.doc!==doc||warning!==item.warning){
-        item.doc=doc;item.warning=warning
+      if(item.markKey!==markKey||item.doc!==doc||warning!==item.warning||item.heat!==heat?.id){
+        item.doc=doc;item.warning=warning;item.heat=heat?.id
         const title='line '+no
         const marker=ib((point?'Remove breakpoint on ':'Set breakpoint on ')+title,'dot',()=>toggleLine(doc.path,no),'point '+(point?(point.enabled?'set':'disabled'):''))
         marker.oncontextmenu=e=>{e.preventDefault();pointMenu(e,doc.path,no)}
@@ -448,6 +450,7 @@ class Pane {
         const num=button(String(no),()=>this.select(doc.starts[row],Math.min(doc.end(row)+1,doc.source.length),false),'lineNo')
         num.title='Select '+title
         margin.replaceChildren(marker,launch,num,fold)
+        if(heat)margin.prepend(heat.cell(no))
         for(const b of margin.querySelectorAll('button'))b.tabIndex=-1
         item.markKey=markKey
       }

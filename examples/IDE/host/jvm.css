@@ -49,3 +49,9 @@
 .jvmLibrary>div{width:max-content;min-width:100%}
 .jvmLibrary .selected{background:var(--accent-bg)}
 .jvmLibrary .number{display:inline-block;color:var(--muted);user-select:none;-webkit-user-select:none}
+.jvmHierarchy{width:min(690px,92vw)}
+.jvmHierarchy code{font:13px/1.45 var(--mono);overflow-wrap:anywhere;max-height:7em;overflow:auto}
+.jvmHierarchyList{min-height:110px;max-height:42vh;overflow:auto;padding:2px}
+.jvmHierarchyList .choice{align-items:center;text-align:left;gap:8px;overflow-wrap:anywhere;white-space:normal;flex-shrink:0}
+.jvmHierarchyList .choice small{margin-left:auto;text-align:right;max-width:62%}
+.jvmHierarchyList .choice:focus-visible{outline:1px solid var(--accent);outline-offset:1px}

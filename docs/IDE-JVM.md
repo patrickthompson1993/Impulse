@@ -70,10 +70,20 @@ Select `tap` in `release` and press F2. Choose **Sync and continue** if prompted
 
 Impulse compiles a temporary copy including indexed test sources. It resolves every changed location again to check that calls still bind to the intended declaration. The preview reports which compiler verified the result. **Apply changes** updates unsaved editor buffers. One undo restores all files together. Run your tests before saving.
 
-- javac resolves Java overloads, method references, static imports, locals, parameters and private fields. Rename is limited to eligible declarations such as private methods and non-overriding final methods.
-- K2 resolves Kotlin calls, named arguments, template expressions and callable references. Open and overridden members, operator syntax, import aliases, annotations and unsupported generated references can prevent a checked rename.
+- javac resolves Java overloads, method references, static imports, locals, parameters and private fields. Individual method renames include eligible private methods and non-overriding final methods.
+- K2 resolves Kotlin calls, named arguments, template expressions and callable references. Operator syntax, import aliases, annotations and unsupported generated references can prevent a checked rename.
 - Reflection, generated sources outside the index and downstream consumers outside the open folder are outside the proof. A failed compiler check leaves files unchanged. Review JVM output, refresh changed files and sync again.
 - Browser and desktop builds without native JVM tools offer highlighting, completion, local navigation and explicitly labeled text previews for unambiguous matches. Use a compiler-enabled build to resolve overloads.
+
+## Navigate a hierarchy and refactor related methods
+
+1. Open a Java or Kotlin source, select a project class or interface and choose **Navigate → JVM Type Hierarchy**. Sync when prompted. The view lists supertypes, subtypes and declared methods. Type a name, signature or file path to filter the results. Press Enter to open the first match.
+2. Select a method declaration or a call. **Navigate → Go to JVM Implementations** shows concrete implementations below that declaration. Use **Show hierarchy** for overridden methods and abstract declarations.
+3. Press F2 on an eligible method. For example, if `Lens.scale(int)` has two overrides, the prompt should list three related declarations. Rename to `amplify` to change the interface, both implementations, their calls and `super.scale(...)` together. A separate `scale(String)` overload keeps its name.
+4. To change parameters instead, use **Change Signature**. Look for the declaration and call counts. Add `boost` with type `int` (Kotlin `Int`) and call value `3`, then move it above `value`. Impulse updates the interface, both implementations and known callers. Java calls become `scale(3, value)`. Kotlin calls to Kotlin methods preserve evaluation order with `scale(value = value, boost = 3)`. You can remove a parameter only when every related implementation leaves it unused and every dropped argument can be discarded safely.
+5. Check the preview before applying. Impulse recompiles the proposed sources and compares compiler references, declaring types, argument positions and override relationships. An unresolved parent, library contract such as `Runnable.run`, unsupported member or changed binding can block the edit. Check reflective and external callers separately. **Undo** restores all edited buffers together.
+
+The hierarchy represents compiler-resolved declarations in project sources. Library sources, generated members and types unavailable in the index can make the view incomplete. The desktop compiler requires a current sync. The lightweight browser index cannot verify dynamic dispatch.
 
 ## Rename a type and its file
 
@@ -98,6 +108,10 @@ private fun calculateGain(value: Int, factor: Int): Int = value * factor
 ```
 
 For Java the same command creates a private static method. The compiler resolves the result type and the selected references, including supported inferred locals. The second compilation checks the helper, the call and each captured input. Use arithmetic, comparisons or text expressions over primitive or string locals and parameters. Keep calls, field reads, updates and unsupported nullable values outside the selection. The selection must be one expression, with up to 32 distinct inputs.
+
+For a local calculation, select a return expression or local initializer and use **Refactor → Extract Variable**. A Java selection such as `value * factor` in `return value * factor + 1;` becomes `final int subtotal = value * factor; return subtotal + 1;` if you name it `subtotal`. Impulse checks whether introducing a variable before the statement could change evaluation order. A conditional branch or the right side of a short-circuit operator can prevent extraction.
+
+Use **Refactor → Inline Constant** on an immutable local initialized with a supported literal. Review the replacement of each use and the removal of the local declaration. Mutating locals and initializers with side effects require manual review.
 
 ## Move or delete a method
 
@@ -159,6 +173,10 @@ python3 -B native/ide/tests/JVMAnalysis.py
 bash tools/build-ide-mac.sh
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --analysis-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --hierarchy-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --family-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --local-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --inline-only
 ```
 
 To run the two-module Mac editor fixture, put Maven 3.9 on `PATH` and run `python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --maven-only`. The test uses a disposable Maven repository by default. Set `IMPULSE_MAVEN_TEST_REPO` to an isolated test cache to reuse downloaded artifacts between runs.

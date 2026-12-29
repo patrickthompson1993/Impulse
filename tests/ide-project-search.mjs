@@ -14,9 +14,16 @@ try{
   p.on('pageerror',e=>errors.push(e.message))
   await p.addInitScript(()=>{
     const files=Array.from({length:10000},(_,i)=>({path:(i<=2?'lib/':i===3?'lib2/':'src/')+'Relay'+String(i).padStart(4,'0')+'.txt',size:1900}))
+    for(const file of files)file.diskStamp='S1'
     files[16].path='src/RateLimitHTTPServer0016.txt'
     const root='C:\\Search'
-    const get=path=>({path,text:'x'.repeat(1800)+'\r\n'+(path.endsWith('0002.txt')?'packet\r\n'.repeat(224):'')+'Push '+path.match(/\d{4}/)[0],version:'v1'})
+    const changed=new Set()
+    const get=path=>({path,diskStamp:changed.has(path)?'S2':'S1',text:'x'.repeat(1800)+'\r\n'+(path.endsWith('0002.txt')?'packet\r\n'.repeat(224):'')+(changed.has(path)?'Lift ':'Push ')+path.match(/\d{4}/)[0],version:'v1'})
+    window.revise=index=>{
+      const item=files[index]
+      item.diskStamp='S2';changed.add(item.path)
+      window.dispatchEvent(new CustomEvent('cradle-change',{detail:{root,changes:[],rescan:true}}))
+    }
     window.counter={chunks:0,largest:0,singles:0,seen:0}
     window.cradleIDE={platform:'windows',capabilities:['files'],async request(op,args={}){
       if(op==='workspace')return {root,name:'Search',path:files[0].path,files,folders:['lib','lib2','src']}
@@ -44,7 +51,7 @@ try{
   const review=side.getByText('Review replacements',{exact:false})
   const page=side.getByLabel('Search results page')
   const row=side.locator('.hitFile .hit')
-  const count=(n,f)=>side.getByText(n+' results in '+f+' files',{exact:true}).waitFor()
+  const count=(n,f)=>side.getByText(n+(n===1?' result in ':' results in ')+f+(f===1?' file':' files'),{exact:true}).waitFor()
   const jump=async n=>{await page.fill(String(n));await page.press('Enter')}
   const ink=p.locator('.pane.focused .ink')
   await action('quick')
@@ -98,6 +105,14 @@ try{
   const warm=(await p.evaluate(()=>counter.seen))-stats.seen
   assert.ok(warm<20,'Hot lookup reread '+warm+' files')
   assert.ok(parseInt(await side.locator(':scope>small').getAttribute('title'))>9900)
+  const unchanged=await p.evaluate(()=>counter.seen+counter.singles)
+  await p.evaluate(()=>revise(1042))
+  await count(0,0)
+  await query.fill('Lift 1042')
+  await count(1,1)
+  await side.locator('[title="src/Relay1042.txt:2"]').waitFor()
+  const rescanned=(await p.evaluate(()=>counter.seen+counter.singles))-unchanged
+  assert.ok(rescanned>=1&&rescanned<20,'Edit rescan reread '+rescanned+' files')
   await filter.fill('*.txt, !src/, !lib2/')
   await query.fill('packet')
   await count(224,1)
@@ -139,5 +154,5 @@ try{
   await p.waitForFunction(()=>document.querySelector('.pane.focused .ink').value.endsWith('Push 9999'))
   assert.equal(await ink.evaluate(e=>e.value.slice(e.selectionStart,e.selectionEnd)),'Push')
   assert.deepEqual(errors,[])
-  console.log('Project search · 10,000 files / 18 MB in '+cold+' ms including debounce · '+stats.chunks+' mock disk batches · new indexed query in '+indexed+' ms and '+warm+' disk reads · virtual navigation, scoped search, pagination, unreadable files, regex preview, per-file selection, undo and navigation passed')
+  console.log('Project search · 10,000 files / 18 MB in '+cold+' ms including debounce · '+stats.chunks+' mock disk batches · new indexed query in '+indexed+' ms and '+warm+' disk reads · '+rescanned+' reads after one disk edit · virtual navigation, scoped search, pagination, unreadable files, regex preview, per-file selection, undo and navigation passed')
 }finally{await browser.close()}

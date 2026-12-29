@@ -20,7 +20,9 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
       Action:{id:'text',title:'text',kind:'text'},
       Finding:{line:'number',message:'text',before:'text',after:'text'},
       PanelRow:{label:'text',value:'text',line:'number',progress:'number'},
-      Template:{label:'text',detail:'text',body:'text'}
+      Template:{label:'text',detail:'text',body:'text'},
+      Syntax:{keywords:'text[]',types:'text[]',literals:'text[]',functions:'text[]',classes:'text[]',
+        comment:'text',blockOpen:'text',blockClose:'text',quotes:'text'}
     }
     function record(type){
       const r=records.find(d=>d.name==='extension.'+type)
@@ -28,7 +30,7 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
       if(!r||r.fields.length!==shape.length||shape.some(([key,kind])=>!r.fields.some(f=>f.name===key&&f.type===kind)))
         throw Error('Expected record '+type+' { '+shape.map(([k,v])=>k+': '+v.replace('extension.','')).join(', ')+' }')
     }
-    const signatures={manifest:[0,'extension.Plugin'],run:[3,'text'],panel:[3,'extension.PanelRow[]'],inspect:[2,'extension.Finding[]'],snippets:[0,'extension.Template[]'],complete:[4,'extension.Template[]'],hover:[2,'text']}
+    const signatures={manifest:[0,'extension.Plugin'],run:[3,'text'],panel:[3,'extension.PanelRow[]'],inspect:[2,'extension.Finding[]'],snippets:[0,'extension.Template[]'],complete:[4,'extension.Template[]'],hover:[2,'text'],syntax:[0,'extension.Syntax']}
     const exported=[]
     for(const [name,[count,type]] of Object.entries(signatures)){
       const fn=symbols.find(d=>d.name==='extension.'+name&&d.kind==='pub')
@@ -41,6 +43,7 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
     record('Action');record('Plugin')
     if(exported.includes('inspect'))record('Finding')
     if(exported.includes('panel'))record('PanelRow')
+    if(exported.includes('syntax'))record('Syntax')
     if(exported.includes('snippets')||exported.includes('complete'))record('Template')
     function invoke(name,values=[]){
       if(!exported.includes(name))throw Error('Missing exported '+name+' handler.')
@@ -52,7 +55,8 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
     if(op==='check'){
       result={manifest:invoke('manifest'),snippets:exported.includes('snippets')?invoke('snippets'):[],
         passed:report.passed,checks:exported.includes('inspect'),runs:exported.includes('run'),panels:exported.includes('panel'),
-        completes:exported.includes('complete'),hovers:exported.includes('hover')}
+        completes:exported.includes('complete'),hovers:exported.includes('hover'),
+        syntax:exported.includes('syntax')?invoke('syntax'):null}
     }else if(op==='batch'){
       if(args.length>32)throw Error('Return a smaller inspection batch.')
       let size=0

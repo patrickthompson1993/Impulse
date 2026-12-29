@@ -121,6 +121,7 @@ extension IDEApplication {
         command(edit, "Find…", "find", "f")
         command(edit, "Replace…", "replace", "f", [.command, .option])
         command(edit, "Find in Files…", "search", "f", [.command, .shift])
+        command(edit, "Manage Search Index…", "searchIndex", "")
         command(edit, "Replace in Files…", "replaceAll", "h", [.command, .shift])
 
         edit.addItem(.separator())
@@ -171,6 +172,8 @@ extension IDEApplication {
         command(navigate, "Go to Definition", "definition", "")
         command(navigate, "Find References", "references", "")
         command(navigate, "Call Hierarchy…", "hierarchy", "k", [.command, .option])
+        command(navigate, "JVM Type Hierarchy…", "jvmHierarchy", "")
+        command(navigate, "Go to JVM Implementations…", "jvmImplementations", "")
         command(navigate, "Find Affected Tests…", "affectedTests", "y", [.command, .shift])
 
         let refactor = group("Refactor")
@@ -180,6 +183,7 @@ extension IDEApplication {
         command(refactor, "Extract Function…", "extractFunction", "m", [.command, .option])
         command(refactor, "Move JVM Declaration…", "jvmMove", "")
         command(refactor, "Safe Delete JVM Declaration…", "jvmSafeDelete", "")
+        command(refactor, "Inline JVM Method…", "jvmInline", "")
         command(refactor, "Inline Constant…", "inlineConstant", "n", [.command, .option])
         command(refactor, "Show Intention Actions", "quickFix", "")
         command(refactor, "Reformat Code", "format", "")

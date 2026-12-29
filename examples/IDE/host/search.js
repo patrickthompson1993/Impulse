@@ -75,6 +75,7 @@ function palette(opened='everywhere') {
         add('bookmarks',d.line(line-1).trim()||'(blank)',path+':'+line,0,'bookmark',()=>navigate({path,line}))
       }
     }else if(kind==='symbol'){
+      for(const s of pluginLanguages.definitions(current()))add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,true),symbolGlyph(s),()=>navigate(s))
       for(const s of S.symbols)add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,s.path===activePath()),symbolGlyph(s),()=>navigate(s))
     }else if(kind==='actions'){
       for(const c of commandList)add('actions',c.title,c.group+' · '+c.id,rank('actions',S.commands.indexOf(c.id)),c.icon,()=>dispatch(c.id),keys(commandKey(c)))
@@ -189,6 +190,10 @@ function finderWorker() {
       const matcher=new RegExp(options.word?'\\b(?:'+raw+')\\b':raw,options.exact?'gmu':'gimu')
       let budget=byteBudget??8*1024*1024
       for(const [path,source] of Object.entries(files)){
+        if(mode==='index'){
+          masks[path]=searchGrams(source,data.sizes[path])
+          continue
+        }
         const segments=[]
         let position=0,count=0,line=0,lineStart=0
         for(const match of source.matchAll(matcher)){
@@ -239,7 +244,7 @@ function finder(){
   const stop=()=>{currentJob?.();currentJob=null;worker?.terminate();worker=null}
   const run=(files,query,options,replace='',limit=5000,extra={})=>new Promise(resolve=>{
     if(currentJob)stop()
-    if(!query){resolve({hits:[],updates:{}});return}
+    if(!query&&extra.mode!=='index'){resolve({hits:[],updates:{}});return}
     if(!worker){
       const url=URL.createObjectURL(new Blob([searchGrams.toString()+'\n;('+finderWorker.toString()+')()'],{type:'text/javascript'}))
       try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
@@ -347,33 +352,37 @@ function resetFileSearch(){
   clearTimeout(fileSearchState.timer)
   fileSearchState.ticket++
   fileSearchState.engine.stop()
+  textCache.close(fileSearchState)
   fileSearchState=null
 }
 // Searching unopened files must not turn every file into an editor buffer.
 // Keep only a bounded working set of text. Counts and disk versions survive
 // eviction, so opening page 500 never has to rescan pages 1 through 499.
-function invalidateFileSearch(space,paths=null){
+function invalidateFileSearch(space,paths=null,direct=false){
   const state=fileSearchState
   if(state?.space!==space)return
+  state.ticket++;state.engine.stop()
+  textCache.invalidate(state)
   if(!paths){
     state.recent.clear();state.characters=0;state.cache=new WeakMap()
-    state.grams.clear();state.gramBytes=0
+    state.grams.clear();state.gramBytes=0;textCache.reset(state)
   }else{
     const changed=new Set(paths)
-    for(const [path,doc] of space.docs){
-      if(doc.loaded)continue
-      let part=path,affected=changed.has('')
+    for(const path of direct?changed:space.docs.keys()){
+      const doc=space.docs.get(path)
+      let part=path,affected=direct||changed.has('')
       while(part&&!affected){
         affected=changed.has(part)||changed.has(part+'/')
         part=dirname(part).slice(0,-1)
       }
       if(!affected)continue
-      state.cache?.delete(doc);forgetTextIndex(state,doc)
+      if(doc){state.cache?.delete(doc);forgetTextIndex(state,doc)}
       const item=state.recent.get(path)
       if(item){state.characters-=item.source.length;state.recent.delete(path)}
     }
   }
   state.refresh?.()
+  state.storage?.update?.()
 }
 function* searchChunks(space,paths){
   const stride=space.kind==='native'?64:16
@@ -393,7 +402,7 @@ async function searchRead(state,paths,countOnly,valid,request=null){
   for(const path of paths){
     const doc=space.docs.get(path)
     if(!doc)return null
-    const item={doc,path,rev:doc.rev,version:doc.version}
+    const item={doc,path,rev:doc.rev,version:doc.version,diskStamp:doc.loaded?doc.diskStamp:null}
     out.push(item)
     const cached=countOnly&&state.cache.get(doc)
     // Standalone inspection passes share this reader without a search index.
@@ -407,7 +416,7 @@ async function searchRead(state,paths,countOnly,valid,request=null){
     else{
       const copy=state.recent.get(path)
       if(copy?.doc===doc){
-        item.source=copy.source;item.version=copy.version
+        item.source=copy.source;item.version=copy.version;item.diskStamp=copy.diskStamp
         state.recent.delete(path);state.recent.set(path,copy)
       }else need.push(item)
     }
@@ -420,10 +429,10 @@ async function searchRead(state,paths,countOnly,valid,request=null){
       const entry=data[i]
       if(entry.status==='rejected'){item.error=errorText(entry.reason);continue}
       const {text,version}=entry.value,source=text.replace(/\r\n?/g,'\n')
-      item.version=version;item.source=source
+      item.version=version;item.source=source;item.diskStamp=entry.value.diskStamp||null
       const old=state.recent.get(path)
       if(old){state.recent.delete(path);state.characters-=old.source.length}
-      state.recent.set(path,{doc,source,version});state.characters+=source.length
+      state.recent.set(path,{doc,source,version,diskStamp:item.diskStamp});state.characters+=source.length
       while(state.characters>12*1024*1024||state.recent.size>10000){
         const first=state.recent.keys().next().value
         state.characters-=state.recent.get(first).source.length
@@ -459,12 +468,16 @@ function fileMatcher(input){
     return (!include.length||include.some(r=>r.matches(path)))&&!exclude.some(r=>r.matches(path))
   }
 }
-function projectSearch() {
+function projectSearchState() {
   if(fileSearchState?.space!==S.space){
     resetFileSearch()
     fileSearchState={space:S.space,options:{},query:'',replace:'',filter:'',scope:'project',engine:finder(),ticket:0,grams:new Map(),gramBytes:0,characters:0,recent:new Map(),page:0}
+    textCache.init(fileSearchState)
   }
-  const state=fileSearchState,replaceMode=S.replaceMode,pageSize=100
+  return fileSearchState
+}
+function projectSearch(){
+  const state=projectSearchState(),replaceMode=S.replaceMode,pageSize=100
   const query=field('Find in files',state.query,'Search for text')
   const replace=field('Replace in files',state.replace,'Replace with')
   const filter=field('Files to include',state.filter,'*.kt, *.java, !build/')
@@ -479,7 +492,7 @@ function projectSearch() {
   const toggle=ib(replaceMode?'Hide replace':'Show replace',replaceMode?'down':'right',()=>dispatch(replaceMode?'search':'replaceAll'))
   preview.disabled=true
   const root=box('sideScroll searchProject',row(toggle,query),replaceMode&&replace,
-      row(...opts,grow(),ib('Refresh results','refresh',()=>work(true))),scopePick,filter,replaceMode&&preview,count,warning,pager,list)
+      row(...opts,grow(),ib('Manage search index','box',manageTextIndex),ib('Refresh results','refresh',()=>work(true))),scopePick,filter,replaceMode&&preview,count,warning,pager,list)
   let result=null
   state.refresh=()=>{if(root.isConnected)schedule()}
   function schedule(){
@@ -509,6 +522,10 @@ function projectSearch() {
     if(!r.needle)return message('Search text inside this project.')
     message('Searching…')
     try{
+      // A full refresh bypasses memory and storage, including an in-flight restore.
+      if(force)textCache.invalidate(state)
+      else await state.storage.ready
+      if(obsolete(r))return
       const open=new Set(S.panes.flatMap(p=>p.tabs)),directory=dirname(activePath()||'')
       const accepts=fileMatcher(filter.value),paths=[]
       for(const [path,doc] of space.docs){
@@ -517,7 +534,7 @@ function projectSearch() {
         paths.push(path)
       }
       const key=JSON.stringify([r.needle,r.options])
-      if(force){state.recent.clear();state.characters=0;state.grams.clear();state.gramBytes=0}
+      if(force){state.recent.clear();state.characters=0;state.grams.clear();state.gramBytes=0;textCache.reset(state)}
       r.keys=r.options.pattern?null:searchGrams(r.needle)
       r.skippedByIndex=0
       if(force||key!==state.key){state.key=key;state.cache=new WeakMap()}
@@ -544,7 +561,7 @@ function projectSearch() {
           for(const item of loaded)if(Object.hasOwn(data.counts,item.path)){
             const {doc,path,rev,version,source}=item
             item.count=data.counts[path];item.length=source.length
-            if(Object.hasOwn(data.masks,path))indexText(state,doc,rev,data.masks[path])
+            if(Object.hasOwn(data.masks,path))indexText(state,doc,rev,data.masks[path],item.diskStamp)
             state.cache.set(doc,{rev,version,loaded:doc.loaded,count:item.count,length:item.length})
           }
         }
@@ -561,8 +578,10 @@ function projectSearch() {
       }
       if(obsolete(r))return
       if(stale(r))return schedule()
-      count.textContent=r.total+' results in '+r.files.length+' files'
-      count.title=r.skippedByIndex+' files ruled out by the text index · '+state.gramBytes.toLocaleString()+' bytes in memory'
+      textCache.schedule(state);state.storage.update?.()
+      const files=n=>n+(n===1?' file':' files')
+      count.textContent=r.total+(r.total===1?' result in ':' results in ')+files(r.files.length)
+      count.title=files(r.skippedByIndex)+' ruled out by the text index · '+state.gramBytes.toLocaleString()+' bytes in memory'
       if(r.skipped.length){
         const more=el('details','',el('summary','',r.skipped.length+' files skipped · review disabled'))
         for(const reason of r.skipped.slice(0,8))more.append(small(reason))
@@ -706,4 +725,58 @@ function projectSearch() {
     }
   }
   queueMicrotask(work);return root
+}
+
+function releaseSearchBuffer(state,before,doc){
+  const entry=state.grams.get(before)
+  const copy=state.recent.get(doc.path)
+  if(copy?.doc===before){state.characters-=copy.source.length;state.recent.delete(doc.path)}
+  if(!entry)return
+  forgetTextIndex(state,before)
+  if(entry.stamp&&entry.stamp===doc.diskStamp&&before.size===doc.size)
+    indexText(state,doc,doc.rev,{bits:entry.bits,unicode:entry.unicode},entry.stamp,entry.restored)
+}
+async function manageTextIndex(){
+  const state=projectSearchState(),s=state.storage
+  await s.ready
+  if(state!==fileSearchState)return
+  const name=el('strong','',state.space.name)
+  const summary=el('strong'),detail=small(''),notice=small(''),status=small('')
+  const filter=field('Files to index',state.filter,'All files · *.kt, *.java, !build/')
+  const bar=el('progress')
+  bar.setAttribute('aria-label','Indexed files')
+  Object.assign(bar.style,{width:'100%',height:'10px',accentColor:'var(--accent)'})
+  status.setAttribute('role','status')
+  const toggle=button('',async()=>{
+    if(s.busy||s.closed||s.running)return
+    s.busy=true;update()
+    try{await textCache.configure(state,!s.epoch)}
+    catch(error){s.status=errorText(error)}
+    finally{s.busy=false;update()}
+  },'secondary')
+  const run=button('',()=>{
+    if(s.busy||s.closed)return
+    if(s.running)textCache.pause(state)
+    else textCache.build(state,filter.value)
+  },'primary')
+  const body=box('modalBody stack',row(name,grow(),summary),bar,detail,filter,notice,status)
+  function update(){
+    const count=state.grams.size,total=state.space.docs.size
+    bar.max=Math.max(1,total);bar.value=count
+    summary.textContent=count.toLocaleString()+' of '+total.toLocaleString()+' files'
+    detail.textContent=s.restored.toLocaleString()+' reused from disk · '+(state.gramBytes/1048576).toFixed(2)+' of 24 MiB in memory'
+    notice.textContent=s.db?
+      (s.epoch?'Saved on this device. ':'Memory only. Enable saving only for trusted folders. ')+
+      'The saved index keeps paths, file stamps and letter patterns that may reveal words. It excludes file contents and unsaved edits. Entries expire after 30 days of inactivity.':
+      'In memory for this session. The desktop app can also save an index locally for trusted folders.'
+    status.textContent=s.error||s.status||(s.corrupt?'Unreadable entries skipped. Rebuild to replace them.':'Search always checks possible matches. Unindexed files are searched normally.')
+    toggle.textContent=s.epoch?'Turn off and clear':'Save for this folder'
+    toggle.disabled=s.busy||s.running;filter.disabled=s.busy||s.running
+    run.textContent=s.running?'Pause indexing':'Build index'
+    run.disabled=!!s.busy
+  }
+  update()
+  modal('Search index',body,box('modalFoot',s.db&&toggle,grow(),button('Done',closeDialog,'secondary'),run))
+  s.update=update
+  finishDialog=()=>{if(s.update===update)s.update=null}
 }

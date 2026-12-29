@@ -2,39 +2,9 @@
 // values or comments. A descriptor-relative read still authorizes edits.
 // Keep small, independently replaceable buckets so one save is inexpensive.
 const jvmCache=(()=>{
-  const limit=16*1024*1024,ttl=30*86400000,buckets=128
-  const states=new WeakMap()
-  let opening
-  function connect(){
-    if(!opening)opening=new Promise((resolve,reject)=>{
-      const r=indexedDB.open('impulse-symbols',1)
-      r.onupgradeneeded=()=>{
-        r.result.createObjectStore('projects')
-        r.result.createObjectStore('symbols')
-      }
-      r.onsuccess=()=>{
-        r.result.onversionchange=()=>{r.result.close();opening=null}
-        resolve(r.result)
-      }
-      r.onerror=()=>{opening=null;reject(r.error)}
-      r.onblocked=()=>{opening=null;reject(Error('Close other Impulse windows and try again.'))}
-    })
-    return opening
-  }
-  function transact(database,mode,run){
-    return new Promise((resolve,reject)=>{
-      const tx=database.transaction(['projects','symbols'],mode)
-      tx.oncomplete=()=>resolve()
-      tx.onabort=()=>reject(tx.error||Error('Symbol storage is unavailable.'))
-      run(tx.objectStore('projects'),tx.objectStore('symbols'))
-    })
-  }
-  const range=id=>IDBKeyRange.bound([id,0],[id,buckets-1])
-  function bucket(path){
-    let n=0
-    for(let j=0;j<path.length;j++)n=Math.imul(n,31)+path.charCodeAt(j)
-    return n&(buckets-1)
-  }
+  const limit=16*1024*1024,states=new WeakMap()
+  const store=localIndex('impulse-symbols','symbols',jvmIndex.cacheVersion)
+  const {bucket,buckets,eligible}=store
   const empty=()=>Array.from({length:buckets},()=>new Map())
   function remember(state,path,data,write=true){
     const k=bucket(path),group=state.groups[k],prev=group.get(path)
@@ -49,32 +19,8 @@ const jvmCache=(()=>{
     state.size=state.count=0;state.groups=empty();state.limited=false
     state.changed.clear();state.pending.clear()
   }
-  function eligible(space){
-    try{return !!(space?.kind==='native'&&space.root&&window.indexedDB&&crypto.subtle)}catch{return false}
-  }
   async function initialize(space,state){
-    const encoded=new TextEncoder().encode('impulse-v1:'+space.id)
-    const key=[...new Uint8Array(await crypto.subtle.digest('SHA-256',encoded))].map(n=>n.toString(16).padStart(2,'0')).join('')
-    const db=await connect()
-    state.id=key;state.db=db
-    const now=Date.now()
-    let previous
-    await transact(db,'readwrite',(meta,records)=>{
-      const scan=meta.openCursor()
-      scan.onsuccess=()=>{
-        const entry=scan.result
-        if(!entry)return
-        const info=entry.value
-        if(!info||!Number.isFinite(info.at)||now-info.at>ttl||info.version!==jvmIndex.cacheVersion){
-          entry.delete();records.delete(range(entry.key))
-        }else if(entry.key===key&&typeof info.epoch==='string'){
-          state.epoch=info.epoch;state.at=info.at
-          const request=records.getAll(range(key),buckets)
-          request.onsuccess=()=>{previous=request.result}
-        }
-        entry.continue()
-      }
-    })
+    const previous=await store.open(space,state)
     if(!state.epoch)return
     for(const group of previous||[]){
       if(!Array.isArray(group))continue
@@ -110,26 +56,11 @@ const jvmCache=(()=>{
   }
   async function write(state){
     if(!state.epoch)return
-    const {id,epoch,db}=state
-    const changed=[...state.changed]
+    const {epoch}=state
+    const changed=[...state.changed],groups=[]
     state.changed.clear()
-    if(!changed.length&&Date.now()-(state.at||0)<86400000)return
-    let current=false
-    await transact(db,'readwrite',(meta,records)=>{
-      const req=meta.get(id)
-      req.onsuccess=()=>{
-        // A second window can forget the folder while this one is open.
-        if(epoch!==state.epoch||req.result?.epoch!==epoch)return
-        current=true
-        state.at=Date.now()
-        meta.put({epoch,at:state.at,version:jvmIndex.cacheVersion},id)
-        for(const i of changed){
-          const group=state.groups[i]
-          if(group.size)records.put([...group],[id,i])
-          else records.delete([id,i])
-        }
-      }
-    })
+    for(const i of changed)if(state.groups[i].size)groups[i]=[...state.groups[i]]
+    const current=await store.write(state,epoch,changed,groups)
     if(!current&&epoch===state.epoch){state.epoch=null;clear(state)}
   }
   async function process(space,state){
@@ -180,15 +111,8 @@ const jvmCache=(()=>{
     const state=states.get(space)
     if(!state?.db)throw Error('Enable local storage for Impulse to reuse JVM symbols.')
     if(active===!!state.epoch)return
-    const epoch=active?crypto.randomUUID():null
-    clearTimeout(state.timer)
-    await transact(state.db,'readwrite',(meta,records)=>{
-      records.delete(range(state.id))
-      if(!epoch)meta.delete(state.id)
-      else meta.put({epoch,at:Date.now(),version:jvmIndex.cacheVersion},state.id)
-    })
+    await store.configure(state,active)
     clear(state)
-    state.epoch=epoch;state.error=null
     if(active){schedule(space,db);await flush(space)}
     if(state.error)throw Error(state.error)
   }

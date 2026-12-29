@@ -1,0 +1,44 @@
+// The editor interprets this declaration locally. No buffer is passed to the plugin.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Syntax {
+    keywords: text[], types: text[], literals: text[], functions: text[], classes: text[],
+    comment: text, blockOpen: text, blockClose: text, quotes: text
+}
+record Template { label: text, detail: text, body: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "rust-lens", name: "Rust Lens", version: "1.0.0",
+    description: "Index functions, traits, enums and structs in the active Rust file. Add templates for a function and a test.",
+    language: "Rust", actions: []
+}
+
+const syntax = () -> Syntax -> Syntax {
+    keywords: ["as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "extern",
+        "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+        "self", "static", "super", "unsafe", "use", "where", "while", "yield"],
+    types: ["Self", "bool", "str", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16",
+        "u32", "u64", "u128", "usize", "f32", "f64", "String", "Vec", "Result", "Option", "Box"],
+    literals: ["false", "true", "None", "Some", "Ok", "Err"],
+    functions: ["fn"], classes: ["struct", "enum", "trait", "union", "type"],
+    comment: "//", blockOpen: "/*", blockClose: "*/", quotes: "\"'"
+}
+
+const snippets = () -> Template[] -> [
+    Template { label: "rsfn", detail: "Rust function", body: "fn $1($2: f64) -> f64 {\n    $2$0\n}" },
+    Template { label: "rstest", detail: "Rust unit test", body: "#[test]\nfn $1() {\n    assert_eq!($2, $3);$0\n}" }
+]
+export { manifest, syntax, snippets }
+
+test "structured declarations" {
+    syntax().classes.includes("trait") && syntax().functions.includes("fn")
+}
+test "comments stay outside the outline" {
+    syntax().blockOpen == "/*" && syntax().blockClose == "*/" && syntax().comment == "//"
+}
+test "editable templates" {
+    snippets().every(t -> t.body.includes("$0"))
+}

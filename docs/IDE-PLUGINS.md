@@ -124,6 +124,34 @@ const snippets = () -> Template[] -> [
 
 Try the complete [Relay Kit plugin](../examples/IDE/Plugins/RelayKit.cradle) or the [Clean Lines inspection](../examples/IDE/Plugins/CleanLines.cradle). Include all entry points you use in the file's `export` list. At least one test must pass and no test may fail. Each plugin must provide an action, inspection, template or language helper.
 
+## Add a language to the editor
+
+Choose **Manage Cradle plugins → Python Lens → Review & install → Try it**. Enter `class Pendulum:` in the sample. Install the plugin, open a Python file and type `pydef` on a blank line. Press Tab, name the function, press Tab to name its parameter and Tab again to leave the template. Use **File structure** to see the declarations, **Go to definition** to jump to a name and **Find usages** to list matching names. **Rust Lens** adds the same tools to Rust files, with `rsfn` and `rstest` templates.
+
+Start with [Python Lens](../examples/IDE/Plugins/PythonLens.cradle) or [Rust Lens](../examples/IDE/Plugins/RustLens.cradle). Set a unique manifest ID, one language and an empty `actions` list. Export `manifest`, `syntax` and optionally `snippets`. The syntax table is evaluated once on validation. The editor applies its rules locally. A syntax table has no access to your files, clipboard or terminal.
+
+```cradle
+record Syntax {
+    keywords: text[], types: text[], literals: text[], functions: text[], classes: text[],
+    comment: text, blockOpen: text, blockClose: text, quotes: text
+}
+
+const syntax = () -> Syntax -> Syntax {
+    keywords: ["return", "if", "else"], types: ["float", "str"],
+    literals: ["True", "False", "None"], functions: ["def"], classes: ["class"],
+    comment: "#", blockOpen: "", blockClose: "", quotes: "'\""
+}
+
+test "recognizes class headers" { syntax().classes.includes("class") }
+```
+
+The word after a function or class keyword becomes a declaration. The editor uses the table for colors, bracket matching, completion, hover and navigation. It rescans a changed line and continues while a multiline comment or quote changes the following line. Try hiding a function in a Python triple-quoted string or a Rust nested block comment, then undo the edit. Declaration names should leave and return to the outline.
+
+- Choose one language from [the supported extensions](../examples/IDE/Plugins.cradle). Built-in Cradle, JVM and service analyzers are reserved. Only one syntax table can be active for an extension.
+- Use at most 256 distinct names per list and 512 total. Names are case-sensitive ASCII identifiers. Markers are at most four punctuation characters. Provide both block delimiters or leave both empty.
+- Navigation matches names in the active file and ignores recognized comments and strings. If a name has multiple declarations, choose one. Semantic types, scopes, macros and project-wide resolution require a language analyzer.
+- Installing a plugin with separate commands, inspections or dynamic language help can grant additional access. Review **Overview** before installing it. Disabling the plugin removes its contributions immediately.
+
 ## Context-aware completions and hover help
 
 Open **Manage Cradle plugins → Motion Hints → Review & install → Try it**. Click **Complete sample** to see a rebound formula. Replace the sample with `latch` and click **Hover sample**. After installation, enable **Allow language help in this session**. Type the line below in a Cradle file, trigger completion and accept `bounceSpeed`. Use Tab to edit the speed and rebound. Hover over `speed` for help.
@@ -137,7 +165,7 @@ The [example](../examples/IDE/Plugins/MotionHints.cradle) exports two optional p
 - `complete(prefix: text, before: text, expected: text, language: text) -> Template[]` receives the typed prefix, up to 512 preceding characters on the same line, the expected type if known and the language name. Offer up to 16 unique identifiers starting with the prefix. Use regular template fields. Selection expansion is unavailable.
 - `hover(word: text, language: text) -> text` receives the identifier and language. Return a single printable line up to 1,600 characters or an empty string for no help.
 
-Target Cradle, Java, Kotlin, a pipe-separated combination or `*`. A helper receives no file path. Neither function runs on the editor until you opt in for that workspace session. Closing or reloading clears consent. Existing compiler suggestions keep their order and take priority over identical labels. Impulse cancels stale requests and pauses helpers that return invalid output. See the [offline checks](../tests/ide-providers.mjs).
+Target Cradle, Java, Kotlin, a pipe-separated combination or `*`. A syntax provider may also target its own language. A helper receives no file path. Neither function runs on the editor until you opt in for that workspace session. Closing or reloading clears consent. Existing compiler suggestions keep their order and take priority over identical labels. Impulse cancels stale requests and pauses helpers that return invalid output. See the [offline checks](../tests/ide-providers.mjs).
 
 ## Distribution and limits
 

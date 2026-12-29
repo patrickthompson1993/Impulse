@@ -15,13 +15,19 @@ async function page(fixture){
   const p=await browser.newPage({offline:true,viewport:{width:1420,height:900},reducedMotion:'reduce'})
   p.setDefaultTimeout(10000)
   p.on('pageerror',err=>errors.push(err.message))
-  if(fixture)await p.addInitScript(({path,source,report,extras})=>{
-    const file={path,text:source,version:'1'}
+  if(fixture)await p.addInitScript(({path,source,report,extras,companions})=>{
+    const files=new Map([{path,text:source},...(companions||[])].map(({path,text})=>
+      [path,{path,text,size:text.length,version:'1',diskStamp:companions?'v1':undefined}]))
+    const read=path=>{
+      diskReads.push(path)
+      return path===window.changedPath?{...files.get(path),diskStamp:'v2'}:files.get(path)
+    }
+    window.diskReads=[]
     window.requests=[]
-    window.cradleIDE={capabilities:extras?.native?['profile','nativeProfile']:extras?['jvm','profile']:report?['jvm']:[],request:async(op,args={})=>{
-      if(op==='workspace')return {root:'/fixture',name:'Profile',files:[{path,size:source.length}]}
-      if(op==='read')return file
-      if(op==='readBatch')return {files:[file]}
+    window.cradleIDE={capabilities:companions?['files']:extras?.native?['profile','nativeProfile']:extras?['jvm','profile']:report?['jvm']:[],request:async(op,args={})=>{
+      if(op==='workspace')return {root:'/fixture',name:'Profile',path,files:[...files.values()].map(({path,size,diskStamp})=>({path,size,diskStamp}))}
+      if(op==='read')return read(args.path)
+      if(op==='readBatch')return {files:args.paths.map(read)}
       if(op==='export'){window.saved=args.base64;return true}
       if(op==='jvmTools')return {java:'JDK21',javac:'ready'}
       if(op==='profile'&&extras){
@@ -204,9 +210,16 @@ async function numeric(){
   await field('Recording').selectOption('2')
   await field('Filter hotspots').fill('steel.transfer')
   await p.waitForFunction(()=>document.querySelectorAll('.prItem').length===1)
+  await btn('Show editor heatmap').click()
+  assert.match(await selection(),/const transfer/)
+  const transferLine=await editor.evaluate(x=>x.value.slice(0,x.selectionStart).split('\n').length)
+  await el('.pane.focused .prLineHeat[aria-label^="Open profiler at line '+transferLine+' ·"]').click()
+  assert.match(await el('.prIdentity').innerText(),/steel\.transfer/)
+  assert.equal(await field('Recording').inputValue(),'2')
   await btn('Go to source').click()
   assert.match(await selection(),/const transfer/)
   await editor.fill((await editor.inputValue())+'\n// revision\n')
+  await el('.pane.focused .prLineHeat').waitFor({state:'hidden'})
   await profile()
   await el('.prNotices').filter({hasText:/Source changed/}).waitFor()
   assert.equal(await btn('Go to source').count(),0)
@@ -278,8 +291,180 @@ async function longInput(){
   console.log('✓ Large list cancellation, truncated trace and bounded, value-free report')
 }
 
-// Deterministic edge cases that a short live recording cannot guarantee.
-// Three calls share a descriptor but include different lines and recursion.
+// One stack visits a line twice via recursion. Another visits two methods
+// on that same line. Both count only once in the inclusive gutter value.
+async function heatmap(){
+  const source='class Worker {\n static void root(){ step(2); }\n static void step(int n){ if(n>0) step(n-1); } static void extra(){}\n static void slow(){ step(2); }\n}\n'
+  const {p,el,btn,field,profile,selection,importJSON}=await page({path:'Worker.java',source})
+  const raw={
+    format:'impulse.jfr.1',entry:'Worker',wallMs:750,limitSeconds:3,limited:false,bucketMs:250,spanMs:750,
+    samples:30,nativeSamples:0,allocationEvents:2,allocatedBytes:4096,dropped:0,trimmed:0,
+    frames:[['Worker','root','()V',2],['Worker','step','(I)V',3],['Worker','extra','()V',3],
+      ['Worker','slow','()V',4],['Outside','library','()V',7]],types:['Payload'],
+    stacks:[[1,1,0],[4,2,1,0],[4,3,0],[3,0]],
+    bins:[[0,8,0,2,4096,-1,0,-1,-1,-1,0,0,0],[250,2,0,0,0,-1,0,-1,-1,-1,0,0,0],
+      [500,20,0,0,0,-1,0,-1,-1,-1,0,0,0]],
+    points:[[0,0,11,0,-1,6,0],[0,0,11,1,-1,2,0],[1,0,11,2,-1,2,0],
+      [2,0,22,3,-1,20,0],[0,2,11,0,0,2,4096]]
+  }
+  await profile()
+  await importJSON(raw)
+  await field('Sample thread').selectOption('11')
+  await el('.prItem[title*="Worker.step"]').click()
+  await btn('Show editor heatmap').click()
+  assert.match(await selection(),/void step/)
+  const marks=p.locator('.pane.focused .prLineHeat')
+  assert.deepEqual(await marks.allTextContents(),['100%','80%','20%'])
+  assert.match(await marks.nth(1).getAttribute('title'),/Inclusive 8 of 10 \(80%\) · self 6/)
+  assert.match(await marks.nth(1).getAttribute('title'),/Multiple sites/)
+  assert.equal(await el('.pane.focused [aria-label="Set breakpoint on line 3"]').isVisible(),true)
+  await marks.nth(1).click()
+  assert.match(await el('.prIdentity').innerText(),/Worker\.step:3/)
+  assert.equal(await field('Group hotspots by').inputValue(),'line')
+  assert.equal(await field('Sample thread').inputValue(),'11')
+  await btn('Remove editor heatmap').click()
+  assert.equal(await marks.count(),0)
+  await btn('Allocation sites').click()
+  await field('Allocated class').selectOption('Payload')
+  await btn('Show editor heatmap').click()
+  assert.match(await marks.nth(1).getAttribute('title'),/Estimated allocation.*\nInclusive 4 KiB of 4 KiB/)
+  await marks.nth(1).click({button:'right'})
+  assert.equal(await marks.count(),0)
+  await profile()
+  await btn('Show editor heatmap').click()
+  await marks.first().click()
+  await btn('Remove recording').click()
+  assert.equal(await marks.count(),0)
+  await p.close()
+  console.log('✓ Gutter shares, recursive and overlapping lines, source jumps, filtered thread, allocation units and cleanup')
+}
+
+async function cachedSources(){
+  const companions=Array.from({length:69},(_,i)=>({path:'src/Test'+i+'.java',text:'class Test'+i+' { void run() {} }'}))
+  companions.push({path:'moduleA/Other.java',text:'class Other {}'},{path:'moduleB/Other.java',text:'class Other {}'})
+  const {p,el,btn,field,profile,selection,importJSON}=await page({path:'Main.java',source:'class Main {}',companions})
+  await p.waitForFunction(n=>diskReads.length===n,companions.length+1)
+  await p.evaluate(()=>cradleWorkbench.dispatch('jvmCache'))
+  await btn('Enable for this folder').click()
+  await el('#dialog[open]').waitFor({state:'detached'})
+  await p.reload()
+  await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+  await profile()
+  const names=[...Array.from({length:65},(_,i)=>'Test'+i),'Test0','Other','../../outside']
+  const n=names.length
+  const jfr={format:'impulse.jfr.1',entry:'Main',wallMs:250,limitSeconds:3,limited:false,bucketMs:250,spanMs:250,
+    samples:n,nativeSamples:0,allocationEvents:0,allocatedBytes:0,dropped:0,trimmed:0,
+    frames:names.map(x=>[x,'run','()V',1]),types:[],stacks:names.map((_,i)=>[i]),
+    bins:[[0,n,0,0,0,-1,0,-1,-1,-1,0,0,0]],points:names.map((_,i)=>[0,0,11,i,-1,1,0])}
+  await importJSON(jfr)
+  await btn('Load matched sources · 64 of 65').waitFor()
+  await importJSON(jfr)
+  await field('Compare recording').selectOption('1')
+  assert.deepEqual(await p.evaluate(()=>diskReads),['Main.java'])
+  await btn('Load matched sources · 64 of 65').click()
+  await btn('Load matched sources · 1').waitFor()
+  assert.equal(await field('Compare recording').inputValue(),'1')
+  assert.deepEqual(await p.evaluate(()=>diskReads),['Main.java',...companions.slice(0,64).map(x=>x.path)])
+  await btn('Project code').click()
+  assert.match(await el('.prProjectCoverage').innerText(),/65 of 68 mapped/)
+  await btn('Load matched sources · 1').click()
+  await el('.prLoadSources').waitFor({state:'detached'})
+  assert.match(await el('.prProjectCoverage').innerText(),/66 of 68 mapped/)
+  await importJSON({format:'impulse.heap.1',entry:'Main',instances:1,bytes:16,classCount:1,classes:[['Test65',1,16]]})
+  await btn('Load matched sources · 1').click()
+  await btn('Go to source').waitFor()
+  await importJSON({format:'impulse.hprof.1',entry:'Imported heap dump',idBytes:8,objects:1,reachable:1,
+    edges:1,roots:1,unresolved:0,skipped:0,payload:16,livePayload:16,typeCount:1,
+    labels:['Test66'],nodes:[[0,16,16,1,-1,-1,1,0]],ranked:[0],trimmedPaths:0,classes:[[0,1,1,16,16,1,0]]})
+  await btn('Load matched sources · 1').click()
+  await btn('Go to source').click()
+  assert.equal(await selection(),'Test66')
+  assert.deepEqual(await p.evaluate(()=>diskReads),['Main.java',...companions.slice(0,67).map(x=>x.path)])
+  await profile()
+  await importJSON({format:'impulse.heap.1',entry:'Main',instances:1,bytes:16,classCount:1,classes:[['Test67',1,16]]})
+  await p.evaluate(()=>window.changedPath='src/Test67.java')
+  await btn('Load matched sources · 1').click()
+  await el('.prLoadSources').waitFor({state:'detached'})
+  assert.match(await el('.prNotices').innerText(),/changed/)
+  assert.equal(await btn('Go to source').count(),0)
+  await p.close()
+  console.log('✓ Cached project matching, explicit batch load, stale reads, ambiguous classes, JFR, histogram and HPROF')
+}
+
+async function projectCode(){
+  const source='package shop;\nclass Endpoint { // class Phantom {}\n static void root(){ Worker.send(); }\n}\n'+
+    'class Worker {\n static void send(){ Dispatch.call(); }\n static void retry(){ Dispatch.call(); }\n'+
+    ' static class Hook { void run(){ Dispatch.call(); } }\n}\n'
+  const {p,el,btn,field,profile,selection,importJSON}=await page({path:'shop/Endpoint.java',source})
+  const raw={
+    format:'impulse.jfr.1',entry:'shop.Endpoint',wallMs:250,limitSeconds:3,limited:false,bucketMs:250,spanMs:250,
+    samples:40,nativeSamples:0,allocationEvents:1,allocatedBytes:4096,dropped:0,trimmed:0,
+    frames:[['shop.Endpoint','root','()V',3],['shop.Worker','send','()V',6],['shop.Worker','retry','()V',7],
+      ['external.Dispatch','call','()V',88],['shop.Phantom','ignored','()V',2],['shop.Worker$Hook','run','()V',8]],
+    types:['Buffer'],stacks:[[1,0],[3,1,0],[3,2,2,0],[3,0],[3,4],[3,5,0]],
+    bins:[[0,40,0,1,4096,-1,0,-1,-1,-1,0,0,0]],
+    points:[...[5,7,3,5,6,14].map((weight,stack)=>[0,0,stack===4?22:11,stack,-1,weight,0]),[0,2,11,1,0,1,4096]],
+    waits:[[0,50000000,0,11,-1,1,0,0]],droppedWaits:0,
+    io:[[100000000,35000000,1,11,1,512,0]],droppedIO:0
+  }
+  await profile()
+  await importJSON(raw)
+  await el('.prItem[title*="external.Dispatch"]').click()
+  await btn('Find project code').click()
+  assert.match(await el('.prProjectCoverage').innerText(),/29 of 35 mapped[\s\S]*6 without/)
+  assert.equal(await p.locator('.prItem').count(),4)
+  assert.match(await el('.prIdentity').innerText(),/Worker\$Hook\.run:8/)
+  await el('.prItem[title*="Worker.send"]').click()
+  assert.match(await el('.prSource').innerText(),/Endpoint.java:6/)
+  assert.match(await el('.prProjectLeaves').innerText(),/Dispatch.call:88[\s\S]*7/)
+  await btn('Show editor heatmap').click()
+  assert.match(await selection(),/void send/)
+  const marks=p.locator('.pane.focused .prLineHeat')
+  assert.deepEqual(await marks.allTextContents(),['14%','20%','9%','40%'])
+  assert.match(await marks.nth(1).getAttribute('title'),/Attributed 7 of 35 \(20%\) · self 0 · in callees 7/)
+  await marks.nth(1).click()
+  assert.match(await el('.prIdentity').innerText(),/Worker\.send:6/)
+  await el('.prProjectLeaves button').click()
+  assert.match(await el('.prIdentity').innerText(),/external\.Dispatch\.call:88/)
+  assert.match(await el('.prMethodScope').innerText(),/Worker\.send:6/)
+  assert.equal(await el('.prReadout strong').innerText(),'12')
+  await btn('All lines').click()
+  await btn('Project code').click()
+  const amounts=()=>el('.prItem[title*="Worker.send"]').evaluate(row=>[...row.children].slice(1).map(c=>c.textContent))
+  assert.deepEqual(await amounts(),['12','5','7'])
+  await el('.prSort[data-order="total"]').click()
+  assert.match(await el('.prItem').innerText(),/Worker\.send/)
+  await field('Sample thread').selectOption('22')
+  await el('.prList').filter({hasText:'No project lines'}).waitFor()
+  await btn('All hotspots').click()
+  await btn('Allocation sites').click()
+  await btn('Project code').click()
+  assert.deepEqual(await amounts(),['4 KiB','0 B','4 KiB'])
+  await btn('Threads & locks').click()
+  await btn('Project code').click()
+  assert.match((await amounts()).join(' '),/50 ms.*50 ms/)
+  await btn('File & socket I/O').click()
+  await btn('Project code').click()
+  await field('Measure I/O by').selectOption('size')
+  assert.deepEqual(await amounts(),['512 B','0 B','512 B'])
+  await importJSON(raw)
+  await field('Compare recording').selectOption('1')
+  await btn('Project code').click()
+  assert.deepEqual(await amounts(),['12','5','7','0'])
+  await el('.prItem[title*="Worker.send"]').click()
+  await btn('All paths through line').click()
+  await el('.prTreeItem[title*="Dispatch.call:88"]').waitFor()
+  await p.close()
+  const kotlin=await page({path:'shop/routing.kt',source:'@file:JvmName("Routing")\npackage shop\nfun root() = Unit\n'})
+  await kotlin.profile()
+  await kotlin.importJSON({...raw,frames:[['shop.Routing','root','()V',3],...raw.frames.slice(1)]})
+  await kotlin.btn('Project code').click()
+  await kotlin.btn('Go to source').click()
+  assert.equal(await kotlin.selection(),'fun root() = Unit')
+  await kotlin.p.close()
+  console.log('✓ Project attribution, recursion, external calls, linked heatmaps, missing source, Java siblings and Kotlin facades')
+}
+
 async function manyThreads(){
   const {p,el,btn,field,profile,importJSON}=await page()
   const n=30000,k=1000
@@ -320,6 +505,7 @@ async function manyThreads(){
   console.log('✓ Paginated 30,000-thread recording, bounded search by ID or class and atomic filters')
 }
 
+// Three calls share a descriptor but include different lines and recursion.
 async function focused(){
   const {p,el,btn,field,profile,importJSON}=await page()
   const raw={
@@ -558,6 +744,9 @@ async function jvm(jsonPath){
   assert.equal(request.profileSeconds,3)
   assert.match(await read(),/JDK Flight Recorder/)
   assert.deepEqual(await exportJSON(),report)
+  await btn('Project code').click()
+  await el('.prItem[title*="Compute.calculate"]').waitFor()
+  await btn('Hotspots').click()
   await field('Project only').check()
   await field('Filter hotspots').fill('calculate')
   await el('.prIdentity').filter({hasText:/Compute\.calculate/}).waitFor()
@@ -720,10 +909,14 @@ async function dominators(){
   await field('Compare recording').selectOption('1')
   assert.equal(await btn('Classes').getAttribute('aria-pressed'),'true')
   assert.match(await el('.prInspect').innerText(),/Retained change \+64 B/)
+  await btn('Focus class').click()
+  assert.equal(await field('Filter retained objects').inputValue(),'byte[]')
+  assert.equal(await p.locator('.prInstanceEntry').count(),3)
   await el('.prObjectLink').click()
   assert.match(await el('.prIdentity').innerText(),/Object #3/)
   await btn('Dominators').click()
   assert.equal(await field('Compare recording').inputValue(),'')
+  await field('Exact class name').uncheck()
   await field('Filter retained objects').fill('#2')
   await field('Filter retained objects').press('Enter')
   assert.match(await el('.prIdentity').innerText(),/Branch/)
@@ -762,6 +955,119 @@ async function heapDump(heap){
   console.log('✓ JDK heap import, exact shared-array dominator, root path, nested declaration and redacted export')
 }
 
+async function relationships(){
+  const {p,el,btn,field,profile,exportJSON,importJSON}=await page()
+  await profile()
+  const jfr=(entry,n)=>({
+    format:'impulse.jfr.1',entry,wallMs:250,limitSeconds:3,limited:false,bucketMs:250,spanMs:250,
+    samples:0,nativeSamples:0,allocationEvents:n,allocatedBytes:n*1024,dropped:0,trimmed:0,
+    frames:[['app.Factory','allocate','()V',3]],types:['app.Ring'],stacks:[[0]],
+    bins:[[0,0,0,n,n*1024,-1,0,-1,-1,-1,0,0,0]],points:[[0,2,5,0,0,n,n*1024]]
+  })
+  const histogram=n=>({format:'impulse.heap.1',entry:'app.Main',instances:n+1,bytes:n*32+4096,classCount:2,
+    classes:[['app.Ring$Other',1,4096],['app.Ring',n,n*32]]})
+  const hprof=(child,n)=>{
+    const nodes=Array.from({length:n},()=>[0,16,16,1,-1,-1,1,0])
+    nodes.push([1,256,256,1,-1,-1,1,0])
+    const total=n+1
+    return {format:'impulse.hprof.1',entry:'Imported heap dump',idBytes:8,objects:total,reachable:total,
+      edges:total,roots:total,unresolved:0,skipped:0,payload:n*16+256,livePayload:n*16+256,typeCount:2,
+      labels:['app.Ring','app.Ring$'+child],nodes,ranked:[...nodes.keys()].reverse(),trimmedPaths:0,
+      classes:[[1,1,1,256,256,1,n],[0,n,n,n*16,n*16,n,0]]}
+  }
+  const reports=[jfr('app.Main',3),jfr('Another JVM',2),histogram(1),histogram(3),hprof('Old',1),hprof('New',3)]
+  for(const [index,data] of reports.entries()){
+    await importJSON(data)
+    await p.waitForFunction(id=>document.querySelector('select[aria-label="Recording"]')?.value===id,String(index+1))
+  }
+  // The inspector compares only like measurements. Linked types can appear
+  // in another recording, even when a much larger nested type shares a prefix.
+  await field('Recording').selectOption('1')
+  await btn('Object types').click()
+  assert.match(await el('.prRelated').innerText(),/3 objects · 96 B shallow/)
+  assert.match(await el('.prRelated').innerText(),/3 reachable · 48 B retained payload/)
+  assert.match(await el('.prInspect').innerText(),/Individual objects cannot be matched/)
+  await field('Dominator recording').selectOption('5')
+  assert.match(await el('.prRelated').innerText(),/1 reachable · 16 B retained payload/)
+  await btn('View retained objects').click()
+  assert.equal(await field('Recording').inputValue(),'5')
+  assert.equal(await btn('Classes').getAttribute('aria-pressed'),'true')
+  assert.equal(await field('Exact class name').isChecked(),true)
+  assert.equal(await p.locator('.prItem').count(),1)
+  assert.match(await el('.prIdentity').innerText(),/app\.Ring$/)
+  await field('Snapshot measure').selectOption('live')
+  assert.match(await el('.prSnapshotLine[aria-label^="Use"]').getAttribute('title'),/Reachable · 3 · \+2 vs current/)
+  await btn('Use snapshot #6 as baseline').click()
+  assert.equal(await field('Change measure').inputValue(),'live')
+  assert.equal(await field('Compare recording').inputValue(),'6')
+  assert.equal(await p.locator('.prSnapshotDiff tbody tr').count(),5)
+  assert.match(await el('.prSnapshotDiff').textContent(),/Instances31−2/)
+  await btn('Swap snapshots').click()
+  assert.equal(await field('Recording').inputValue(),'6')
+  assert.equal(await field('Compare recording').inputValue(),'5')
+  assert.match(await el('.prSnapshotDiff').textContent(),/Retained16 B48 B\+32 B/)
+  for(const [name,delta] of [['live','+2'],['objects','+2'],['covered','+2'],['payload','+32 B']]){
+    await field('Change measure').selectOption(name)
+    await field('Class change').selectOption('larger')
+    assert.equal(await el('.prItem>span:last-child').textContent(),delta)
+  }
+  await field('Exact class name').uncheck()
+  await field('Class change').selectOption('removed')
+  assert.match(await el('.prInspect').innerText(),/Removed class/)
+  assert.match(await el('.prIdentity').innerText(),/Ring\$Old/)
+  await field('Class change').selectOption('new')
+  assert.match(await el('.prInspect').innerText(),/Added class/)
+  assert.equal(await el('.prRelated').count(),0)
+  await field('Class change').selectOption('all')
+  await field('Exact class name').check()
+  assert.equal(await p.locator('.prInstanceEntry').count(),3)
+  await p.locator('.prInstanceEntry').nth(2).click()
+  assert.match(await el('.prIdentity').innerText(),/Object #3/)
+  assert.equal(await p.locator('.prInstanceEntry').nth(2).getAttribute('aria-pressed'),'true')
+  await btn('‹  Back to previous selection').click()
+  assert.equal(await p.locator('.prInstanceEntry[aria-pressed="true"]').count(),0)
+  await el('.prObjectLink').click()
+  assert.match(await el('.prIdentity').innerText(),/Object #1/)
+  await field('Histogram recording').selectOption('3')
+  await btn('View heap counts').click()
+  assert.equal(await field('Recording').inputValue(),'3')
+  assert.equal(await field('Filter classes').inputValue(),'app.Ring')
+  assert.equal(await p.locator('.prItem').count(),1)
+  await field('Snapshot measure').selectOption('total')
+  await btn('Use snapshot #4 as baseline').click()
+  assert.equal(await field('Snapshot measure').inputValue(),'total')
+  await btn('Clear baseline #4').click()
+  assert.equal(await field('Compare recording').inputValue(),'')
+  await field('Compare recording').selectOption('4')
+  await btn('Swap snapshots').click()
+  assert.equal(await field('Recording').inputValue(),'4')
+  assert.equal(await field('Compare recording').inputValue(),'3')
+  assert.match(await el('.prInspect').innerText(),/\+2 objects · \+64 B/)
+  assert.equal(await field('Allocation recording').inputValue(),'1')
+  await field('Allocation recording').selectOption('2')
+  assert.match(await el('.prRelated').innerText(),/2 events · 2 KiB estimated allocation/)
+  await btn('View allocation sites').click()
+  assert.equal(await field('Recording').inputValue(),'2')
+  assert.equal(await field('Allocated class').inputValue(),'app.Ring')
+  assert.match(await el('.prReadout').innerText(),/2 KiB/)
+  assert.match(await el('.prIdentity').innerText(),/Factory\.allocate/)
+  assert.deepEqual(await exportJSON(),reports[1])
+  await btn('View retained objects').click()
+  await field('Compare recording').selectOption('5')
+  await p.setViewportSize({width:390,height:740})
+  for(const selector of ['.prContent','.prInspect','.prSnapshotDiff','.prRelated','.prSnapshotChart']){
+    assert.equal(await el(selector).evaluate(x=>x.scrollWidth>x.clientWidth+1),false,selector)
+  }
+  await btn('Remove recording').click()
+  await field('Recording').selectOption('1')
+  await btn('Object types').click()
+  assert.equal(await field('Dominator recording').count(),0)
+  await btn('View retained objects').click()
+  assert.equal(await field('Recording').inputValue(),'5')
+  await p.close()
+  console.log('✓ Exact class links, class history, instance navigation, five change measures, swapped baselines and eviction')
+}
+
 async function compiled(dir){
   // These synthetic aggregates exercise the portable reader. A Mac run also
   // validates a real recording made by the compiler and sampling harness.
@@ -790,7 +1096,7 @@ async function compiled(dir){
   await offline.importJSON({...example,stackSamples:8,inlineSamples:1,partialStacks:0})
   await offline.el('.prNotices [role="alert"]').waitFor()
   await offline.importJSON({...example,stackSamples:5,inlineSamples:3,partialStacks:1})
-  await offline.el('.prNotices').filter({hasText:/incomplete stack paths/}).waitFor()
+  await offline.dialog.getByText('1 incomplete stack path',{exact:true}).waitFor()
   await offline.importJSON({...example,samples:0,runnerSamples:0,systemSamples:0,work:[]})
   await offline.el('.prReport').filter({hasText:/no instruction samples/}).waitFor()
   await offline.p.close()
@@ -978,7 +1284,32 @@ async function external(dir){
   await btn('View allocation sites').click()
   assert.equal(await field('Allocated class').inputValue(),'byte[]')
   assert.equal(await field('Recording').inputValue(),'1')
-  await field('Recording').selectOption('4')
+  await importJSON(dump)
+  await el('.prRetainers').waitFor()
+  await field('Recording').selectOption('1')
+  await btn('Object types').click()
+  await field('Filter hotspots').fill('byte[]')
+  await el('.prIdentity').filter({hasText:/byte\[\]$/}).waitFor()
+  await btn('View retained objects').click()
+  assert.equal(await field('Recording').inputValue(),'5')
+  assert.equal(await field('Filter retained objects').inputValue(),'byte[]')
+  assert.equal(await p.locator('.prItem').count(),1)
+  const byteClass=dump.classes.find(row=>dump.labels[row[0]]==='byte[]')
+  assert.equal(await el('.prItem>span:nth-child(2)').innerText(),byteClass[1].toLocaleString('en-US'))
+  const byteRows=dump.nodes.filter(row=>row[0]===byteClass[0]).length
+  assert.equal(await p.locator('.prInstanceEntry').count(),Math.min(20,byteRows))
+  if(byteRows>20){
+    await btn('More instances').click()
+    assert.equal(await p.locator('.prInstanceEntry').count(),Math.min(40,byteRows))
+  }
+  await el('.prObjectLink').click()
+  assert.match(await el('.prIdentity').innerText(),/Object #.*\nbyte\[\]/)
+  await field('Histogram recording').selectOption('4')
+  await btn('View heap counts').click()
+  assert.equal(await field('Recording').inputValue(),'4')
+  assert.equal(await field('Filter classes').inputValue(),'byte[]')
+  await field('Filter classes').fill('')
+  await field('Exact class name').uncheck()
   await field('Compare recording').selectOption('3')
   await p.setViewportSize({width:390,height:750})
   await field('Class change').selectOption('larger')
@@ -1011,12 +1342,16 @@ async function external(dir){
 
 try{
   await numeric()
+  await heatmap()
+  await projectCode()
+  await cachedSources()
   await data()
   await longInput()
   await sharedState()
   await manyThreads()
   await focused()
   await dominators()
+  await relationships()
   await compiled(process.env.IMPULSE_PROFILE_NATIVE_DIR||process.env.IMPULSE_PROFILE_EXTRA_DIR)
   await jvm(process.env.IMPULSE_PROFILE_JSON)
   await external(process.env.IMPULSE_PROFILE_EXTRA_DIR)

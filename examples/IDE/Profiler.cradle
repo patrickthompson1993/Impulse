@@ -219,17 +219,24 @@ const heapRanking = (rows: HeapClass[], total: number, query: text, local: bool,
 // the union of those subtrees, so recursive ownership is counted once.
 record Retainer {
     id: number, name: text, payload: number, retained: number, covered: number,
-    objects: number, prior: number, local: bool
+    objects: number, live: number, prior: number, priorPayload: number,
+    priorCovered: number, priorCount: number, priorLive: number, local: bool
 }
 record RetainedRank {
     id: number, share: number, change: number, order: number
 }
-const retainedRanking = (rows: Retainer[], total: number, query: text, local: bool, column: text, descending: bool) -> RetainedRank[] -> {
+const retainedRanking = (rows: Retainer[], total: number, query: text, local: bool, column: text, descending: bool, measure: text, group: text) -> RetainedRank[] -> {
     let filter = query.lower().trim()
     let sign = if descending { -1 } else { 1 }
-    return rows.filter(row -> (!local || row.local) && row.name.lower().includes(filter))
+    return rows.filter(row -> (!local || row.local) && row.name.lower().includes(filter)
+            && (group != "new" || row.priorCount == 0)
+            && (group != "removed" || row.objects == 0))
         .map(row -> {
-            let change = row.retained - row.prior
+            let change = if measure == "objects" { row.objects - row.priorCount }
+                else if measure == "live" { row.live - row.priorLive }
+                else if measure == "covered" { row.covered - row.priorCovered }
+                else if measure == "payload" { row.payload - row.priorPayload }
+                else { row.retained - row.prior }
             let order = if column == "payload" { row.payload }
                 else if column == "objects" { row.objects }
                 else if column == "covered" { row.covered }
@@ -238,25 +245,44 @@ const retainedRanking = (rows: Retainer[], total: number, query: text, local: bo
             return RetainedRank {
                 id: row.id, share: percent(row.retained, total), change, order: sign * order
             }
-        }).sortBy(row -> row.order)
+        }).filter(rank -> (group != "larger" || rank.change > 0) && (group != "smaller" || rank.change < 0))
+        .sortBy(row -> row.order)
 }
 
-export { timing, processTime, memory, ranking, changes, review, blocked, transfers, threadRanking, heapRanking, retainedRanking }
+// Every row uses the same unit. Normalize bar lengths to the largest snapshot
+// while expressing changes in the original unit relative to the selected one.
+record SnapshotBar { width: number, change: number }
+const snapshotBars = (samples: number[], selected: number) -> SnapshotBar[] -> {
+    let peak = samples.reduce((largest, value) -> max(largest, value), 0)
+    return samples.map(value -> SnapshotBar { width: percent(value, peak), change: value - selected })
+}
+
+export { timing, processTime, memory, ranking, changes, review, blocked, transfers, threadRanking, heapRanking, retainedRanking, snapshotBars }
 
 test "process CPU averages include zero ticks" {
     processTime([0, 2, 4]) == 2 && processTime([]) == 0
 }
 
+test "snapshot scale includes absent classes and preserves signed deltas" {
+    let bars = snapshotBars([24, 0, 48], 24)
+    bars[0].width == 50 && bars[1].change == -24 && bars[2].change == 24 &&
+        snapshotBars([0, 0], 0)[1].width == 0
+}
+
 test "dominators rank retained, own and covered payload independently" {
     let rows = [
-        Retainer { id: 0, name: "Root", payload: 8, retained: 500, covered: 11, objects: 1, prior: 90, local: true },
-        Retainer { id: 1, name: "byte[]", payload: 300, retained: 300, covered: 10, objects: 10, prior: 600, local: false }
+        Retainer { id: 0, name: "Root", payload: 8, retained: 500, covered: 11, objects: 1, live: 1, prior: 90,
+            priorPayload: 8, priorCovered: 2, priorCount: 1, priorLive: 1, local: true },
+        Retainer { id: 1, name: "byte[]", payload: 300, retained: 300, covered: 10, objects: 10, live: 9, prior: 600,
+            priorPayload: 600, priorCovered: 20, priorCount: 20, priorLive: 20, local: false }
     ]
-    retainedRanking(rows, 1000, "", false, "retained", true)[0].share == 50 &&
-        retainedRanking(rows, 1000, "", false, "change", false)[0].change == -300 &&
-        retainedRanking(rows, 1000, "", false, "payload", true)[0].id == 1 &&
-        retainedRanking(rows, 1000, "roOt", true, "covered", true)[0].id == 0 &&
-        retainedRanking(rows, 0, "", false, "objects", true)[0].share == 0
+    retainedRanking(rows, 1000, "", false, "retained", true, "retained", "all")[0].share == 50 &&
+        retainedRanking(rows, 1000, "", false, "change", false, "retained", "all")[0].change == -300 &&
+        retainedRanking(rows, 1000, "", false, "payload", true, "objects", "smaller")[0].change == -10 &&
+        retainedRanking(rows, 1000, "", false, "change", false, "live", "smaller")[0].change == -11 &&
+        retainedRanking(rows, 1000, "roOt", true, "covered", true, "covered", "larger")[0].change == 9 &&
+        retainedRanking(rows, 1000, "", false, "change", false, "payload", "smaller")[0].change == -300 &&
+        retainedRanking(rows, 0, "", false, "objects", true, "retained", "all")[0].share == 0
 }
 
 test "time per batch handles unsorted data and empty timer ticks" {

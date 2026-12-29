@@ -39,6 +39,83 @@ fun show(box: Box): String = box.repeatTitle(3)
         assert utility.read_text() == sibling
 
 
+def hierarchies(exe, root, subset=None, change=False):
+    java = {
+        'Lens.java': '''package relay;
+public interface Lens {
+    int scale(int value);
+    String scale(String text);
+}
+''',
+        'Base.java': '''package relay;
+public abstract class Base implements Lens {
+    @Override public int scale(int value) { return value * 2; }
+    @Override public String scale(String text) { return text; }
+}
+''',
+        'Bright.java': '''package relay;
+public final class Bright extends Base implements Runnable {
+    @Override public int scale(int value) { return super.scale(value) + 1; }
+    @Override public void run() { scale(5); }
+}
+''',
+        'Reader.java': '''package relay;
+public class Reader {
+    public int read(Lens input, Bright output) { return input.scale(1) + output.scale(2); }
+    public String readText(Lens input) { return input.scale("scale"); }
+}
+'''
+    }
+    kotlin = {
+        'Lens.kt': '''package relay
+interface Lens {
+    fun scale(value: Int): Int
+    fun scale(text: String): String
+}
+''',
+        'Base.kt': '''package relay
+abstract class Base : Lens {
+    override fun scale(value: Int): Int = value * 2
+    override fun scale(text: String): String = text
+}
+''',
+        'Bright.kt': '''package relay
+class Bright : Base(), Runnable {
+    override fun scale(value: Int): Int = super.scale(value) + 1
+    override fun run() { scale(5) }
+}
+''',
+        'Reader.kt': '''package relay
+fun read(input: Lens, output: Bright): Int = input.scale(1) + output.scale(2)
+fun readText(input: Lens): String = input.scale("scale")
+'''
+    }
+    for mode, sources in {
+        'java': java, 'kotlin': kotlin,
+        'java-base': {**java, 'Base.kt': kotlin['Base.kt']},
+        'kotlin-base': {**kotlin, 'Base.java': java['Base.java']}
+    }.items():
+        if subset and mode != subset:
+            continue
+        sources = dict(sources)
+        if mode.endswith('-base'):
+            del sources['Base.java' if mode=='java-base' else 'Base.kt']
+        folder = root / (('family-' if change else 'hierarchy-') + mode)
+        folder.mkdir()
+        primary = 'Lens.java' if 'Lens.java' in sources else 'Lens.kt'
+        if change:
+            sources[primary] += '// signature-family\n'
+        sources[primary] += '// hierarchy-' + mode + '\n'
+        originals = {path:body.replace('\n','\r\n').encode() for path,body in sources.items()}
+        for path, raw in originals.items():
+            (folder / path).write_bytes(raw)
+        result = subprocess.run([exe,'--check-window',folder / primary],capture_output=True,text=True,timeout=125)
+        print(result.stdout.strip(), flush=True)
+        if result.returncode or ('FAMILY PASS' if change else 'HIERARCHY PASS') not in result.stdout:
+            raise RuntimeError(result.stderr[-800:] or mode + ' hierarchy failed.')
+        assert all((folder / path).read_bytes()==raw for path,raw in originals.items())
+
+
 def structure(exe, root, action):
     fixtures = {
         'java': ("""package relay;
@@ -67,12 +144,30 @@ fun result() = gain(2, 3)
     for extension, (motion, usage) in fixtures.items():
         project = root / (action + '-' + extension)
         project.mkdir()
+        if action == 'inline':
+            if extension == 'java':
+                motion = motion.replace('return value * factor + 1;', 'final int scale = 3; return value * scale + scale;')
+            else:
+                motion = motion.replace('= value * factor + 1', '{\n    val scale: Int = 3\n    return value * scale + scale\n}')
+        if action == 'method':
+            if extension == 'java':
+                motion = motion.replace('    public static int gain', '''    private static int square(int a) { return a * a; }
+    private static double square(double a) { return a + 7; }
+    private static int unsafe(int a) { return a + 5; }
+    static int probe(int x) { return unsafe(++x); }
+    public static int gain''').replace('value * factor + 1', 'square(value) * factor + square(3)')
+            else:
+                motion = motion.replace('fun gain', '''private fun square(a: Int): Int = a * a
+private fun square(a: Double): Double = a + 7
+private fun unsafe(a: Int): Int = a + 5
+fun probe(x: Int) = unsafe(gain(x, 4))
+fun gain''').replace('value * factor + 1', 'square(value) * factor + square(a = 3)')
         source = project / ('Motion.' + extension)
         consumer = project / ('Signals.' + extension)
         original = (motion + '// structure-' + action + '\n').replace('\n', '\r\n').encode()
         source.write_bytes(original)
         consumer.write_text(usage)
-        result = subprocess.run([exe,'--check-window',source],capture_output=True,text=True,timeout=45)
+        result = subprocess.run([exe,'--check-window',source],capture_output=True,text=True,timeout=82)
         print(result.stdout.strip(), flush=True)
         if result.returncode or action.upper() + ' PASS' not in result.stdout:
             raise RuntimeError(result.stderr[-800:] or action + ' failed.')
@@ -271,9 +366,9 @@ def check(app):
             if src.name == 'App.swift':
                 assert data.count(' + document.title') == 1
                 data = data.replace(' + document.title', ' + window.fixtureResult')
-                if '--maven-only' in sys.argv or '--analysis-only' in sys.argv:
-                    # A cold cache may require a first-time dependency download.
-                    data = data.replace('addingTimeInterval(25)', 'addingTimeInterval(185)').replace('.now() + 26', '.now() + 186')
+                # Bound actual compile and preview phases in the JavaScript driver.
+                # A cold Maven cache or loading two compilers can take over 25s.
+                data = data.replace('addingTimeInterval(25)', 'addingTimeInterval(185)').replace('.now() + 26', '.now() + 186')
             if src.name == 'Bridge.swift':
                 mark = '        prompt.beginSheetModal(for: window) { result in'
                 assert data.count(mark) == 1
@@ -296,7 +391,13 @@ def check(app):
         if '--classes-only' in sys.argv:
             classes(exe, root)
             return
-        structures = ['delete', 'move', 'extract']
+        if '--hierarchy-only' in sys.argv:
+            hierarchies(exe, root, os.environ.get('IMPULSE_HIERARCHY_ONLY'))
+            return
+        if '--family-only' in sys.argv:
+            hierarchies(exe, root, os.environ.get('IMPULSE_HIERARCHY_ONLY'), True)
+            return
+        structures = ['delete', 'move', 'extract', 'local', 'inline', 'method']
         for action in structures:
             if '--' + action + '-only' in sys.argv:
                 structure(exe, root, action)
@@ -307,6 +408,8 @@ def check(app):
                 return
             mixed(exe, root)
             classes(exe, root)
+            hierarchies(exe, root)
+            hierarchies(exe, root, change=True)
             for action in structures:
                 structure(exe, root, action)
         kotlin = root / 'Kotlin'

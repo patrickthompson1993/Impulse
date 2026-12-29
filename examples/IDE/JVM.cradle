@@ -96,6 +96,20 @@ const renameMode = (native: bool, synced: bool, resolved: bool, eligible: bool, 
     } else { if ambiguous { "ambiguous" } else { "text" } }
 }
 
+// Changing just one override would silently break dynamic dispatch. A
+// contract crossing a library or a missing declaration cannot be rewritten.
+const familyMode = (members: number, complete: bool, supported: bool) -> text ->
+    if members < 2 { "single" } else {
+        if !complete { "external" } else { if supported { "verify" } else { "review" } }
+    }
+
+const relationLabel = (method: bool, parents: bool, concrete: bool) -> text ->
+    if method {
+        if parents { "Overridden methods" } else { if concrete { "Implementations" } else { "Overriding methods" } }
+    } else {
+        if parents { "Supertypes" } else { if concrete { "Concrete types" } else { "Subtypes" } }
+    }
+
 // A project-wide search cannot prove what external clients use. Keep
 // automatic deletion inside the private scope audited by the compiler.
 const deletionMode = (eligible: bool, hidden: bool, references: number) -> text -> {
@@ -145,6 +159,28 @@ const extractionPrefix = (kotlin: bool, type: text) -> text ->
 const extractionBody = (kotlin: bool, type: text) -> text ->
     if kotlin { "): " + type + " = " } else { ") { return " }
 
+const localBinding = (kotlin: bool, name: text, type: text) -> text ->
+    if kotlin { "val " + name + ": " + type + " = " } else { "final " + type + " " + name + " = " }
+
+// A Kotlin integer literal adapts to its context. Preserve its original
+// type when moving it into an overloaded call or a generic expression.
+const inlineLiteral = (kotlin: bool, expression: text, code: number) -> text -> {
+    let value = "(" + expression + ")"
+    let integer = code == 1 || code == 2 || code == 7 || code == 8
+    return if kotlin && integer { value + ".to" + extractionType(true, code) + "()" } else { value }
+}
+
+// A checked helper has no receiver, synchronization or dynamic dispatch.
+// All input reads must be harmless, even when a parameter occurs twice.
+const inlineMethodMode = (eligible: bool, calls: number, pure: bool, bounded: bool) -> text -> {
+    return if !eligible { "unsupported" } else { if calls == 0 { "unused" } else {
+        if !pure { "effects" } else { if bounded { "verify" } else { "large" } }
+    } }
+}
+
+const inlineInput = (kotlin: bool, input: text) -> text ->
+    if kotlin { "(" + input + ")" } else { "((int) " + input + ")" }
+
 const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
     !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
@@ -164,8 +200,28 @@ const newFile = (language: text, name: text) -> text -> {
 }
 
 export { dialect, syntax, snippets, plan, mavenPlan, validTask, newFile, Origin, frameSource, canBuildPartial, renameMode,
-    canNameArguments, signatureMode, parameterTypes, parameterText, deletionMode, moveMode,
-    extractionType, extractionPrefix, extractionBody }
+    canNameArguments, signatureMode, parameterTypes, parameterText, deletionMode, moveMode, familyMode, relationLabel,
+    extractionType, extractionPrefix, extractionBody, localBinding, inlineLiteral, inlineMethodMode, inlineInput }
+
+test "Inlining needs a resolved private integer helper and harmless inputs" {
+    return inlineMethodMode(true, 2, true, true) == "verify" && inlineMethodMode(false, 3, true, true) == "unsupported" &&
+        inlineMethodMode(true, 1, false, true) == "effects" && inlineMethodMode(true, 0, true, true) == "unused" &&
+        inlineMethodMode(true, 2, true, false) == "large" && inlineInput(true, "x") == "(x)" &&
+        inlineInput(false, "x") == "((int) x)"
+}
+
+test "rename contracts only as a complete group" {
+    return familyMode(1, true, true) == "single" && familyMode(2, false, true) == "external" &&
+        familyMode(3, true, false) == "review" && familyMode(4, true, true) == "verify" &&
+        relationLabel(true, false, true) == "Implementations" && relationLabel(false, true, false) == "Supertypes"
+}
+
+test "preserve local types when extracting and inlining" {
+    return localBinding(true, "total", "Long") == "val total: Long = " &&
+        localBinding(false, "total", "long") == "final long total = " &&
+        inlineLiteral(true, "5", 7) == "(5).toByte()" && inlineLiteral(true, "5", 1) == "(5).toInt()" &&
+        inlineLiteral(false, "2 + 3", 1) == "(2 + 3)" && inlineLiteral(true, "true", 5) == "(true)"
+}
 
 test "extract typed expressions without guessing unsupported types" {
     return extractionType(true, 1) == "Int" && extractionType(false, 6) == "java.lang.String" &&

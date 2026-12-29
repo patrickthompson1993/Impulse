@@ -1,0 +1,46 @@
+// The editor interprets this declaration locally. No buffer is passed to the plugin.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Syntax {
+    keywords: text[], types: text[], literals: text[], functions: text[], classes: text[],
+    comment: text, blockOpen: text, blockClose: text, quotes: text
+}
+record Template { label: text, detail: text, body: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "python-lens", name: "Python Lens", version: "1.0.0",
+    description: "Navigate Python functions and classes. Complete keywords and expand function or test templates.",
+    language: "Python", actions: []
+}
+
+const syntax = () -> Syntax -> Syntax {
+    keywords: ["and", "as", "assert", "async", "await", "break", "case", "continue", "del", "elif",
+        "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+        "match", "nonlocal", "not", "or", "pass", "raise", "return", "try", "type", "while", "with", "yield"],
+    types: ["bool", "bytes", "complex", "dict", "float", "frozenset", "int", "list", "object",
+        "range", "set", "str", "tuple"],
+    literals: ["False", "None", "True"],
+    functions: ["def"], classes: ["class"],
+    comment: "#", blockOpen: "", blockClose: "", quotes: "'\""
+}
+
+const snippets = () -> Template[] -> [
+    Template { label: "pydef", detail: "Typed Python function",
+        body: "def $1($2: float) -> float:\n    return $2$0" },
+    Template { label: "pytest", detail: "Python test",
+        body: "def test_$1():\n    assert $2$0" }
+]
+export { manifest, syntax, snippets }
+
+test "function and class declarations" {
+    syntax().functions.includes("def") && syntax().classes.includes("class")
+}
+test "quoted strings and line comments" {
+    syntax().quotes.length == 2 && syntax().comment == "#"
+}
+test "editable examples" {
+    snippets().every(t -> t.body.includes("$0") && t.body.startsWith("def "))
+}

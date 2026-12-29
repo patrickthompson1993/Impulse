@@ -38,8 +38,9 @@ const jvm=(()=>{
   const annotations=path=>paused&&job.generation===S.generation?inline.get(path):undefined
   const debugCommands=['runToCursor','stepOver','stepOut','stepInto','stepBack','stop']
   const commands=['run','check','test','configure','debug','build','rename','changeSignature','format','liveValues','types','arrows','extractVariable','inlineConstant','extractFunction','eval',...debugCommands]
-  const editing=['rename','changeSignature','jvmSafeDelete','jvmMove','extractFunction']
-  const handles=id=>['jvmAnalyze','jvmImports','jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace','jvmCache','jvmSafeDelete','jvmMove'].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
+  const editing=['rename','changeSignature','jvmSafeDelete','jvmMove','jvmInline','extractFunction','extractVariable','inlineConstant']
+  const browsing=['jvmHierarchy','jvmImplementations']
+  const handles=id=>['jvmAnalyze','jvmImports','jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace','jvmCache','jvmSafeDelete','jvmMove','jvmInline',...browsing].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
   const partial=()=>!!(skipped||S.space?.truncated)
   const status=()=>job?'Running…':partial()?'Partial index':verified===S.generation?'Compiled':'Indexed'
   const location=d=>({path:d.path,start:d.start,end:d.start+d.word.length,line:d.line})
@@ -535,26 +536,34 @@ const jvm=(()=>{
     const doc=current(),{start:point,end}=S.active.range()
     if(!await ensureCurrent())return
     if(db.files.get(doc.path)?.style.maven)throw Error('Open a Java or Kotlin source file to navigate or refactor its symbols.')
-    if(editing.includes(id)){
-      if(partial())throw Error('The project index is incomplete. Open a smaller source root before refactoring.')
+    const browse=browsing.includes(id)
+    if(editing.includes(id)||browse){
+      if(partial())throw Error('The project index is incomplete. Open a smaller source root to resolve the full project.')
       await ensureSources(db.files.keys())
       if(point!==S.active.range().start)return
     }
     const file=db.files.get(doc.path)
     if(doc!==current()||!file)return
-    if(id==='extractFunction'){
+    if(id==='extractFunction'||id==='extractVariable'){
+      const variable=id==='extractVariable'
       if(!supportsHost('jvm')||!(/\.(java|kt)$/.test(file.path)))
-        throw Error('Extract Method needs a Java or Kotlin source open in Impulse for Mac.')
+        throw Error('Extraction needs a Java or Kotlin source open in the desktop IDE.')
       if(end!==S.active.range().end)return
       const raw=doc.source.slice(point,end),value=raw.trim(),start=point+raw.indexOf(value)
       if(!value||value.length>16384)throw Error('Select a complete expression of at most 16,384 characters first.')
       const selection={path:file.path,start,end:start+value.length},generation=S.generation,space=S.space
       const currentSelection=()=>space===S.space&&doc===current()&&generation===S.generation
       const question=buildSystem()?buildSystem()+' will build this project to resolve dependencies. ':''
-      if(!await confirmDialog('Resolve the selected expression?',question+'The compiler will find the result type and inputs. Impulse will check the extracted function in a temporary copy.','Sync and continue')||!currentSelection())return
+      if(!await confirmDialog('Resolve the selected expression?',question+'The compiler will find the result type and inputs. Impulse will check the extracted '+(variable?'variable':'function')+' in a temporary copy.','Sync and continue')||!currentSelection())return
       return launch('sync',null,0,async()=>{
         if(!currentSelection())return
         const info=jvmIndex.extractionInfo(db,selection)
+        if(variable){
+          if(!info.table.packet.placement)throw Error('Select a return value or local initializer that can move before its statement without changing evaluation order.')
+          const name=await promptDialog('Extract Variable','Immutable local · '+info.result,'calculatedValue','Review')
+          if(!name||!currentSelection())return
+          return checkedPreview('Extract '+name+' · '+info.result,jvmIndex.localPlan(db,info,name),info.binding)
+        }
         const captures=info.captures.map(c=>cr('jvm.parameterText',info.kt,c.target.word,c.type))
         const signature='('+captures.join(', ')+') → '+info.result
         const name=await promptDialog('Extract '+(info.kt?'Function':'Method'),'Private helper · '+signature,'calculateValue','Review')
@@ -571,19 +580,23 @@ const jvm=(()=>{
       if(target?.path&&live?.paths.has(target.path))return navigate(target)
       if(target?.owner&&target.source)return libraryView(target)
     }
-    if(!locations.length)return notify(analysisCurrent(live)?'No declaration found for this symbol.':'Select an indexed declaration or enable the live compiler for library navigation.')
+    if(browse&&(!supportsHost('jvm')||!sourceFile(file.path)))throw Error('Open a Java or Kotlin source in the desktop IDE to inspect its compiler hierarchy.')
+    if(!locations.length&&!browse)return notify(analysisCurrent(live)?'No declaration found for this symbol.':'Select an indexed declaration or enable the live compiler for library navigation.')
     const signature=id==='changeSignature',refactor=editing.includes(id)
     const type=locations.some(d=>['class','interface'].includes(d.kind))
+    const family=id==='rename'||signature?jvmIndex.family(resolved):null
     if(refactor&&(id!=='rename'||type)&&!supportsHost('jvm'))
-      throw Error((signature?'Change Signature':'This refactor')+' needs the Java or Kotlin compiler. Open this project in Impulse for Mac.')
-    if(refactor&&(type||locations.some(d=>['method','parameter','variable'].includes(d.kind)))){
+      throw Error((signature?'Change Signature':'This refactor')+' needs the Java or Kotlin compiler. Open this project in the desktop IDE.')
+    if(browse||refactor&&(type||locations.some(d=>['method','parameter','variable'].includes(d.kind)))){
       const compiler=file.style.java?'javac':'K2',table=file.style.java?db.javac:db.k2
+      if(browse&&table?.current())return hierarchyEditor(resolved,id==='jvmImplementations',table)
       const ambiguous=locations.some(d=>d.kind==='method')&&(db.names.get(word.v)||[]).filter(s=>s.kind==='method').length>1
-      const mode=cr('jvm.renameMode',!!supportsHost('jvm'),!!table?.current(),!!resolved,!!resolved?.rename,ambiguous)
+      const mode=cr('jvm.renameMode',!!supportsHost('jvm'),!!table?.current(),!!resolved,family?family.mode==='verify':!!resolved?.rename,ambiguous)
       if(mode==='sync'){
         const generation=S.generation
         const info=buildSystem()?buildSystem()+' will build the project to resolve its dependencies.':'The compiler will resolve references in this project.'
-        if(!await confirmDialog(signature?'Resolve calls before changing the signature?':'Resolve references before refactoring?',info+' Impulse will check the edits in a temporary copy.','Sync and continue'))return
+        const title=browse?'Resolve the project hierarchy?':signature?'Resolve calls before changing the signature?':'Resolve references before refactoring?'
+        if(!await confirmDialog(title,info+(browse?' Impulse will follow compiler-resolved types and overrides.':' Impulse will check the edits in a temporary copy.'),'Sync and continue'))return
         if(doc!==current()||generation!==S.generation)return
         return launch('sync',null,0,async()=>{
           if(doc===current()&&generation===S.generation&&point===S.active.range().start){
@@ -593,6 +606,9 @@ const jvm=(()=>{
           }
         })
       }
+      if(mode==='unsafe'&&(family?.mode==='external'||resolved?.contract?.external))
+        throw Error('Part of this method contract is outside the indexed project. Review the hierarchy before editing.')
+      if(mode==='unsafe'&&family)throw Error('An override cannot be safely changed. Check annotations, aliases and JVM accessors in the hierarchy.')
       if(mode==='unsafe')throw Error(resolved?.mixed?'This declaration cannot be safely changed across Java and Kotlin. Check aliases, overrides, accessors and JVM names.':
         resolved?'This declaration may be inherited, annotated or used externally. Review its references before editing.':
         compiler+' could not safely resolve every use of this name. Review its references before editing.')
@@ -614,6 +630,8 @@ const jvm=(()=>{
       if(target.kind!=='method'||target.runnable||target.junit)throw Error('Select a regular method or function name.')
       return signatureEditor(jvmIndex.signatureInfo(db,resolved))
     }
+    if(id==='inlineConstant')return checkedPreview('Inline constant · '+target.word,jvmIndex.inlinePlan(db,resolved),resolved)
+    if(id==='jvmInline')return checkedPreview('Inline method · '+target.word,jvmIndex.inlineMethodPlan(db,resolved),resolved)
     if(id==='jvmSafeDelete'){
       if(!resolved||target.kind!=='method')throw Error('Select a private method or local function name.')
       if(resolved.sites.length>1){
@@ -631,13 +649,14 @@ const jvm=(()=>{
       if(!sites.length||!sites.some(s=>s.path===file.path&&s.start===word.start))throw Error('This reference is ambiguous. Rename from its declaration.')
       const generation=S.generation,space=S.space
       const message=resolved?' '+resolved.compiler+' locations · compile before preview':' indexed matches · text preview only'
-      const replacement=await promptDialog('Rename '+word.v,'Preview '+sites.length+message+
-        (type?'. A matching file name will change with this type. Check clients outside the project.':''),word.v,'Review')
+      const scope=family?'. Rename all '+family.members.length+' related declarations together. Check external callers.':
+        type?'. A matching file name will change with this type. Check clients outside the project.':''
+      const replacement=await promptDialog('Rename '+word.v,'Preview '+(family?.sites.length||sites.length)+message+scope,word.v,'Review')
       if(space!==S.space||generation!==S.generation||!replacement||replacement===word.v)return
       if(!/^[A-Za-z_]\w*$/.test(replacement)||file.style.keywords.has(replacement)||db.names.has(replacement))
         throw Error('Use a new, unambiguous identifier.')
       const title='Rename '+word.v+' to '+replacement
-      const proposal=jvmIndex.renamePlan(db,target,sites,replacement)
+      const proposal=family?jvmIndex.familyPlan(db,resolved,replacement):jvmIndex.renamePlan(db,target,sites,replacement)
       if(proposal.rename){
         if(!['local','native'].includes(space.kind))throw Error('Open the project folder in Impulse to move its source file.')
         validatePath(space,proposal.rename.to,false)
@@ -658,6 +677,68 @@ const jvm=(()=>{
       codeBlock(target.path,id==='documentation'?target.signature:fragment),label('Indexed locations'))
     for(const s of sites.slice(0,50))list.append(button(s.path+' · '+s.line,()=>{closeDialog();return navigate(s)},'choice','link'))
     modal(target.name,list)
+  }
+  function hierarchyEditor(binding,concrete,table){
+    const {parents,children,members,method}=jvmIndex.hierarchy(binding,concrete)
+    const {target,compiler}=binding,owner=binding.contract?.owner
+    const currentGraph=()=>table.current()&&table.byMethod.get(target)===binding
+    const title=item=>(item.contract?.owner?.target.word?item.contract.owner.target.word+'.':'')+item.target.word
+    const input=field('Filter hierarchy','','Find a name, signature or source file')
+    const list=box('jvmHierarchyList stack'),caption=small(''),groups=[]
+    const add=(name,entries)=>{
+      const items=entries.map(({item,depth})=>{
+        const {path,line,signature,kind}=item.target
+        const name=title(item),detail=path+':'+line
+        const abstract=kind==='interface'||item.contract?.abstract||item.body?.abstract
+        return {item,name,detail,depth,abstract,search:[name,signature,detail].join(' ').toLowerCase()}
+      })
+      items.sort((a,b)=>a.depth-b.depth||a.name.localeCompare(b.name)||a.detail.localeCompare(b.detail))
+      groups.push({name,items})
+    }
+    if(!concrete&&owner)add('Declared in',[{item:owner,depth:0}])
+    if(!concrete)add(cr('jvm.relationLabel',method,true,false),parents)
+    add(cr('jvm.relationLabel',method,false,concrete),children)
+    if(!concrete&&members.length)add('Declared methods',members)
+    const jump=item=>{
+      closeDialog()
+      if(!currentGraph())return notify('The project changed. Reopen the hierarchy to refresh it.')
+      return navigate(location(item.target))
+    }
+    const render=()=>{
+      const query=input.value.trim().toLowerCase()
+      let count=0,visible=0
+      list.replaceChildren()
+      for(const {name,items} of groups){
+        const matches=items.filter(i=>i.search.includes(query))
+        if(!matches.length)continue
+        count+=matches.length
+        if(visible>=100)continue
+        list.append(label(name+' · '+matches.length))
+        for(const {item,depth,name,detail,abstract} of matches.slice(0,100-visible)){
+          const link=button(name,()=>jump(item),'choice',item.target.kind==='method'?'function':'box')
+          link.title=item.target.signature||name
+          link.append(small((abstract?'abstract · ':'')+(depth>1?depth+' levels · ':'')+detail))
+          list.append(link)
+          visible++
+        }
+      }
+      caption.textContent=count>100?'First 100 of '+count+' · filter to narrow':
+        count?count+' project locations · Enter opens the first result':
+        query?'No matching locations':concrete?'No concrete implementations below this declaration in project sources.':'No related declarations in project sources.'
+    }
+    input.oninput=render
+    input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();list.querySelector('button')?.click()}}
+    render()
+    const status=binding.incomplete||binding.contract?.external?' · some declarations are outside the project':''
+    const toggle=button(concrete?'Show hierarchy':'Implementations',()=>{
+      if(!currentGraph()){closeDialog();return notify('The project changed. Reopen the hierarchy to refresh it.')}
+      return hierarchyEditor(binding,!concrete,table)
+    },'secondary')
+    modal((concrete?'Implementations':'Hierarchy')+' · '+title(binding),
+      box('modalBody stack',row(token(compiler),small(target.path+':'+target.line+status)),
+        el('code','',target.signature||target.word),input,caption,list),
+      box('modalFoot',button('Go to declaration',()=>jump(binding),'secondary'),grow(),toggle),'jvmHierarchy')
+    input.focus()
   }
   function moveEditor(info){
     const {binding,choices,kt,table}=info,{target}=binding,generation=S.generation,space=S.space
@@ -728,7 +809,7 @@ const jvm=(()=>{
         const down=ib('Move '+name(p)+' down','down',()=>move(i,1))
         const remove=ib('Remove '+name(p),'trash',()=>{items.splice(i,1);render()})
         up.disabled=!i;down.disabled=i===items.length-1
-        if(p.used){remove.disabled=true;remove.title='This parameter is used in the body.'}
+        if(p.used){remove.disabled=true;remove.title=info.related?'A method in this hierarchy uses this parameter.':'This parameter is used in the body.'}
         const content=p.index===-1?box('jvmSignatureInputs',p.input,p.type,p.literal):el('code','',p.text)
         const item=box('signatureRow jvmSignatureRow',span('muted',String(i+1)),content,up,down,remove)
         item.tabIndex=0
@@ -753,8 +834,10 @@ const jvm=(()=>{
       await checkedPreview(title,proposal,binding)
     }
     render()
-    const count=calls.length+' call'+(calls.length===1?'':'s')
-    const policy=kotlin?(calls.some(c=>c.path.endsWith('.java'))?
+    const count=(info.related?info.related.length+' related declarations · ':'')+calls.length+' call'+(calls.length===1?'':'s')
+    const policy=info.related?.some(x=>x.kotlin!==kotlin)?
+      'Kotlin calls to Kotlin methods keep argument order by name. Other calls can reorder only simple values.':
+      kotlin?(calls.some(c=>c.path.endsWith('.java'))?
       'Kotlin keeps call order with named arguments. Java callers can reorder only simple values.':
       'Kotlin keeps call order with named arguments.'):'Only simple values can move at calls to Java methods.'
     modal(title,box('modalBody signatureBody jvmSignatureBody',
@@ -774,9 +857,9 @@ const jvm=(()=>{
     if(!fresh())throw Error('Source changed. Sync the project and repeat the refactor.')
     const move=proposal.rename
     if(move)title='Rename '+move.from+' → '+move.to
-    const evidence=resolved.compiler+' · '+(proposal.deleted?'compiled without this function · no static uses · check reflection':
+    const evidence=resolved.compiler+' · '+(proposal.proof||(proposal.deleted?'compiled without this function · no static uses · check reflection':
       proposal.selection?'compiled and confirmed '+proposal.arity+' inputs and '+proposal.result+' result':
-      'compiled and confirmed '+resolved.sites.length+' locations')+(proposal.moved?' · JVM owner changes':'')+' · tests not run'+
+      'compiled and confirmed '+resolved.sites.length+' locations'))+(proposal.moved?' · JVM owner changes':'')+' · tests not run'+
       (move?' · moves file now, source edits stay unsaved':'')
     return previewFiles(title,proposal.edits,{evidence,cta:move?'Rename file and edit':'Apply changes',commit:pairs=>{
       if(!fresh())throw Error('Source changed. Check the refactor again.')
@@ -847,7 +930,7 @@ const jvm=(()=>{
     if(!spec.root)spec.files=Object.fromEntries(paths.map(path=>[path,S.space.docs.get(path).source]))
     let finish
     const completed=new Promise(resolve=>{finish=resolve})
-    const title=proposal.deleted?'Check deletion':proposal.selection?'Check extraction':proposal.expectedCalls?'Check signature':'Check refactor'
+    const title=proposal.expectedCalls?'Check signature':proposal.family?'Check overrides':proposal.deleted?(proposal.proof?'Check inline':'Check deletion'):proposal.selection?'Check extraction':'Check refactor'
     job=last={id:spec.id,spec,text:'',started:performance.now(),generation,title,finish}
     showPanel('bottom','jvm',true);renderBar();statusBar()
     try{await host.request('jvmStart',spec)}
@@ -1033,7 +1116,7 @@ const jvm=(()=>{
     }
     if(!isJvm(activePath()))return setup()
     if(!await ensureCurrent())return
-    if(editing.includes(id))return symbol(id)
+    if(editing.includes(id)||browsing.includes(id))return symbol(id)
     if(id==='format')return format()
     if(id==='configure')return configure()
     if(id==='liveValues')return showPanel('bottom','debug',true)
@@ -1499,7 +1582,7 @@ const jvm=(()=>{
     }
     details.append(button('Open JVM tools',()=>action('jvm'),'soft','box'))
   }
-  return {check,changed,refreshListing,symbols,runGradle,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,
+  return {check,changed,refreshListing,symbols,ensureSources,runGradle,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,
     quickFix,get liveStatus(){return live?{current:hasAnalysis(),summary:live.summary,sequence:live.sequence}:null},
     get indexStats(){return indexStats},
     saved(docs){if(indexedSpace===S.space)jvmCache.schedule(indexedSpace,db,docs.map(d=>d.path))},

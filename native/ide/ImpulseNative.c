@@ -98,8 +98,17 @@ static int measure(void) {
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2,
                "Profiling requires lock-free address storage");
 static _Atomic uintptr_t pcs[MAX_SAMPLES][MAX_FRAMES];
+static _Atomic uintptr_t ticks[MAX_SAMPLES];
 static _Atomic uintptr_t code_low, code_high, stack_low, stack_high;
 static volatile sig_atomic_t used;
+
+// Use the signal-safe monotonic clock, resolved before enabling SIGPROF.
+// These times describe the diagnostic pass, never the release batches.
+static uintptr_t tick(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts)) return 0;
+    return (uintptr_t)ts.tv_sec * 1000000000u + (uintptr_t)ts.tv_nsec;
+}
 
 static void collect(int number, siginfo_t *info, void *context) {
     (void)number;
@@ -107,6 +116,7 @@ static void collect(int number, siginfo_t *info, void *context) {
     const int saved = errno;
     int i = used;
     if (i < MAX_SAMPLES) {
+        atomic_store_explicit(&ticks[i], tick(), memory_order_relaxed);
         ucontext_t *uc = context;
 #if defined(__aarch64__)
         uintptr_t pc = __darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
@@ -170,8 +180,9 @@ static int sample(void) {
     struct sigaction action = {.sa_sigaction = collect, .sa_flags = SA_SIGINFO | SA_RESTART};
     sigemptyset(&action.sa_mask);
     struct itimerval timer = {.it_interval = {0, 1000}, .it_value = {0, 1000}};
-    if (sigaction(SIGPROF, &action, NULL) || setitimer(ITIMER_PROF, &timer, NULL)) return 2;
-    uint64_t start = now();
+    if (sigaction(SIGPROF, &action, NULL)) return 2;
+    uintptr_t start = tick();
+    if (!start || setitimer(ITIMER_PROF, &timer, NULL)) return 2;
     do { run(width); } while (now() - start < 1000000000 && used < MAX_SAMPLES);
     struct itimerval stop = {0};
     if (setitimer(ITIMER_PROF, &stop, NULL)) return 2;
@@ -179,13 +190,23 @@ static int sample(void) {
     sigemptyset(&signals);
     sigaddset(&signals, SIGPROF);
     if (sigprocmask(SIG_BLOCK, &signals, NULL)) return 2;
+    uintptr_t finish = tick();
+    if (finish <= start) return 2;
     const double result = last;
     if (memcmp(&result, &expected, sizeof expected)) return 4;
 
     // Keep only relative offsets within this executable. A zero marks a
     // sample in a system library. The host resolves these offsets locally
     // and exports only checked Cradle symbols and expression locations.
-    printf("{\"stacks\":[");
+    printf("{\"span\":%" PRIuPTR ",\"ticks\":[", finish - start);
+    uintptr_t previous = start;
+    for (int i = 0; i < used; i++) {
+        uintptr_t at = atomic_load_explicit(&ticks[i], memory_order_relaxed);
+        if (at < previous || at > finish) return 2;
+        printf("%s%" PRIuPTR, i ? "," : "", at - start);
+        previous = at;
+    }
+    printf("],\"stacks\":[");
     for (int i = 0; i < used; i++) {
         printf("%s[", i ? "," : "");
         for (unsigned depth = 0; depth < MAX_FRAMES; depth++) {

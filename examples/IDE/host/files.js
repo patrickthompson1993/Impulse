@@ -241,13 +241,14 @@ async function mergeListing(space,payload){
     if(!space.truncated){space.truncated=true;jvm.refreshListing();S.generation++;if(isJvm(activePath()))await checkProject()}
     return false
   }
-  const next=nativeSpace(payload,space.docs)
+  const next=nativeSpace(payload,space.docs),invalid=[]
   const open=new Set(S.panes.flatMap(p=>p.tabs))
   let changed=!!space.truncated
   space.truncated=false
   for(const item of payload.files){
     const doc=next.docs.get(item.path)
     if(!doc)continue
+    if(!space.docs.has(item.path)||!doc.diskStamp||doc.diskStamp!==item.diskStamp||doc.size!==item.size)invalid.push(item.path)
     if(!doc.loaded){
       if(doc.diskStamp&&doc.diskStamp!==item.diskStamp&&isJvm(item.path))changed=true
       doc.diskStamp=item.diskStamp||null;doc.size=item.size
@@ -256,6 +257,7 @@ async function mergeListing(space,payload){
   }
   for(const [p,doc] of space.docs){
     if(next.docs.has(p))continue
+    invalid.push(p)
     if(doc.fresh)next.docs.set(p,doc)
     else if(doc.loaded&&(open.has(p)||doc.dirty)){
       doc.external=true;doc.fresh=true;doc.version=null
@@ -264,6 +266,8 @@ async function mergeListing(space,payload){
     }else changed=true
   }
   for(const p of next.docs.keys())if(!space.docs.has(p))changed=true
+  // Forget removed entries while the previous document is still addressable.
+  if(invalid.length)invalidateFileSearch(space,invalid,true)
   if(changed)space.docs=next.docs
   if(space.folders.size!==next.folders.size||[...next.folders].some(p=>!space.folders.has(p)))space.folders=next.folders
   if(changed){jvm.refreshListing();S.generation++}
@@ -275,13 +279,18 @@ async function checkDisk(paths=null,rescan=false){
   if(!disk())return
   if(space.editing||space.reading||S.saving){space.rescan=true;queueDisk(space);return}
   space.reading=true
-  if(rescan||paths?.length)invalidateFileSearch(space,rescan?null:paths)
+  if(space.kind!=='native'&&rescan)invalidateFileSearch(space)
+  else if(paths?.length)invalidateFileSearch(space,paths)
   try{
     let dirtyStructure=false,completeListing=false
     if(space.kind==='native'&&rescan){
-      const listing=await nativeRequest(space,'workspace')
-      dirtyStructure=await mergeListing(space,listing)
-      completeListing=!!listing&&!listing.truncated&&listing.root===space.root
+      try{
+        const listing=await nativeRequest(space,'workspace')
+        dirtyStructure=await mergeListing(space,listing)
+        completeListing=!!listing&&!listing.truncated&&listing.root===space.root
+      }finally{
+        if(!completeListing)invalidateFileSearch(space)
+      }
     }
     if(space!==S.space)return
     const visible=new Set([...S.panes.flatMap(p=>p.tabs),...Object.values(S.context?.byName||{}),...dirty().map(d=>d.path)])

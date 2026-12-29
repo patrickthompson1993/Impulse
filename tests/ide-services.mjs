@@ -59,6 +59,10 @@ function makeDatabase() {
     db.exec('CREATE TABLE accounts(id INTEGER PRIMARY KEY, display TEXT NOT NULL, access_token TEXT, note TEXT);'+
             'CREATE INDEX display_names ON accounts(display DESC, lower(display)) WHERE id>0;'+
             'CREATE TABLE jobs(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES accounts ON DELETE CASCADE);'+
+            'CREATE TABLE teams(id INTEGER, zone TEXT, name TEXT, PRIMARY KEY(zone,id));'+
+            'CREATE TABLE team_jobs(job INTEGER, zone TEXT, team INTEGER, FOREIGN KEY(zone,team) REFERENCES teams);'+
+            "INSERT INTO teams VALUES (2,'east','One'), (2,'west','Two');"+
+            "INSERT INTO team_jobs VALUES (7,'east',2);"+
             'CREATE VIEW queue AS SELECT jobs.id, accounts.display FROM jobs JOIN accounts ON owner=accounts.id;'+
             'CREATE TABLE "quote""table" ("order" TEXT);'+
             'INSERT INTO "quote""table" VALUES (\'ready\');')
@@ -130,6 +134,16 @@ async function browserLab() {
     await tab('Beans')
     await item('relayController')
     assert.match(await text(),/Type match/)
+    await button('Dependency graph').click()
+    await at('.svc-graph-node.focus','relayController').waitFor()
+    await at('.svc-graph-node.left','relayService').click()
+    assert(await button('Go to injection').isEnabled())
+    await button('Focus relayService').click()
+    await at('.svc-graph-node.right','relayController').waitFor()
+    assert.equal(await d.locator('.svc-graph-body svg path.active').count(),1)
+    await show('beans')
+    await button('Back to previous item').click()
+    await button('Bean details').click()
     await click('.svc-binding button','relayService')
     assert.match(await text(),/Injected into/i)
     await click('.svc-detail .svc-link','relay.threshold')
@@ -140,6 +154,12 @@ async function browserLab() {
     assert.match(await text(),/Injected into/i)
     await tab('Database')
     await click('.svc-list button','requests')
+    assert.match(await text(),/Declared columns/i)
+    await button('Migration graph').click()
+    await at('.svc-graph-node.left','services').waitFor()
+    await button('Focus services').click()
+    await at('.svc-graph-node.right','requests').waitFor()
+    await button('Declaration details').click()
     assert.match(await text(),/Declared columns/i)
     await button('Try sample').click()
     await grid.waitFor()
@@ -162,6 +182,25 @@ async function browserLab() {
     await at('.svc-schema','service_id, status').waitFor()
     await at('.svc-schema','On update · NO ACTION').waitFor()
     await show('keys')
+    await mode('Diagram')
+    await at('.svc-graph-node.left','services').waitFor()
+    assert.match(await text(),/requests\.service_id/)
+    await button('Focus services').click()
+    await at('.svc-graph-node.right','requests').waitFor()
+    await show('diagram')
+    await button('Compose JOIN').click()
+    await query.waitFor()
+    assert.match(await query.inputValue(),/LEFT JOIN "services" AS p ON c\."service_id" = p\."id"/)
+    assert.equal(await grid.count(),0)
+    await button('Run query').click()
+    await at('.svc-grid','Gateway').waitFor()
+    assert.equal(await grid.locator('tbody tr').count(),6)
+    await button('Restore draft').click()
+    await button('Clear query history').click()
+    await mode('Diagram')
+    await button('Focus requests').click()
+    await at('.svc-graph-node.focus','requests').waitFor()
+    await mode('Structure')
     await click('button','services.id')
     await at('.svc-object','services').waitFor()
     await mode('SQL console')
@@ -226,6 +265,33 @@ async function browserLab() {
     await button('Clear query history').click()
     assert(await label('Query history').isDisabled())
     await execute('SELECT 9223372036854775807 AS exact_id','9223372036854775807')
+    await query.fill("SELECT :what AS note, :unit + :unit AS total, :event AS id, ':other' AS value /* :comment */")
+    await query.press('Control+Enter')
+    await label('Value for :what').waitFor()
+    assert.equal(await d.locator('.svc-sql-slot').count(),3)
+    await label('Value for :what').fill("L'écho :what")
+    await label('Type for :unit').selectOption('decimal')
+    await label('Value for :unit').fill('1.75')
+    await label('Type for :event').selectOption('integer')
+    await label('Value for :event').fill('9223372036854775808')
+    assert(await button('Run with values').isDisabled())
+    await label('Value for :event').fill('9223372036854775807')
+    await button('Run with values').click()
+    await at('.svc-grid',"L'écho :what").waitFor()
+    assert.deepEqual(await grid.locator('td').allInnerTexts(),["L'écho :what",'3.5','9223372036854775807',':other'])
+    assert.doesNotMatch(await label('Query history').innerText(),/écho/)
+    await show('sql-parameters')
+    await button('Explain').click()
+    await d.locator('.svc-output.svc-compared').waitFor()
+    await label('Value for :unit').fill('3.25')
+    await button('Run query').click()
+    await at('.svc-grid','6.5').waitFor()
+    assert.equal(await d.locator('.svc-output.svc-compared').count(),0)
+    await button('Clear values').click()
+    assert.equal(await label('Value for :unit').count(),0)
+    await query.fill('SELECT :access_token AS a')
+    await button('Run query').click()
+    await at('.svc-note','sensitive parameters').waitFor()
     await query.fill('SELECT 41 AS first; SELECT 37 AS second')
     await query.evaluate(n=>n.setSelectionRange(n.value.indexOf('SELECT 37'),n.value.length))
     await query.press('Control+Enter')
@@ -367,6 +433,52 @@ async function browserLab() {
     assert.equal(await grid.count(),0)
     await button('Disconnect snapshot').click()
     assert.doesNotMatch(await text(),/History|marker_SELECT|Forget schema hints/)
+    // An explicit local draft survives a dialog close. A connection and
+    // results do not. Project migrations still provide offline suggestions.
+    await mode('SQL console')
+    const offline=label('Project SQL')
+    await offline.fill('SELECT r.dur')
+    await offline.press('End')
+    await offline.press('Control+Space')
+    assert.equal(await d.locator('.svc-completions button').count(),0)
+    await offline.fill('SELECT * FROM req')
+    await offline.press('End')
+    await offline.press('Control+Space')
+    await at('.svc-completions button','requests').click()
+    assert.match(await offline.inputValue(),/^SELECT \* FROM requests/i)
+    await offline.fill("SELECT status FROM requests WHERE id = 4 /*private_draft_marker*/")
+    assert.equal(await button('Run query').count(),0)
+    await button('Save draft').click()
+    await label('SQL draft name').fill('Status for support')
+    await show('save-sql')
+    await button('Keep draft').click()
+    await at('.svc-draft.selected','Status for support').waitFor()
+    await button('Close').click()
+    await d.waitFor({state:'hidden'})
+    await call('database')
+    await click('.svc-draft','Status for support')
+    assert.match(await offline.inputValue(),/private_draft_marker/)
+    await button('Try sample').click()
+    await query.waitFor()
+    assert.match(await query.inputValue(),/private_draft_marker/)
+    assert.equal(await grid.count(),0)
+    await button('Run query').click()
+    await at('.svc-grid','503').waitFor()
+    await query.fill('SELECT status FROM requests WHERE id=1')
+    await at('.svc-draft-name','Edited').waitFor()
+    await button('Save draft').click()
+    await label('SQL draft name').fill('First status')
+    await button('Save a copy').click()
+    await click('.svc-draft','Status for support')
+    assert.match(await query.inputValue(),/private_draft_marker/)
+    await show('kept-sql')
+    await button('Save draft').click()
+    await button('Forget').click()
+    await button('Forget draft').click()
+    assert.equal(await at('.svc-draft','Status for support').count(),0)
+    assert.match(await query.inputValue(),/private_draft_marker/)
+    await button('Disconnect snapshot').click()
+    assert.equal(await at('.svc-draft','First status').count(),1)
     const bytes=makeDatabase()
     const wal=Buffer.from(bytes);wal[18]=wal[19]=2
     const sqlite=(name,buffer)=>({name,buffer,mimeType:'application/vnd.sqlite3'})
@@ -386,6 +498,25 @@ async function browserLab() {
     await click('.svc-db-item','jobs')
     await mode('Structure')
     await at('.svc-schema','On delete · CASCADE').waitFor()
+    await mode('Diagram')
+    await button('Compose JOIN').click()
+    await query.waitFor()
+    assert.match(await query.inputValue(),/ON c\."owner" = p\."id"/)
+    assert.doesNotMatch(await query.inputValue(),/access_token/)
+    await button('Restore draft').click()
+    await mode('Diagram')
+    await click('.svc-db-item','team_jobs')
+    await at('.svc-graph-node.left','Composite key').waitFor()
+    await button('Compose JOIN').click()
+    await query.waitFor()
+    assert.match(await query.inputValue(),/ON c\."zone" = p\."zone"\s+AND c\."team" = p\."id"/)
+    await button('Run query').click()
+    await at('.svc-grid','One').waitFor()
+    assert.equal(await grid.locator('tbody tr').count(),1)
+    await button('Restore draft').click()
+    await mode('Diagram')
+    await click('.svc-db-item','jobs')
+    await at('.svc-graph-node.focus','jobs').waitFor()
     await mode('Data')
     await grid.locator('td').nth(1).click()
     await button('View related accounts').click()
@@ -438,7 +569,7 @@ async function browserLab() {
     await button('Connections').click()
     await button('Forget schema hints').click()
     assert.equal(await button('Forget schema hints').count(),0)
-    assert.doesNotMatch(await p.evaluate(()=>JSON.stringify(localStorage)),/marker_SELECT|synthetic-secret-|O'Hara_100%/)
+    assert.doesNotMatch(await p.evaluate(()=>JSON.stringify(localStorage)),/marker_SELECT|synthetic-secret-|O'Hara_100%|private_draft_marker|Status for support|First status/)
     assert.deepEqual(readFileSync(file),bytes)
     await tab('Requests')
     await item('Simulate a delay')
@@ -597,6 +728,8 @@ async function desktopFixture({stress=0}={}) {
           if(args.action==='pgOpen'||args.action==='pgRefresh')return {
             id:'pg-fixture',engine:'postgres',name:'Local PostgreSQL',version:'15.18',
             tables:[{name:'accounts',type:'table'},{name:'requests',type:'table'}]}
+          if(args.action==='pgRelations')return {links:[
+            {id:'3',from:'requests',table:'accounts',column:'id',target:'id',delete:'NO ACTION',update:'NO ACTION'}]}
           if(args.action==='pgInspect')return {
             columns:[{name:'id',type:'int8',primary:true},{name:'status',type:'int4'},
               {name:'access_token',type:'text',sensitive:true,canSort:false,canFilter:false}],
@@ -781,6 +914,13 @@ async function desktopFixture({stress=0}={}) {
     assert.match(await text(),/Only in this table · 1/i)
     assert.doesNotMatch(await text(),/No foreign key|hidden|never-show-this/)
     await show('mapping')
+    await button('Entity graph').click()
+    await at('.svc-graph-node.left','Account').waitFor()
+    await button('Focus Account').click()
+    await at('.svc-graph-node.right','Event').click()
+    await button('Focus Event').click()
+    await show('entities')
+    await button('Mapping details').click()
     await button('Show issues only').click()
     assert.equal(await d.locator('.svc-mapping').count(),3)
     await button('All fields').click()
@@ -878,7 +1018,16 @@ async function desktopFixture({stress=0}={}) {
     assert.equal(parent.exact,true)
     assert.equal(parent.value,'9223372036854775807')
     await button('Back to requests').click()
-    await mode('SQL console')
+    const pagesBefore=(await calls()).filter(x=>x.action==='pgPage').length
+    await mode('Diagram')
+    await button('Focus accounts').click()
+    await button('Focus requests').click()
+    await button('Compose JOIN').click()
+    await pgQuery.waitFor()
+    assert.match(await pgQuery.inputValue(),/LEFT JOIN "accounts" AS p ON c\."id" = p\."id"/)
+    assert.doesNotMatch(await pgQuery.inputValue(),/access_token/)
+    assert.equal((await calls()).filter(x=>x.action==='pgPage').length,pagesBefore)
+    assert.equal((await calls()).filter(x=>x.action==='pgRelations').length,1)
     await label('Count rows by field').selectOption('status')
     assert.equal(await label('Count rows by field').locator('option').count(),3)
     const report='SELECT "status", COUNT(*) AS total\nFROM "requests"\nGROUP BY "status"\nORDER BY total DESC\nLIMIT 100;'
@@ -892,12 +1041,19 @@ async function desktopFixture({stress=0}={}) {
     await button('SQL · V1__setup.sql').waitFor()
     await show('pg-console')
     await button('Refresh schema').click()
-    await at('.svc-center','Choose a local table').waitFor()
-    await mode('SQL console')
+    await d.locator('.svc-grid').waitFor({state:'detached'})
     assert.equal(await pgQuery.inputValue(),report)
     assert.equal(await label('Query history').locator('option').count(),2)
     assert.equal(await d.locator('.svc-grid').count(),0)
+    await pgQuery.fill('SELECT status FROM requests WHERE id = :id')
+    await pgQuery.press('Control+Enter')
+    await label('Type for :id').selectOption('integer')
+    await label('Value for :id').fill('470')
+    await button('Run with values').click()
+    await at('.svc-grid','503').waitFor()
     const pg=(await calls()).filter(x=>x.action.startsWith('pg'))
+    assert.deepEqual(pg.at(-1).bindings,[{name:'id',kind:'integer',value:'470'}])
+    assert.doesNotMatch(pg.at(-1).sql,/470/)
     assert.deepEqual(Object.keys(pg[0]).sort(),['action','root','session'])
     assert(pg.slice(1).every(data=>data.id==='pg-fixture'&&!data.host&&!data.password))
     assert(pg.filter(data=>data.sql).every(data=>['pgSQL','pgSQLPlan'].includes(data.action)))
@@ -933,6 +1089,70 @@ async function desktopFixture({stress=0}={}) {
   } finally {await p.close()}
 }
 
+
+async function runtimeSnapshots() {
+  const {p,d,start,call,at,click,button,label,text,tab,show}=await harness()
+  try {
+    await start('#java')
+    await call('services')
+    await button('Open Relay Lab').click()
+    await d.locator('.svc-http').waitFor()
+    await tab('Runtime')
+    assert(await button('Inspect once').isDisabled())
+    assert.equal(await label('Management port').inputValue(),'8080')
+    const choose=async data=>{
+      const picker=p.waitForEvent('filechooser')
+      await button('Load JSON').click()
+      await (await picker).setFiles({name:'response.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(data))})
+      await at('.svc-badge','JSON file').waitFor()
+    }
+    await choose({status:'DOWN',components:{queue:{status:'OUT_OF_SERVICE',details:{secret:'do-not-display'}},token:{status:'UNKNOWN'}}})
+    assert.match(await text(),/OUT_OF_SERVICE/)
+    assert.doesNotMatch(await text(),/do-not-display|token|UNKNOWN/)
+    await click('.svc-runtime-choice','Mappings')
+    const item=(owner,path,method)=>({details:{handlerMethod:{name:method,className:owner},
+      requestMappingConditions:{patterns:[path],methods:['GET']}}})
+    await choose({contexts:{app:{mappings:{dispatcherServlets:{test:[
+      item('lab.RelayController','/api/relays/{relayId}','one'),
+      item('lab.Other','/api/relays','all'),
+      item('lab.Other','/upload/{id}','upload'),
+      item('lab.Other','/private?token=hidden','secretResponse')
+    ]}}}}})
+    assert.match(await text(),/Both/)
+    assert.match(await text(),/Check type/)
+    assert.doesNotMatch(await text(),/secretResponse|hidden/)
+    await label('Runtime comparison').selectOption('runtime')
+    assert.equal(await d.locator('.svc-runtime-item').count(),1)
+    assert.match(await text(),/upload/)
+    await label('Runtime comparison').selectOption('linked')
+    await click('.svc-runtime-item button','RelayController.one')
+    await label('Path · id').waitFor()
+    await button('Back to previous item').click()
+    assert.equal(await label('Runtime comparison').inputValue(),'linked')
+    await click('.svc-runtime-choice','Beans')
+    await choose({contexts:{app:{beans:{
+      relayController:{type:'lab.RelayController',scope:'singleton',dependencies:['relayService','tokenService'],resource:'do-not-display'},
+      relayService:{type:'lab.RelayService$$SpringCGLIB$$0'},
+      another:{type:'other.Generated',aliases:['sample']},
+      passwordStore:{type:'sensitive.Hidden'}
+    }}}})
+    assert.doesNotMatch(await text(),/do-not-display|tokenService|passwordStore|sensitive.Hidden/)
+    assert.equal(await d.locator('.svc-runtime-item .svc-badge.ok').count(),2)
+    await click('.svc-runtime-item .svc-link','relayService')
+    assert.equal(await label('Filter runtime entries').inputValue(),'relayService')
+    await label('Filter runtime entries').fill('sample')
+    assert.equal(await d.locator('.svc-runtime-item').count(),1)
+    await label('Filter runtime entries').fill('')
+    await p.setViewportSize({width:580,height:740})
+    await show('runtime-compact')
+    assert(await d.locator('.svc-runtime').evaluate(node=>node.scrollWidth<=node.clientWidth+1),'narrow runtime')
+    await label('Actuator base path').fill('//other')
+    assert(await button('Copy URL').isDisabled())
+    assert.equal(await d.locator('.svc-runtime-item').count(),0)
+    assert.doesNotMatch(await p.evaluate(()=>JSON.stringify(localStorage)),/sensitive.Hidden|do-not-display|other.Generated/)
+  } finally {await p.close()}
+}
+
 // Optional native integration. Compile the exact IDE starter in a disposable
 // folder. Keep the browser offline. Only the fixture talks to the test port.
 async function relayBoot(fixture) {
@@ -948,7 +1168,7 @@ async function relayBoot(fixture) {
   }
   assert.equal(Object.keys(files).length,10)
   execFileSync('gradle',['--offline','--no-daemon','--console=plain','--max-workers','2','bootJar'],{cwd:root,timeout:120_000})
-  const app=spawn('java',['-jar','build/libs/relay-lab.jar','--server.port=0','--server.address=127.0.0.1'],
+  const app=spawn('java',['-jar','build/libs/relay-lab.jar','--server.port=0','--server.address=127.0.0.1','--management.endpoints.web.exposure.include=health,beans,mappings'],
     {cwd:root,env:{...process.env,SPRING_PROFILES_ACTIVE:'dev'},stdio:['ignore','pipe','inherit']})
   const exited=new Promise(resolve=>app.once('close',resolve))
   let p
@@ -967,6 +1187,15 @@ async function relayBoot(fixture) {
     files['http-client.env.json']=JSON.stringify({live:{base:'http://127.0.0.1:'+port}})
     const h=await harness()
     p=h.p
+    const inspected=[]
+    await p.exposeFunction('nativeActuator',args=>{
+      assert.equal(args.port,port)
+      assert.equal(args.base,'/actuator')
+      inspected.push(args.kind)
+      return JSON.parse(execFileSync(resolve(fixture),[],{
+        input:JSON.stringify(args),timeout:15_000,env:{...process.env,IMPULSE_RELAY_PORT:String(port)}
+      }))
+    })
     let calls=0
     await p.exposeFunction('nativeSuite',requests=>{
       assert.equal(++calls,1)
@@ -985,6 +1214,7 @@ async function relayBoot(fixture) {
         if(op==='read')return read(args.path)
         if(op==='readBatch')return {files:args.paths.map(read)}
         if(op==='services'&&args.action==='suite')return window.nativeSuite(args.requests)
+        if(op==='services'&&args.action==='actuator')return window.nativeActuator(args)
         if(op==='services'&&!['close','cancel'].includes(args.action))throw Error('Unexpected service action')
         if(/^(?:save|rename|delete|write|jvmStart)/i.test(op))throw Error('Unexpected write or launch')
         return true
@@ -1001,7 +1231,29 @@ async function relayBoot(fixture) {
     await h.at('.svc-detail','9 of 9 checks passed').waitFor({timeout:35_000})
     assert.equal(calls,1)
     await h.show('live')
-    console.log('Relay Lab • live Spring Boot dev profile, native loopback HTTP and 9 collection checks passed.')
+    await h.tab('Runtime')
+    await h.label('Management port').fill(String(port))
+    assert.deepEqual(inspected,[])
+    await h.button('Inspect once').click()
+    await h.at('.svc-runtime .svc-badge','UP').waitFor()
+    await h.click('.svc-runtime-choice','Mappings')
+    await h.button('Inspect once').click()
+    await h.at('.svc-runtime-item','RelayController.one').waitFor()
+    assert.equal(await h.d.locator('.svc-runtime-item .svc-badge.ok').count(),3)
+    await h.show('runtime')
+    await h.click('.svc-runtime-choice','Beans')
+    await h.button('Inspect once').click()
+    await h.at('.svc-runtime-item','relayController').waitFor()
+    await h.label('Runtime comparison').selectOption('linked')
+    assert.equal(await h.d.locator('.svc-runtime-item .svc-badge.ok').count(),3)
+    assert.deepEqual(inspected,['health','mappings','beans'])
+    await h.click('.svc-runtime-item button','relayController')
+    await h.button('Check wiring').waitFor()
+    assert.match(await h.text(),/Runtime · Both/)
+    await h.button('Compare runtime').click()
+    assert.equal(await h.label('Filter runtime entries').inputValue(),'relayController')
+    assert.equal(inspected.length,3,'Reviewing snapshots does not fetch more data')
+    console.log('Relay Lab • live Spring Boot dev, 9 HTTP checks and Actuator health, routes and beans passed.')
   }finally {
     app.kill('SIGTERM')
     const timer=setTimeout(()=>app.kill('SIGKILL'),7500)
@@ -1014,6 +1266,7 @@ async function relayBoot(fixture) {
 try {
   if(process.env.IMPULSE_RELAY_FIXTURE)await relayBoot(process.env.IMPULSE_RELAY_FIXTURE)
   if(process.env.IMPULSE_SERVICE_STRESS)await desktopFixture({stress:10000})
+  await runtimeSnapshots()
   await desktopFixture()
   await browserLab()
   assert.deepEqual(errors,[])

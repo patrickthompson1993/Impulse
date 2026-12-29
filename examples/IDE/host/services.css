@@ -239,3 +239,94 @@
 .svc-ddl[open] .svc-preview{margin:6px 0 3px;white-space:pre-wrap;overflow-wrap:anywhere}
 .svc-ddl summary strong{font-weight:550;overflow-wrap:anywhere}
 .svc-ddl .svc-actions{margin:7px 0 2px}
+
+
+/* These are one-time observations, kept separate from source declarations. */
+.svc-runtime,.svc-runtime-body,.svc-runtime-results{display:flex;flex:1;min-height:0;min-width:0;flex-direction:column;overflow:hidden}
+.svc-runtime-head,.svc-runtime-filter{display:flex;flex-direction:column;padding:14px 18px;gap:10px;border-bottom:1px solid var(--svc-edge);flex:none}
+.svc-runtime-choices{display:flex;gap:3px;padding:3px;border-radius:8px;background:var(--svc-surface)}
+.svc-runtime-choice{padding:5px 12px;border-radius:6px;color:var(--muted)}
+.svc-runtime-choice.selected{color:var(--accent);background:var(--active)}
+.svc-runtime .svc-field{display:flex;align-items:center;flex-direction:row;flex:0 1 auto}
+.svc-runtime input[aria-label="Management port"]{width:74px}
+.svc-runtime input[aria-label="Actuator base path"]{width:195px}
+.svc-runtime>.svc-runtime-head .svc-runtime-preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;padding:6px 10px}
+.svc-runtime-body>.svc-center{max-width:650px;align-self:center;overflow:auto;flex:1;margin:0 auto}
+.svc-runtime-body>.svc-detail{overflow:auto;flex:1}
+.svc-runtime-filter{gap:6px}
+.svc-runtime-filter input{flex:1;min-width:140px;max-width:400px}
+.svc-runtime-list{overflow:auto;flex:1;padding:0 18px 12px}
+.svc-runtime-item{display:flex;flex-direction:column;gap:6px;border-bottom:1px solid var(--svc-edge);padding:10px 0}
+.svc-runtime-title,.svc-runtime-code{display:flex;align-items:center;gap:9px;font:12px/1.5 var(--mono);user-select:text}
+.svc-runtime-title .ico{color:var(--blue)}
+.svc-runtime-title>.clip{font-weight:600}
+.svc-runtime-code{color:var(--muted)}
+.svc-runtime-code small{max-width:35%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc-runtime-item .svc-actions{gap:5px}
+.svc-runtime-list>.svc-link{margin-top:8px}
+@media(max-width:800px){
+  .svc-runtime-head,.svc-runtime-filter{gap:7px;padding:9px}
+  .svc-runtime-choices{flex:1 1 100%;justify-content:center}
+  .svc-runtime-head .svc-actions>.grow{display:none}
+  .svc-runtime>.svc-runtime-head .svc-runtime-preview{flex:1 1 100%}
+  .svc-runtime-list{padding:0 9px 9px}
+  .svc-runtime .svc-field{flex-direction:column;align-items:flex-start;gap:2px}
+  .svc-runtime input[aria-label="Actuator base path"]{width:150px}
+}
+
+.svc-runtime-head .svc-link,.svc-runtime-item .svc-link{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.svc-runtime-title .clip{min-width:0}
+
+
+/* Directional relationship browser. Keep node positions in sync with
+ * relationshipGraph for keyboard-sized controls and responsive SVG wires. */
+.svc-graph-wrap,.svc-graph-card{display:flex;flex-direction:column;gap:10px;min-width:0}
+.svc-graph-wrap{container-type:inline-size}
+.svc-graph{padding:32px 12px 12px;border:1px solid var(--line);border-radius:10px;background-color:var(--svc-surface);background-image:radial-gradient(var(--svc-edge) .8px,transparent 1px);background-size:13px 13px}
+.svc-graph-body{position:relative;display:grid;align-items:center;grid-template-columns:30% 30% 30%;grid-template-rows:100%;gap:5%}
+.svc-graph-body>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;fill:none;stroke:color-mix(in srgb,var(--muted) 65%,transparent);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.svc-graph-body>svg path{vector-effect:non-scaling-stroke}
+.svc-graph-body>svg path.active{stroke:var(--accent);stroke-width:2}
+.svc-graph-body>svg path.flagged{stroke:var(--gold);stroke-dasharray:4 3}
+.svc-graph-column{display:flex;flex-direction:column;justify-content:center;gap:10px;grid-row:1;height:100%;position:relative;min-width:0}
+.svc-graph-column.left{grid-column:1}
+.svc-graph-column.right{grid-column:3}
+.svc-graph-column>.svc-label{position:absolute;top:-20px;letter-spacing:.065em;white-space:nowrap}
+.svc-graph-column>small{align-self:center}
+.svc-graph-node{display:flex;align-items:stretch;justify-content:center;flex-direction:column;gap:2px;background:var(--panel);border-radius:8px;padding:7px 9px;position:relative;border:1px solid var(--line);text-align:left;min-width:0;height:68px}
+.svc-graph-node .svc-actions{flex-wrap:nowrap;gap:6px}
+.svc-graph-node strong{font-size:12px;font-weight:600}
+.svc-graph-node small,.svc-graph-node>span{font:11px/15px var(--mono);text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.svc-graph-node>span,.svc-graph-node .ico{color:var(--blue)}
+.svc-graph-node.focus{grid-area:1/2;height:94px;background:color-mix(in srgb,var(--accent) 5%,var(--panel));border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
+.svc-graph-node.focus :is(.ico,strong){color:var(--accent)}
+.svc-graph-node[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 9%,var(--panel));border-color:var(--accent)}
+.svc-graph-node.flagged :is(.ico,strong){color:var(--gold)}
+.svc-graph-card{background:var(--svc-surface);border-radius:8px;border:1px solid var(--line);padding:12px;overflow-wrap:anywhere}
+.svc-graph-card .soft{white-space:normal}
+@container (max-width:535px){
+  .svc-graph{padding:12px}
+  .svc-graph-body{height:auto!important;display:flex;align-items:stretch;flex-direction:column;gap:12px}
+  .svc-graph-body>svg{display:none}
+  .svc-graph-column{gap:6px;height:auto}
+  .svc-graph-column.left{order:-1}
+  .svc-graph-column>.svc-label{position:static}
+  .svc-graph-column.right>.svc-label::before,.svc-graph-column.left>.svc-label::after{content:" ↓ "}
+  .svc-graph-node,.svc-graph-node.focus{height:auto;min-height:56px}
+}
+
+.svc-draft-editor{display:flex;flex-direction:column;gap:6px;padding:10px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+.svc-draft-editor input{flex:1;min-width:130px}
+.svc-draft-editor [role=alert]:empty{display:none}
+.svc-draft-name{max-width:30%;font-size:11px;color:var(--accent)}
+.svc-draft{color:var(--accent)}
+.svc-draft-editor>small[role=alert]{color:var(--gold)}
+
+.svc-sql-mirror .parameter{color:var(--accent)}
+.svc-bindings{display:flex;flex-direction:column;flex-shrink:0;gap:7px;padding:9px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line)}
+.svc-binding-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:7px;max-height:124px;overflow:auto;scrollbar-gutter:stable}
+.svc-sql-slot{display:grid;gap:5px;grid-template-columns:minmax(48px,.9fr) 90px minmax(70px,1.4fr);align-items:center}
+.svc-sql-slot code{color:var(--accent);overflow-wrap:anywhere}
+.svc-bindings>small{color:var(--gold)}
+.svc-bindings>small:empty{display:none}
+.svc-bindings input,.svc-bindings select{width:100%;min-width:0}

@@ -155,6 +155,49 @@ const page = (table: text, filter: Filter, order: Order, offset: number) -> text
 // Examples shared by SQLite and the restricted PostgreSQL console.
 const inspectQuery = (table: text) -> text -> "SELECT *\nFROM " + identifier(table) + "\nLIMIT 100;"
 
+// A diagram builds a query from one complete foreign key, including all
+// columns of a composite reference. Console execution stays explicit.
+record KeyPair { child: text, parent: text }
+record JoinField { parent: bool, column: text, label: text }
+const joinQuery = (child: text, parent: text, fields: JoinField[], keys: KeyPair[]) -> text -> {
+    let columns = fields.map(field -> if field.parent { "p." + identifier(field.column) + " AS " + identifier(field.label) }
+        else { "c." + identifier(field.column) + " AS " + identifier(field.label) })
+    let links = keys.map(key -> "c." + identifier(key.child) + " = p." + identifier(key.parent))
+    return if columns.length == 0 || links.length == 0 { "" } else {
+        "SELECT " + columns.join(",\n       ") + "\nFROM " + identifier(child) + " AS c\nLEFT JOIN " +
+        identifier(parent) + " AS p ON " + links.join("\n    AND ") + "\nLIMIT 100;"
+    }
+}
+
+// Model read-only Spring Data lookups in a closed SQL vocabulary. The host
+// passes simple parameter names, never project strings or parameter values.
+record Predicate { joiner: text, column: text, op: text, first: text, second: text }
+const relation = (term: Predicate) -> text -> {
+    let link = if term.joiner == "" { "" } else if term.joiner == "OR" { " OR " } else { " AND " }
+    let prefix = link + identifier(term.column) + " "
+    return if term.op == "NULL" { prefix + "IS NULL" }
+        else if term.op == "PRESENT" { prefix + "IS NOT NULL" }
+        else if term.op == "TRUE" { prefix + "= TRUE" }
+        else if term.op == "FALSE" { prefix + "= FALSE" }
+        else if term.first == "" { "" }
+        else if term.op == "BETWEEN" && term.second != "" {
+            prefix + "BETWEEN :" + term.first + " AND :" + term.second
+        } else if "= <> < > <= >= LIKE".split(" ").includes(term.op) {
+            prefix + term.op + " :" + term.first
+        } else { "" }
+}
+const repositoryQuery = (table: text, kind: text, terms: Predicate[], order: Order[], limit: number, distinct: bool) -> text -> {
+    let fragments = terms.map(term -> relation(term))
+    let sort = order.map(item -> identifier(item.column) + if item.descending { " DESC" } else { " ASC" })
+    let projection = if kind == "count" { "COUNT(*) AS total" } else if distinct { "DISTINCT *" } else { "*" }
+    let where = if terms.length == 0 { "" } else { "\nWHERE " + fragments.join("") }
+    let ordered = if order.length == 0 { "" } else { "\nORDER BY " + sort.join(", ") }
+    let cap = if kind == "exists" { 1 } else if limit > 0 && limit <= 100 { limit } else { 100 }
+    return if table == "" || fragments.includes("") || !"read count exists".split(" ").includes(kind) { "" }
+        else if kind == "count" && (distinct || order.length > 0) { "" }
+        else { "SELECT " + projection + "\nFROM " + identifier(table) + where + ordered + "\nLIMIT " + text(cap) + ";" }
+}
+
 const summarizeBy = (table: text, column: text) -> text -> {
     let field = identifier(column)
     return "SELECT " + field + ", COUNT(*) AS total\nFROM " + identifier(table) +
@@ -219,7 +262,7 @@ const runtimeHint = (status: number) -> text -> {
         else if status >= 300 && status < 400 { "The endpoint redirected. Impulse did not follow it." }
         else { "No compatible runtime report. Check the local application's logs." }
 }
-export { runtimeEvidence, runtimeHint, endpoints, pathJoin, bindings, bootTask, sensitive, jsonKind, requestBlock, identifier, page, inspectQuery, summarizeBy, query, review, reviewRow, editRow }
+export { repositoryQuery, joinQuery, compareMapping, migrationStep, responseChecks, runtimeEvidence, runtimeHint, endpoints, pathJoin, bindings, bootTask, sensitive, jsonKind, requestBlock, identifier, page, inspectQuery, summarizeBy, query, review, reviewRow, editRow }
 
 test "class and handler mappings compose" {
     let route = endpoints([Mapping { annotation: "GetMapping", verbs: [], base: "/v1/", leaf: "/people/{id}" }])[0]
@@ -321,4 +364,27 @@ test "unavailable fields fail even an inequality" {
 test "numeric comparisons require two numbers" {
     responseCheck(HTTPCheck {op:"<=", found:true, same:true, numeric:true, actual:42, expected:42}) &&
     !responseCheck(HTTPCheck {op:"<", found:true, same:false, numeric:false, actual:0, expected:1})
+}
+
+test "diagram joins include every column and quote unusual identifiers" {
+    let keys = [KeyPair { child: "group", parent: "id" }, KeyPair { child: "scope", parent: "ref" }]
+    let fields = [JoinField { parent: true, column: "ti\"tle", label: "p_title" }]
+    joinQuery("from", "order", fields, keys) ==
+        "SELECT p.\"ti\"\"tle\" AS \"p_title\"\nFROM \"from\" AS c\nLEFT JOIN \"order\" AS p ON c.\"group\" = p.\"id\"\n    AND c.\"scope\" = p.\"ref\"\nLIMIT 100;"
+}
+test "derive a bound read-only Spring Data lookup" {
+    let terms = [
+        Predicate { joiner: "", column: "status", op: "=", first: "state", second: "" },
+        Predicate { joiner: "AND", column: "cost", op: "BETWEEN", first: "low", second: "high" }
+    ]
+    let sort = [Order { column: "created_at", descending: true }]
+    repositoryQuery("event", "read", terms, sort, 2, false) ==
+        "SELECT *\nFROM \"event\"\nWHERE \"status\" = :state AND \"cost\" BETWEEN :low AND :high\nORDER BY \"created_at\" DESC\nLIMIT 2;" &&
+    repositoryQuery("event", "read", [], [], 800, true) == "SELECT DISTINCT *\nFROM \"event\"\nLIMIT 100;"
+}
+test "keep modifying and unknown repository operations out of SQL" {
+    let term = Predicate { joiner: "", column: "cost", op: "UPDATE", first: "value", second: "" }
+    repositoryQuery("event", "delete", [], [], 1, false) == "" &&
+    repositoryQuery("event", "read", [term], [], 1, false) == "" &&
+    repositoryQuery("event", "count", [], [], 1, false) == "SELECT COUNT(*) AS total\nFROM \"event\"\nLIMIT 1;"
 }

@@ -38,6 +38,72 @@ enum ServicesPrivacy {
     }
 }
 
+/// Bindings travel only with a single query. The statement text in history
+/// and the project's named SQL drafts contain placeholders, never these values.
+private struct ServicesParameters {
+    enum Value {
+        case integer(Int64), decimal(Double), text(String)
+        var text: String {
+            switch self {
+            case .integer(let number): return String(number)
+            case .decimal(let number): return String(number)
+            case .text(let string): return string
+            }
+        }
+    }
+    static func decode(_ payload: Payload) throws -> [Payload] {
+        guard let raw = payload["bindings"] else { return [] }
+        guard let values = raw as? [Payload] else { throw IDEError("Check the SQL parameters.") }
+        return values
+    }
+    let values: [String:Value]
+    init(_ bindings: [Payload]) throws {
+        guard bindings.count <= 32 else { throw IDEError("Use at most 32 SQL parameters.") }
+        var result = [String:Value]()
+        for binding in bindings {
+            guard binding.count == 3, let name = binding["name"] as? String, let kind = binding["kind"] as? String,
+                  let value = binding["value"] as? String, name.utf8.count <= 48,
+                  name.range(of: #"^[a-zA-Z_][a-zA-Z0-9_]*\z"#, options: .regularExpression) != nil,
+                  result[name] == nil, value.utf8.count <= 1024, !value.utf8.contains(0),
+                  !ServicesPrivacy.sensitive(name), !ServicesPrivacy.containsSecret(value) else {
+                throw IDEError("Use distinct :names and non-sensitive values up to 1,024 bytes.")
+            }
+            switch kind {
+            case "integer":
+                guard let number = Int64(value) else { throw IDEError("Use a signed 64-bit integer.") }
+                result[name] = .integer(number)
+            case "decimal":
+                guard value.range(of: #"^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z"#,options:.regularExpression) != nil,
+                      let number = Double(value), number.isFinite else { throw IDEError("Use a finite decimal number.") }
+                result[name] = .decimal(number)
+            case "text": result[name] = .text(value)
+            default: throw IDEError("Choose Text, Integer or Decimal for every SQL parameter.")
+            }
+        }
+        values = result
+    }
+    func apply(to stmt: OpaquePointer) throws {
+        let count = sqlite3_bind_parameter_count(stmt)
+        guard count == values.count else { throw IDEError("Supply one value per :name. Positional parameters aren't available.") }
+        guard count > 0 else { return }
+        for index in 1...count {
+            guard let raw = sqlite3_bind_parameter_name(stmt,index), let name = String(validatingUTF8: raw),
+                  name.first == ":", let binding = values[String(name.dropFirst())] else {
+                throw IDEError("Use :name for each SQL parameter.")
+            }
+            let status: Int32
+            switch binding {
+            case .integer(let value): status = sqlite3_bind_int64(stmt,index,value)
+            case .decimal(let value): status = sqlite3_bind_double(stmt,index,value)
+            case .text(let text):
+                let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                status = text.withCString { sqlite3_bind_text(stmt,index,$0,-1,copy) }
+            }
+            guard status == SQLITE_OK else { throw IDEError("Could not bind a SQL parameter.") }
+        }
+    }
+}
+
 /// Runs on a single worker queue. SQLite only sees a private in-memory snapshot.
 /// No source file is ever passed to the SQLite library, even in read-only mode.
 final class ServicesDatabase: @unchecked Sendable {
@@ -85,7 +151,7 @@ final class ServicesDatabase: @unchecked Sendable {
             (SQLITE_LIMIT_COLUMN, 256), (SQLITE_LIMIT_EXPR_DEPTH, 80), (SQLITE_LIMIT_COMPOUND_SELECT, 10),
             (SQLITE_LIMIT_VDBE_OP, 40_000), (SQLITE_LIMIT_FUNCTION_ARG, 32),
             (SQLITE_LIMIT_ATTACHED, 0), (SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1024),
-            (SQLITE_LIMIT_VARIABLE_NUMBER, 0), (SQLITE_LIMIT_TRIGGER_DEPTH, 0), (SQLITE_LIMIT_WORKER_THREADS, 0)
+            (SQLITE_LIMIT_VARIABLE_NUMBER, 32), (SQLITE_LIMIT_TRIGGER_DEPTH, 0), (SQLITE_LIMIT_WORKER_THREADS, 0)
         ]
         for (key, value) in limits { sqlite3_limit(db, key, value) }
     }
@@ -214,6 +280,10 @@ final class ServicesDatabase: @unchecked Sendable {
                     throw IDEError("Run only one SQL statement at a time. Select a query to run it separately.")
                 }
             }
+            if staging && sqlite3_bind_parameter_count(result) > 0 {
+                sqlite3_finalize(result)
+                throw IDEError("SQL parameters are available in read-only queries only.")
+            }
             guard !user || staging || (sqlite3_stmt_readonly(result) == 1 && sqlite3_column_count(result) > 0) else {
                 sqlite3_finalize(result)
                 throw IDEError("This console only runs read-only queries.")
@@ -255,6 +325,39 @@ final class ServicesDatabase: @unchecked Sendable {
         return ["id": id, "name": name, "tables": items, "version": String(cString: sqlite3_libversion())]
     }
 
+    // Read declarations only. Quoted PRAGMAs avoid user-defined tables or
+    // views shadowing the names of the table-valued schema functions.
+    private func keyRows(_ quoted: String) throws -> [Payload] {
+        try metadata("PRAGMA main.foreign_key_list(\(quoted))") { row in
+            ["id": Int(sqlite3_column_int(row, 0)), "order": Int(sqlite3_column_int(row, 1)),
+             "table": field(row, 2), "column": field(row, 3), "implicit": sqlite3_column_type(row, 4) == SQLITE_NULL,
+             "target": field(row, 4), "update": field(row, 5), "delete": field(row, 6)]
+        }
+    }
+
+    func relationships(cancelled: @escaping () -> Bool = { false }) throws -> Payload {
+        start(cancelled)
+        defer { stop() }
+        var links = [Payload]()
+        var bytes = 0
+        for name in tables.sorted() {
+            if cancelled() { throw IDEError("Operation canceled.") }
+            if DispatchTime.now().uptimeNanoseconds > deadline { throw IDEError("Schema inspection timed out.") }
+            let quoted = "'" + name.replacingOccurrences(of: "'", with: "''") + "'"
+            let keys = try keyRows(quoted)
+            for row in keys {
+                bytes += name.utf8.count + row.values.compactMap { $0 as? String }.reduce(0) { $0 + $1.utf8.count }
+            }
+            // Stop before the first incomplete table, including composite keys.
+            if links.count + keys.count > 1024 || bytes > 512 * 1024 { return ["links":links, "partial":true] }
+            for var row in keys {
+                row["from"] = name
+                links.append(row)
+            }
+        }
+        return ["links":links, "partial":false]
+    }
+
     func inspect(_ table: String, cancelled: @escaping () -> Bool = { false }) throws -> Payload {
         guard tables.contains(table) else { throw IDEError("Select a table or view from this snapshot.") }
         start(cancelled)
@@ -266,10 +369,7 @@ final class ServicesDatabase: @unchecked Sendable {
                     "primary": sqlite3_column_int(row, 5), "generated": sqlite3_column_int(row, 6) >= 2,
                     "sensitive": ServicesPrivacy.sensitive(column)]
         }
-        let references = try metadata("PRAGMA main.foreign_key_list(\(name))") { row in
-            ["id": Int(sqlite3_column_int(row, 0)), "table": field(row, 2), "column": field(row, 3),
-             "target": field(row, 4), "update": field(row, 5), "delete": field(row, 6)]
-        }
+        let references = try keyRows(name)
         let groups = Dictionary(grouping: references) { $0["id"] as? Int }
         let keys = references.map { row -> Payload in
             var result = row
@@ -579,7 +679,7 @@ final class ServicesDatabase: @unchecked Sendable {
         return ["name": name, "size": size]
     }
 
-    func query(_ sql: String, cancelled: @escaping () -> Bool = { false }) throws -> Payload {
+    func query(_ sql: String, bindings: [Payload] = [], cancelled: @escaping () -> Bool = { false }) throws -> Payload {
         let begin = DispatchTime.now().uptimeNanoseconds
         start(cancelled)
         defer { stop() }
@@ -605,6 +705,7 @@ final class ServicesDatabase: @unchecked Sendable {
         }
         let stmt = try statement(sql, user: true)
         defer { sqlite3_finalize(stmt) }
+        try ServicesParameters(bindings).apply(to:stmt)
         let names = (0..<sqlite3_column_count(stmt)).map { i in String(cString: sqlite3_column_name(stmt, i)) }
         guard names.reduce(0, { $0 + $1.utf8.count }) < 16_384 else { throw IDEError("Use shorter column names.") }
         let hidden = names.map(ServicesPrivacy.sensitive)
@@ -1074,7 +1175,7 @@ private final class ServicesTicket: @unchecked Sendable {
                     if let file { db = try .snapshot(file) } else { db = try .sample() }
                     created = db
                     payload = try db.catalog { ticket.cancelled }
-                case "inspect", "sql", "migration", "stage", "commit", "rollback", "discard", "exportCopy":
+                case "inspect", "relations", "sql", "migration", "stage", "commit", "rollback", "discard", "exportCopy":
                     guard let connection, try args.string("id") == connection.id else { throw IDEError("Reopen the database and try again.") }
                     let current = committed ?? connection
                     let preview = pending ?? current
@@ -1082,7 +1183,10 @@ private final class ServicesTicket: @unchecked Sendable {
                     case "sql":
                         created = nil
                         let selected = args["before"] as? Bool == true ? current : preview
-                        payload = try selected.query(args.string("sql")) { ticket.cancelled }
+                        payload = try selected.query(args.string("sql"),bindings:ServicesParameters.decode(args)) { ticket.cancelled }
+                    case "relations":
+                        created = nil
+                        payload = try preview.relationships { ticket.cancelled }
                     case "inspect":
                         created = nil
                         payload = try preview.inspect(args.string("table")) { ticket.cancelled }
@@ -1206,8 +1310,9 @@ private final class ServicesTicket: @unchecked Sendable {
                     let action = try args.string("action")
                     if action == "pgRefresh" { result = try connection.catalog(cancelled) }
                     else if action == "pgSQL" || action == "pgSQLPlan" {
-                        result = try connection.query(args.string("sql"),explain:action=="pgSQLPlan",cancelled:cancelled)
+                        result = try connection.query(args.string("sql"),bindings:ServicesParameters.decode(args),explain:action=="pgSQLPlan",cancelled:cancelled)
                     }
+                    else if action == "pgRelations" { result = try connection.relationships(cancelled) }
                     else if action == "pgInspect" { result = try connection.inspect(args.string("table"),cancelled) }
                     else {
                         guard let offset = args["offset"] as? Int else { throw IDEError("Choose a valid page.") }
@@ -1247,7 +1352,7 @@ private final class ServicesTicket: @unchecked Sendable {
         operation = ticket
         do {
             switch action {
-            case "sample", "inspect", "sql", "migration", "stage", "commit", "rollback", "discard":
+            case "sample", "inspect", "relations", "sql", "migration", "stage", "commit", "rollback", "discard":
                 submit(args, ticket: ticket, reply: reply)
             case "exportCopy":
                 guard !testing, committed != nil, pending == nil, try args.string("id") == database?.id,
@@ -1284,10 +1389,10 @@ private final class ServicesTicket: @unchecked Sendable {
                     }
                     self.submit(args, file: file, ticket: ticket, reply: reply)
                 }
-            case "pgOpen", "pgRefresh", "pgInspect", "pgPage", "pgExplain", "pgSQL", "pgSQLPlan":
+            case "pgOpen", "pgRefresh", "pgRelations", "pgInspect", "pgPage", "pgExplain", "pgSQL", "pgSQLPlan":
                 guard !root.isEmpty, trusted else { throw IDEError("Trust the local folder before connecting to PostgreSQL.") }
                 var allowed: Set<String> = ["action","session","root","id"]
-                if action == "pgSQL" || action == "pgSQLPlan" { allowed.insert("sql") }
+                if action == "pgSQL" || action == "pgSQLPlan" { allowed.formUnion(["sql","bindings"]) }
                 if action == "pgInspect" { allowed.insert("table") }
                 if action == "pgPage" || action == "pgExplain" {
                     allowed.formUnion(["table","column","value","exact","sort","descending","offset"])
@@ -1727,6 +1832,41 @@ final class ServicesPostgres: @unchecked Sendable {
             return Column(name:name,type:type,oid:typeId,required:row[3]=="t",generated:row[4]=="t",primary:row[5]=="t")
         }
     }
+    // Reapply the catalog visibility rules on each end of every key. This
+    // operation reads only pg_catalog, never the referenced application rows.
+    func relationships(_ cancel: @escaping () -> Bool) throws -> Payload {
+        try bounded(cancel) {
+            let rows = try execute("WITH visible AS (SELECT c.oid, c.relname " + Self.regularTables + ") " + """
+                SELECT a.relname,a.oid::text,b.relname,b.oid::text,fk.oid::text,l.attname,r.attname,
+                       fk.confupdtype,fk.confdeltype
+                FROM pg_catalog.pg_constraint fk
+                JOIN visible a ON a.oid=fk.conrelid JOIN visible b ON b.oid=fk.confrelid
+                CROSS JOIN LATERAL pg_catalog.generate_subscripts(fk.conkey,1) g(i)
+                JOIN pg_catalog.pg_attribute l ON l.attrelid=a.oid AND l.attnum=fk.conkey[g.i]
+                JOIN pg_catalog.pg_attribute r ON r.attrelid=b.oid AND r.attnum=fk.confkey[g.i]
+                WHERE fk.contype='f'
+                ORDER BY a.relname, fk.oid, g.i LIMIT 1025
+                """, [schema])
+            let actions = ["a":"NO ACTION","r":"RESTRICT","c":"CASCADE","n":"SET NULL","d":"SET DEFAULT"]
+            // Omit whole foreign keys when a column cannot be represented safely.
+            var ignore = Set<String>()
+            if rows.count > 1024, let last = rows.last, last.count == 9, let fk = last[4] { ignore.insert(fk) }
+            var links = [Payload]()
+            for row in rows {
+                guard row.count == 9, let fk = row[4] else { continue }
+                guard let source = row[0], let sourceId = row[1], tables[source] == sourceId,
+                      let target = row[2], let targetId = row[3], tables[target] == targetId,
+                      let a = row[5], let b = row[6], Self.safeName(a), Self.safeName(b) else {
+                    ignore.insert(fk)
+                    continue
+                }
+                links.append(["from":source,"table":target,"id":fk,"column":a,"target":b,
+                              "update":actions[row[7] ?? ""] ?? "", "delete":actions[row[8] ?? ""] ?? ""])
+            }
+            return ["links":links.filter { !ignore.contains($0["id"] as? String ?? "") }, "partial":!ignore.isEmpty]
+        }
+    }
+
     func inspect(_ table: String, _ cancel: @escaping () -> Bool) throws -> Payload {
         try bounded(cancel) {
             try access(table) { oid in
@@ -1838,7 +1978,9 @@ final class ServicesPostgres: @unchecked Sendable {
 /// Small, intentionally closed SQL grammar. The bridge never passes SQL text
 /// to libpq. Only catalog-resolved identifiers and bound values cross over.
 private final class ServicesSelect {
-    enum Kind { case word, name, literal, number, symbol, end }
+    enum Kind { case word, name, literal, number, parameter, symbol, end }
+    private var parameters = [String:ServicesParameters.Value]()
+    private var usedParameters = Set<String>()
     struct Token {
         let kind: Kind
         let text: String
@@ -1848,7 +1990,7 @@ private final class ServicesSelect {
     struct Reference { let table: String?, name: String? } // nil name means *
     struct Field { let ref: Reference, aggregate: String?, alias: String? }
     struct Table { let name: String, alias: String }
-    struct Join { let left: Bool, lhs: Reference, rhs: Reference }
+    struct Join { let left: Bool, pairs: [(Reference,Reference)] }
     struct Sort { let ref: Reference, descending: Bool, nulls: String }
     enum Filter {
         case logic(String)
@@ -1919,6 +2061,11 @@ private final class ServicesSelect {
                 if first==34 && !(1...63).contains(bytes.count) { throw invalid("Use identifiers of 1–63 bytes.") }
                 guard bytes.count<=1024 else { throw invalid("Shorten the literal to 1,024 bytes.") }
                 add(first==34 ? .name : .literal, String(decoding:bytes,as:UTF8.self))
+            } else if first == 58 && alpha(next(1)) {
+                i+=1
+                repeat { i+=1 } while alpha(next()) || digit(next())
+                guard i-start<=49 else { throw invalid("Use SQL parameter names up to 48 characters.") }
+                add(.parameter, String(decoding:source[(start+1)..<i],as:UTF8.self))
             } else if alpha(first) {
                 repeat { i+=1 } while alpha(next()) || digit(next()) || next()==36
                 guard i-start<=63 else { throw invalid("Use identifiers of 1–63 bytes.") }
@@ -2008,6 +2155,12 @@ private final class ServicesSelect {
         tables.append(Table(name:current,alias:label))
     }
     private func literal() throws -> String {
+        if token.kind == .parameter {
+            guard let value = parameters[token.text] else { throw failure("Enter a value for this :name.") }
+            usedParameters.insert(token.text)
+            index+=1
+            return value.text
+        }
         guard [.literal,.number].contains(token.kind) || isToken("true") || isToken("false") else {
             throw failure("Compare a column to a value. Use single quotes around text and IS NULL to test for null.")
         }
@@ -2061,7 +2214,8 @@ private final class ServicesSelect {
         index+=1
         return amount
     }
-    init(_ sql: String, schema: String) throws {
+    init(_ sql: String, schema: String, bindings: [Payload]) throws {
+        parameters = try ServicesParameters(bindings).values
         try tokenize(sql)
         guard take("select") else { throw failure("Start with SELECT. PostgreSQL connections are read-only.") }
         distinct = take("distinct")
@@ -2075,9 +2229,14 @@ private final class ServicesSelect {
             try require("join")
             try relation(schema)
             try require("on")
-            let lhs = try reference()
-            try require("=")
-            joins.append(Join(left:left,lhs:lhs,rhs:try reference()))
+            var pairs = [(Reference,Reference)]()
+            repeat {
+                guard pairs.count < 8 else { throw failure("Each join supports up to eight key columns.") }
+                let lhs = try reference()
+                try require("=")
+                pairs.append((lhs,try reference()))
+            } while take("and")
+            joins.append(Join(left:left,pairs:pairs))
         }
         if take("where") { try predicate(0) }
         if take("group") {
@@ -2101,6 +2260,7 @@ private final class ServicesSelect {
         if take("limit") { limit = min(301,try quantity()) }
         if take("offset") { offset = try quantity() }
         _ = take(";")
+        guard parameters.count == usedParameters.count else { throw failure("Use every :name as a value in WHERE.") }
         guard token.kind == .end else {
             throw failure("Use one SELECT with optional JOIN, WHERE, GROUP BY, ORDER BY, LIMIT and OFFSET.")
         }
@@ -2197,11 +2357,14 @@ private extension ServicesPostgres {
         let terms = outputs.enumerated().map { i,item in item.sql + " AS v\(i)" }
         var inner = "SELECT " + (query.distinct ? "DISTINCT " : "") + terms.joined(separator:",") + " FROM " + table(0)
         for (i,join) in query.joins.enumerated() {
-            let a = try resolve(join.lhs), b = try resolve(join.rhs)
-            guard max(a.table,b.table)==i+1 && min(a.table,b.table)<=i else {
-                throw IDEError("Each JOIN needs a column from the new table and a column from an earlier table.")
+            let conditions = try join.pairs.map { pair -> String in
+                let a = try resolve(pair.0), b = try resolve(pair.1)
+                guard max(a.table,b.table)==i+1 && min(a.table,b.table)<=i else {
+                    throw IDEError("Each JOIN needs a column from the new table and a column from an earlier table.")
+                }
+                return a.sql + "=" + b.sql
             }
-            inner += (join.left ? " LEFT JOIN " : " INNER JOIN ") + table(i+1) + " ON " + a.sql + "=" + b.sql
+            inner += (join.left ? " LEFT JOIN " : " INNER JOIN ") + table(i+1) + " ON " + conditions.joined(separator:" AND ")
         }
         if !query.filters.isEmpty {
             inner += " WHERE"
@@ -2274,9 +2437,9 @@ private extension ServicesPostgres {
 }
 
 extension ServicesPostgres {
-    func query(_ sql: String, explain: Bool = false, cancelled: @escaping () -> Bool = { false }) throws -> Payload {
+    func query(_ sql: String, bindings: [Payload] = [], explain: Bool = false, cancelled: @escaping () -> Bool = { false }) throws -> Payload {
         let start = DispatchTime.now().uptimeNanoseconds
-        let query = try ServicesSelect(sql,schema:schema)
+        let query = try ServicesSelect(sql,schema:schema,bindings:bindings)
         return try bounded(cancelled) {
             try access(query.tables.map(\.name)) { identities in
                 var metadata = [String:[Column]]()

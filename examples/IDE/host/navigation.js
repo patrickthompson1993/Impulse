@@ -16,7 +16,13 @@ function addVisit(doc,start,end,edited){
   visits.unshift({doc,start,end,edited})
   if(visits.length>96)visits.length=96
 }
+function fileSymbols(doc){
+  if(!doc)return []
+  if(pluginLanguages.get(doc.path))return pluginLanguages.definitions(doc)
+  return isJvm(doc.path)?jvm.symbols(doc.path):S.symbols.filter(s=>s.path===doc.path)
+}
 function markEdit(doc,start,end,size){
+  pluginLanguages.changed(doc,doc.row(start),doc.row(start+size))
   if(S.space?.docs.get(doc.path)!==doc)return
   for(const v of visits)if(v.doc===doc){
     v.start=kernel.move(v.start,start,end,size)
@@ -72,7 +78,7 @@ function showNavigator(mode='recents'){
   function entries(){
     if(mode==='structure'){
       if(!editor)return []
-      const symbols=(isJvm(editor.path)?jvm.symbols(editor.path):S.symbols.filter(s=>s.path===editor.path)).map(s=>({
+      const symbols=fileSymbols(editor).map(s=>({
         doc:editor,start:s.start,end:s.end,title:shortName(s.name),detail:s.signature||s.kind,glyph:symbolGlyph(s)
       }))
       for(const test of S.tests)if(test.path===editor.path)symbols.push({

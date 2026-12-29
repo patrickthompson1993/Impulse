@@ -25,7 +25,18 @@ def build(root, dist, cli, compiler=None):
     def run(*args):
         out = subprocess.run([*command, *args, '--json'], capture_output=True, text=True, encoding='utf-8', cwd=root)
         if out.returncode:
-            raise RuntimeError((out.stdout + out.stderr)[:2200])
+            # The first kilobytes of a large test report usually contain only passes.
+            message = out.stdout
+            try:
+                report = json.loads(out.stdout)
+            except ValueError:
+                report = None
+            if isinstance(report, dict) and isinstance(report.get('report'), dict):
+                failures = [item for item in report['report'].get('tests', [])
+                            if isinstance(item, dict) and item.get('passed') is False]
+                if failures:
+                    message = 'Failed Cradle tests: ' + json.dumps(failures, ensure_ascii=False)
+            raise RuntimeError((out.stderr + message)[:2200])
         return json.loads(out.stdout)
 
     def b64(binary):
@@ -145,9 +156,9 @@ def build(root, dist, cli, compiler=None):
     css = css.replace('__FONT__', b64((web / 'fonts/SpaceGrotesk.ttf').read_bytes()))
     scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'data-editor', 'buffer',
                'editor', 'completion', 'templates', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
-               'text-index', 'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
+               'local-index', 'text-index', 'search-cache', 'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
                'preview', 'site', 'jvm-index', 'jvm-cache', 'jvm', 'terminal-buffer', 'terminal',
-               'services', 'profiler', 'inspections', 'plugin-sdk', 'plugins', 'start']
+               'services', 'profiler', 'inspections', 'plugin-sdk', 'plugin-languages', 'plugins', 'start']
     js = '\n;\n'.join(['"use strict";', 'const EMBED=' + pack(data), (web / 'zip.js').read_text(encoding='utf-8'),
                         'const relayEvidence=(()=>{\n' + evidence + '\nreturn {summary,impact,comparison}})()',
                         'const renderKit = (() => {\n' + surfaces +

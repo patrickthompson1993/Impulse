@@ -1,4 +1,4 @@
-// Session-local negative filter for Find in Files. Positive results always
+// Negative filter for Find in Files. Positive results always
 // run through the same Unicode-aware matcher as an unindexed search.
 // This function also runs in the finder worker. Keep its dependencies local.
 function searchGrams(text,bytes=0){
@@ -37,11 +37,18 @@ function canSkipText(index,keys,exact){
 }
 function forgetTextIndex(state,doc){
   const old=state.grams.get(doc)
-  if(old){state.gramBytes-=old.bits.byteLength;state.grams.delete(doc)}
+  if(old){
+    state.gramBytes-=old.bits.byteLength;state.grams.delete(doc)
+    if(old.restored)state.storage.restored--
+    if(old.stamp)textCache.change(state,doc.path)
+  }
 }
-function indexText(state,doc,rev,mask){
+function indexText(state,doc,rev,mask,stamp=null,restored=false){
   forgetTextIndex(state,doc)
   if(!mask||state.gramBytes+mask.bits.byteLength>24*1024*1024)return
-  state.grams.set(doc,{...mask,rev,loaded:doc.loaded})
+  state.grams.set(doc,{...mask,rev,loaded:doc.loaded,stamp,restored})
   state.gramBytes+=mask.bits.byteLength
+  if(restored)state.storage.restored++
+  else if(stamp)textCache.change(state,doc.path)
+  return true
 }

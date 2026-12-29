@@ -22,10 +22,37 @@ const pluginSDK=(()=>{
     gate(typeof value==='string'&&value.trim()&&value.length<=max&&!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value),
       'Give '+label+' between 1 and '+max+' printable characters.')
   }
+  // Grammar contributions contain data only. Nothing in these records is
+  // treated as executable code, a regular expression, markup or a CSS name.
+  function checkSyntax(syntax,language,cr){
+    if(!syntax)return []
+    const extensions=cr('plugins.syntaxTargets',language)
+    gate(extensions.length,'Choose one supported syntax language such as Python or Rust. Built-in analyzers are reserved.')
+    const seen=new Set()
+    for(const field of ['functions','classes','keywords','types','literals']){
+      const words=syntax[field]
+      gate(Array.isArray(words)&&words.length<=256,'Use up to 256 names in '+field+'.')
+      for(const word of words){
+        gate(typeof word==='string'&&/^[a-zA-Z_]\w{0,63}$/.test(word),'Use short identifier names in '+field+'.')
+        gate(!seen.has(word),'Declare '+word+' only once across syntax lists.')
+        seen.add(word)
+      }
+    }
+    gate(seen.size&&seen.size<=512,'Declare between 1 and 512 names in your syntax lists.')
+    const {comment,blockOpen,blockClose,quotes}=syntax
+    gate([comment,blockOpen,blockClose].every(s=>typeof s==='string'&&/^[!#%&()*+,\-./:;<=>?@\[\\\]^_{|}~]{0,4}$/.test(s)),
+      'Use up to four punctuation characters per comment marker.')
+    gate(!!blockOpen===!!blockClose,'Give both the opening and closing block comment markers.')
+    gate(!comment||!blockOpen||(!comment.startsWith(blockOpen)&&!blockOpen.startsWith(comment)),
+      'Give line and block comments distinct opening markers.')
+    gate(typeof quotes==='string'&&/^["'\x60]{0,3}$/.test(quotes)&&new Set(quotes).size===quotes.length,
+      'Use a combination of single quotes, double quotes and backticks.')
+    return extensions
+  }
   function checked(source,info,cr,compileTemplate){
     sourceText(source)
     const {manifest:m,passed,checks,runs,snippets}=info
-    const policy=cr('plugins.review',m,passed,runs,checks,snippets.length,info.panels,info.completes||info.hovers)
+    const policy=cr('plugins.review',m,passed,runs,checks,snippets.length,info.panels,info.completes||info.hovers,!!info.syntax)
     gate(!policy.message,policy.message)
     gate(validID.test(m.id),'Use a lowercase plugin ID starting with a letter, up to 40 letters, digits or dashes.')
     textField(m.name,'the name',55);textField(m.description,'the description',300)
@@ -34,10 +61,11 @@ const pluginSDK=(()=>{
       gate(validID.test(action.id),'Action IDs use lowercase letters, digits or dashes. Start with a letter.')
       textField(action.title,'the action title',72)
     }
-    if(info.completes||info.hovers)gate(m.language==='*'||m.language.split('|').every(part=>/^(cradle|java|kotlin)$/i.test(part.trim())),
+    const extensions=checkSyntax(info.syntax,m.language,cr)
+    if(!extensions.length&&(info.completes||info.hovers))gate(m.language==='*'||m.language.split('|').every(part=>/^(cradle|java|kotlin)$/i.test(part.trim())),
       'Language helpers target Cradle, Java, Kotlin or *.')
     if(snippets.length){
-      gate(['cradle','java','kotlin','*'].includes(m.language.toLowerCase()),'Templates target Cradle, Java, Kotlin or *.')
+      gate(extensions.length||['cradle','java','kotlin','*'].includes(m.language.toLowerCase()),'Templates target Cradle, Java, Kotlin or *.')
       const labels=new Set()
       for(const t of snippets){
         gate(/^[A-Za-z_]\w{0,40}$/.test(t.label)&&!labels.has(t.label),'Each template needs a unique short identifier.')
@@ -46,8 +74,8 @@ const pluginSDK=(()=>{
         compileTemplate(t.body);labels.add(t.label)
       }
     }
-    const access=cr('plugins.access',m,checks,snippets.length,info.completes,info.hovers)
-    return {...info,source,id:m.id,policy,access,enabled:true}
+    const access=cr('plugins.access',m,checks,snippets.length,info.completes,info.hovers,!!info.syntax)
+    return {...info,source,id:m.id,policy,access,extensions,enabled:true}
   }
 
   function size(n){gate(n>0&&n<=max,'Choose between 1 and 16 plugins.')}

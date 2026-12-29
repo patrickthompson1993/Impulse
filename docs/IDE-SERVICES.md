@@ -2,6 +2,8 @@
 
 Open **Tools → Spring Boot endpoints and beans** to inspect a Java or Kotlin project. For a database, choose **Tools → Database explorer and SQL console**. Both open the same workspace. You can also search the actions for `spring boot` or `sql`.
 
+The explorer follows your cursor. With a controller, bean or application configuration in the editor, open **Spring Boot** to see a nearby declaration. With a request collection open, **HTTP client** starts on the current request. **Database** can open on a migration or entity. Select **Connections** to return to the database chooser. Opening any of these views performs no requests or queries.
+
 ## Try Relay Lab
 
 1. Choose **Open Relay Lab**. This opens a separate example project. Save any work in your current project when prompted.
@@ -87,6 +89,18 @@ Create a public `http-client.env.json` beside the request file or in the workspa
 
 Put an Impulse `# @expect` line above the method to check `status`, `elapsed` in milliseconds, or the redacted JSON body. A path like `$.items[0].id` reads fields by name and zero-based array index. Use `exists` for presence, `=` or `!=` for scalar JSON values and `<`, `<=`, `>` or `>=` for numbers. Quote strings as JSON. Missing paths and masked fields fail the check. No check runs JavaScript. Keep to 16 checks per request, 16 requests per run and 64 KiB of combined request bodies.
 
+## Check a running Spring Boot application
+
+1. Start an application that uses Spring Boot Actuator, or run Relay Lab. Open **Runtime → Health**. The preview starts with the literal management port and base path from local configuration when available. Check them against the running service.
+2. In a trusted project on Mac, click **Inspect once**. Review the complete URL before approving a single loopback GET. To work offline or with an authenticated service, save the response from your own authorized client as a JSON file. Select **Load JSON** in the corresponding section on any platform. Keep exported metadata private.
+3. **Health** shows [overall and component statuses](https://docs.spring.io/spring-boot/api/rest/actuator/health.html). Health details, error messages and headers are omitted. An HTTP 503 may still contain a meaningful status.
+4. **Mappings** compares [MVC and WebFlux handler methods](https://docs.spring.io/spring-boot/api/rest/actuator/mappings.html) against verb and route shape, then class and method names. **Beans** compares [bean names, aliases and types](https://docs.spring.io/spring-boot/api/rest/actuator/beans.html) and lets you filter by dependency.
+5. Choose a result to visit its source declaration. **Compare runtime** returns to the observation. **Source only**, **Runtime only** and **Check type** are investigation hints. Generated beans, active profiles and build differences can all affect these results.
+
+A fresh starter includes Actuator with its default exposure. Spring Boot typically [exposes only health](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.exposing). Keep restricted endpoints protected. Impulse never changes exposure, tries credentials or follows redirects. The base path must start with a single slash and use simple path segments, such as `/actuator`. Live checks use HTTP on `127.0.0.1` and ports 1024 through 65535.
+
+Runtime checks are one-time observations. The UI reads up to 4 MiB per response and retains only selected metadata in this window. It limits reports to eight contexts, 2,048 entries and about 448 KiB of labels. It skips unsupported or sensitive-looking identifiers and some complex path expressions. **Clear snapshot** removes the current observation. Changing the port or base path clears all three.
+
 ## Understand the source index
 
 The worker parses local declarations without running the application. Reopening reuses unchanged source entries. The source budget is 48 MiB overall and 1 MiB per file. A partial-index notice means some declarations may be missing.
@@ -100,6 +114,14 @@ Choose **Beans → Check wiring** to list shared names, possible missing or ambi
 
 This is static analysis. Custom composed annotations, generated sources, framework defaults, runtime conditions, nonliteral mappings, custom naming strategies, external bean providers and component scan boundaries may change actual behavior. Confirm warnings against the running application.
 
+### Follow dependency and schema diagrams
+
+- In **Beans**, choose **Dependency graph** to trace providers through a bean to its consumers. Choose a node to inspect the injection, open either declaration or focus the next bean. Use **Back** to retrace your path. Profile previews apply to these connections.
+- In **Database**, open an entity and choose **Entity graph** to follow direct owning associations. On a SQL declaration, choose **Migration graph** for single-column references. Shared names can be ambiguous. Open the candidate declarations to check.
+- With a snapshot or PostgreSQL connection, use **Diagram** for catalog foreign keys, including composite references. Arrows point from the referenced table to the table containing its key. Select a connection to see its columns and update or delete actions. Focusing a neighboring table fetches metadata only. The graph keeps up to 1,024 key columns, with complete constraints and a warning on partial results. Refresh the PostgreSQL schema after changes.
+
+**Compose JOIN** prepares an editable left join from a complete visible key of up to eight columns. It includes both sides of the key and a few leading visible fields. The aliases `c` and `p` identify the child and parent tables. Use **Explain** or **Run query** when ready. **Restore draft** recalls the previous console text. Composing a join never runs it.
+
 ### Follow an entity to its table
 
 1. Open a Spring Data repository in **Beans** and select the entity under **Domain model**, or choose a class in **Database → Entities**.
@@ -110,6 +132,27 @@ This is static analysis. Custom composed annotations, generated sources, framewo
 The review checks simple names, text and numeric type families, primary keys, explicit required and unique constraints, and single-column joins. It recognizes Java fields, zero-argument property getters, Kotlin properties, and direct annotations including `@Table`, `@Column`, `@Id` and `@JoinColumn`. It uses `@Access` or the placement of `@Id` to choose a Java access style. When a name is absent it tries snake case, and for an owning to-one relationship it assumes an `_id` suffix unless a referenced name is available. Confirm inferred names against the actual provider. See the [Jakarta Persistence access rules](https://jakarta.ee/specifications/persistence/3.2/jakarta-persistence-spec-3.2).
 
 Treat these results as review hints. Each comparison uses one `CREATE TABLE` declaration or the selected database schema. It does not replay changes across migration files, resolve custom converters, infer an entire inheritance hierarchy or expand embedded, collection and multi-column relationship mappings. Up to 128 direct members appear per entity.
+
+## Keep SQL drafts for the current project
+
+Open **Database → SQL console** before connecting to a database. Press Ctrl+Space for completions from project migrations and existing schema hints. From an active SQL file, **Use selection** or **Use editor SQL** loads the text. **Save draft** keeps a named copy in this project's memory. Use **Update draft**, **Save a copy**, or **Forget** to manage it. A project holds up to 24 drafts of 64 KiB each.
+
+Selecting a draft or connecting with an offline query open loads the SQL without running it. Keep credentials out of SQL. Drafts survive closing the explorer and disappear when the workspace is unloaded. They never go into project files or browser storage. Disconnecting or closing clears connection history, results and bound parameter values.
+
+### Run one query with different values
+
+Try this in the sample database.
+
+```sql
+SELECT id, route, status
+FROM requests
+WHERE status >= :minimum AND method = :verb
+ORDER BY id
+```
+
+Choose **Run query**, set **:minimum** to Integer `400` and enter `GET` as Text for **:verb**. Select **Run with values**. Change a parameter and rerun, or choose **Explain**. A plan and result appear together only when the text and values match. **Clear values** empties the form.
+
+Use up to 32 distinct names, such as `:verb`, in read-only queries. Repeated names share one input. Values can be text up to 1,024 bytes, a signed 64-bit integer or a finite decimal. SQLite binds them to the statement. PostgreSQL accepts them as comparison values in `WHERE` and sends them separately through libpq. The query history and named drafts contain placeholders. Values can still appear in query results and exports. Write `IS NULL` for a null check.
 
 ## Inspect an SQLite database
 
@@ -225,6 +268,6 @@ xcrun swiftc -swift-version 5 -parse-as-library \
 "$temp/check"
 ```
 
-For an end-to-end loopback test, run `IMPULSE_RELAY_FIXTURE="$temp/check" node tests/ide-services.mjs` with JDK 21, Gradle and the starter dependencies already in the Gradle cache. The test builds the bundled starter offline, launches it in a temporary directory with a random loopback port, and routes three requests from the IDE through the Swift client. It checks the dev profile and all nine assertions. The test harness replaces the workspace bridge and confirmation dialog.
+For an end-to-end loopback test, run `IMPULSE_RELAY_FIXTURE="$temp/check" node tests/ide-services.mjs` with JDK 21, Gradle and the starter dependencies already in the Gradle cache. The test builds the bundled starter offline, launches it in a temporary directory with a random loopback port, and routes three requests from the IDE through the Swift client. It checks the dev profile, all nine HTTP assertions and three live Actuator endpoints. The isolated test process enables mappings and beans on its ephemeral loopback port. The test harness replaces the workspace bridge and confirmation dialog.
 
 These tests use temporary databases and a loopback HTTP fixture. To include a disposable local PostgreSQL server, install Homebrew PostgreSQL and run `IMPULSE_PG_FIXTURE=1 "$temp/check"`. The optional test creates a temporary data directory, a local port and throwaway roles. It checks a passwordless reader and verifies SCRAM login if the client is libpq 16 or newer. Older clients must reject password use. The fixtures also cover snapshot integrity, query restrictions, cancellation, request validation, response filtering and bridge lifetime.

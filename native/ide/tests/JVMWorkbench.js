@@ -125,6 +125,99 @@
       document.title='MAVEN WORKBENCH PASS · POM, modules, phases, package, Surefire, run, JDI, rename and undo'
       return
     }
+    if(active?.value.includes('// hierarchy-')){
+      const source=active.value,mode=source.split('// hierarchy-')[1].trim()
+      const ext=mode.startsWith('java')?'.java':'.kt',other=mode.endsWith('-base')?(ext==='.java'?'.kt':'.java'):ext
+      const base='Base'+other,bright='Bright'+ext,reader='Reader'+ext
+      const select=word=>{
+        const pos=active.value.indexOf(word)
+        if(pos<0)throw Error('Missing '+word)
+        active.focus();active.setSelectionRange(pos+1,pos+1)
+      }
+      select('Lens')
+      const syncing=call('jvmHierarchy')
+      await until(()=>find('dialog[open] .primary')?.textContent.includes('Sync and continue'),'resolve hierarchy')
+      find('dialog .primary').click()
+      await syncing
+      const content=()=>find('dialog[open].jvmHierarchy .jvmHierarchyList')?.textContent||''
+      await until(()=>content(),'project hierarchy',48000)
+      if(!content().includes(base)||!content().includes(bright)||!content().includes('2 levels')||
+        !content().includes('Declared methods'))throw Error('Incomplete class graph '+content())
+      const filter=find('dialog input')
+      filter.value='bright'
+      filter.dispatchEvent(new Event('input'))
+      if(!content().includes(bright)||content().includes(base))throw Error('Filter '+content())
+      find('dialog .modalFoot button:last-child').click()
+      if(!content().includes(bright)||content().includes(base))throw Error('Concrete types '+content())
+      find('dialog .modalTitle button').click()
+      select('scale(')
+      await call('jvmImplementations')
+      await until(()=>content(),'method hierarchy')
+      if(!content().includes('Base.scale')||!content().includes('Bright.scale')||
+        find('dialog .jvmHierarchyList').querySelectorAll('button').length!==2)throw Error('Unexpected methods '+content())
+      find('dialog .modalTitle button').click()
+      const originals=new Map([base,bright,reader].map(path=>[path,window.fixtureRead(path)]))
+      if(source.includes('// signature-family')){
+        originals.set('Lens'+ext,source)
+        select('scale(')
+        await call('changeSignature')
+        await until(()=>find('dialog[open] .jvmSignatureRow'),'family signature')
+        if(!find('dialog').textContent.includes('3 related declarations · 4 calls')||
+          !find('dialog [aria-label="Remove value"]')?.disabled)throw Error('Lost implementation context '+find('dialog').textContent)
+        find('dialog .jvmSignatureBody button.secondary').click()
+        find('dialog [aria-label="New parameter name 1"]').value='boost'
+        find('dialog [aria-label="Value at every call 1"]').value='3'
+        find('dialog [aria-label="Move value down"]').click()
+        find('dialog .modalFoot .primary').click()
+        const issue=find('dialog .jvmSignatureBody .danger')?.textContent
+        if(issue)throw Error(issue)
+        await until(()=>find('dialog.compareDialog .primary:not(:disabled)'),'override signature',48000)
+        if(!find('dialog').textContent.includes('verified 4 calls and their argument order')||
+          [...originals].some(([path,body])=>window.fixtureRead(path)!==body))throw Error('Unverified signature or premature edit')
+        find('dialog.compareDialog .primary').click()
+        await until(()=>window.fixtureRead(reader)?.includes('boost = 3')||window.fixtureRead(reader)?.includes('scale(3,'),'apply signature')
+        for(const [path,body] of originals){
+          const expected=body.replace('scale(int value)','scale(int boost, int value)')
+            .replace('scale(value: Int)','scale(boost: Int, value: Int)')
+            .replace(/scale\((value|1|2|5)\)/g,(_,item)=>{
+              const kotlin=ext==='.kt'&&(item!=='value'||other==='.kt')
+              return kotlin?'scale(value = '+item+', boost = 3)':'scale(3, '+item+')'
+            })
+          if(window.fixtureRead(path)!==expected)throw Error('Wrong override or call '+path+' '+window.fixtureRead(path))
+        }
+        await window.fixtureUndo()
+        if([...originals].some(([path,body])=>window.fixtureRead(path)!==body))throw Error('Undo did not restore all signatures')
+        document.title=mode+' FAMILY PASS · override signature, argument order, overloads and grouped undo'
+        return
+      }
+      await window.fixtureOpen(bright)
+      await until(()=>active.value===originals.get(bright),'open implementation')
+      select('run()')
+      await call('rename')
+      if(find('dialog[open]')||!find('#notice')?.textContent.match(/outside the indexed|cannot be safely|may be inherited/))
+        throw Error('Allowed external Runnable contract')
+      select('scale(')
+      const renaming=call('rename')
+      await until(()=>find('dialog[open] input'),'override rename')
+      if(!find('dialog').textContent.includes('3 related declarations'))throw Error('Not a family '+find('dialog').textContent)
+      find('dialog input').value='amplify'
+      find('dialog .modalFoot .primary').click()
+      await renaming
+      await until(()=>find('dialog.compareDialog .primary:not(:disabled)'),'family preview',48000)
+      if(!find('dialog').textContent.includes('overrides verified')||
+        [...originals].some(([path,body])=>window.fixtureRead(path)!==body))throw Error('Missing proof or premature edit')
+      find('dialog.compareDialog .primary').click()
+      await until(()=>window.fixtureRead(reader)?.includes('amplify(1)'),'family apply')
+      originals.set('Lens'+ext,source)
+      for(const [path,body] of originals){
+        const expected=body.replace(/scale\((?!String|text|"scale")/g,'amplify(')
+        if(window.fixtureRead(path)!==expected)throw Error('Changed wrong overload '+path+' '+window.fixtureRead(path))
+      }
+      await window.fixtureUndo()
+      if([...originals].some(([path,body])=>window.fixtureRead(path)!==body))throw Error('Undo did not restore every file')
+      document.title=mode+' HIERARCHY PASS · transitive types, implementations, family rename, overloads and grouped undo'
+      return
+    }
     if(active?.value.includes('// structure-')){
       const before=active.value,kt=before.includes('fun drive'),ext=kt?'.kt':'.java'
       const action=before.split('// structure-')[1].trim(),path='Signals'+ext
@@ -142,27 +235,44 @@
       if(action==='delete'){
         select('old(2.5)')
         await start('jvmSafeDelete')
-        await until(()=>find('#notice')?.textContent.includes('Other code uses old'),'refuse referenced function',12000)
+        await until(()=>find('#notice')?.textContent.includes('Other code uses old'),'refuse referenced function',30000)
         if(find('dialog[open]')||active.value!==before)throw Error('Allowed deletion of a referenced function')
         select(kt?'old(value: Int)':'old(int value)')
         await call('jvmSafeDelete')
       }else if(action==='move'){
         select('gain(2, 5)')
         await start('jvmMove')
-        await until(()=>find('dialog .jvmDestinations button'),'move destinations',12000)
+        await until(()=>find('dialog .jvmDestinations button'),'move destinations',30000)
         if(!find('dialog .jvmDestinations').textContent.includes(path))throw Error('Wrong destination file')
         find('dialog .jvmDestinations button').click()
+      }else if(action==='inline'){
+        select('scale + scale')
+        await start('inlineConstant')
+      }else if(action==='method'){
+        select('unsafe(')
+        await start('jvmInline')
+        await until(()=>find('#notice')?.textContent.includes('side effects'),'block side effects',16000)
+        if(find('dialog[open]')||active.value!==before)throw Error('An effectful call was inlined')
+        select('square(value)')
+        await call('jvmInline')
+      }else if(action==='local'){
+        select(kt?'value * factor + 1':'value * factor',true)
+        await start('extractVariable')
+        await until(()=>find('dialog[open] input'),'local name',30000)
+        if(!find('dialog').textContent.includes(kt?'Immutable local · Int':'Immutable local · int'))throw Error('No type')
+        find('dialog input').value='subtotal'
+        find('dialog .modalFoot .primary').click()
       }else if(action==='extract'){
         select('value * factor',true)
         await start('extractFunction')
-        await until(()=>find('dialog[open] input'),'helper name',12000)
+        await until(()=>find('dialog[open] input'),'helper name',30000)
         if(!find('dialog').textContent.includes(kt?'value: Int, factor: Int':'int value, int factor'))
           throw Error('Could not infer parameters '+find('dialog').textContent)
         find('dialog input').value='calculateGain'
         find('dialog .modalFoot .primary').click()
       }
       const other=window.fixtureRead(path)
-      await until(()=>find('dialog.compareDialog .primary:not(:disabled)'),action+' preview',12000)
+      await until(()=>find('dialog.compareDialog .primary:not(:disabled)'),action+' preview',30000)
       if(!find('dialog').textContent.includes((kt?'K2':'javac')+' · compiled')||before!==active.value)
         throw Error('Missing evidence or premature edits')
       find('dialog.compareDialog .primary').click()
@@ -174,6 +284,19 @@
         const result=window.fixtureRead(path),method=before.split('\n').find(line=>line.includes('value * factor'))
         if(!result.includes(method)||active.value.includes(method)||!active.value.includes((kt?'':'relay.Signals.')+'gain(2, 5)')||
           !result.includes((kt?'':'relay.Signals.')+'gain(2, 3)'))throw Error('Incorrect transfer '+active.value+' '+result)
+      }else if(action==='inline'){
+        const literal=kt?'(3).toInt()':'(3)'
+        if(!active.value.includes('value * '+literal+' + '+literal)||active.value.includes('scale')||
+          window.fixtureRead(path)!==other)throw Error('Incorrect inline '+active.value)
+      }else if(action==='method'){
+        const expected=kt?'((value) * (value)).toInt() * factor + ((3) * (3)).toInt()':
+          '(((int) value) * ((int) value)) * factor + (((int) 3) * ((int) 3))'
+        if(!active.value.includes(expected)||!active.value.includes('a + 7')||active.value.includes('a * a')||
+          !active.value.includes('a + 5')||window.fixtureRead(path)!==other)throw Error('Incorrect method inline '+active.value)
+      }else if(action==='local'){
+        const local=kt?'val subtotal: Int = value * factor + 1\n    return subtotal':
+          'final int subtotal = value * factor; return subtotal + 1;'
+        if(!active.value.includes(local)||window.fixtureRead(path)!==other)throw Error('Incorrect local '+active.value)
       }else if(action==='extract'){
         const helper=kt?'private fun calculateGain(value: Int, factor: Int): Int = value * factor':
           'private static int calculateGain(int value, int factor) { return value * factor; }'

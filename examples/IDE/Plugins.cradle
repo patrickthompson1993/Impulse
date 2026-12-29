@@ -12,7 +12,7 @@ const validAction = (action: Action) -> bool ->
     action.id.trim() != "" && action.title.trim() != "" &&
     ["edit", "report", "insert", "panel", "format"].includes(action.kind)
 
-const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templates: number, panels: bool, assists: bool) -> Review -> {
+const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templates: number, panels: bool, assists: bool, grammar: bool) -> Review -> {
     let actions = plugin.actions
     let canRead = assists || actions.some(a -> a.kind != "insert")
     let canChange = actions.some(a -> ["edit", "insert", "format"].includes(a.kind))
@@ -24,7 +24,7 @@ const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templa
     let issue = if plugin.api != 1 { "This build supports Impulse plugin API 1." } else {
         if !identity { "Add an ID, name, version, language and description." } else {
             if passed < 1 { "Add a passing Cradle test to this plugin." } else {
-                if actions.length == 0 && !checks && templates == 0 && !assists { "Provide an action, inspection, template or language helper." } else {
+                if actions.length == 0 && !checks && templates == 0 && !assists && !grammar { "Provide an action, inspection, template, syntax or language helper." } else {
                     if actions.length > 16 || templates > 32 { "Keep each plugin to 16 actions and 32 templates." } else {
                         if needRun && !runs { "Export run to handle your actions." } else {
                             if needPanel && !panels { "Export panel to draw a tool window." } else {
@@ -52,16 +52,16 @@ const matches = (target: text, language: text) -> bool ->
 
 record Access {
     language: text, selection: bool, file: bool, changes: bool,
-    inspection: bool, templates: bool, completion: bool, hover: bool
+    inspection: bool, templates: bool, completion: bool, hover: bool, syntax: bool
 }
 
-const access = (plugin: Plugin, checks: bool, templates: number, completes: bool, hovers: bool) -> Access ->
+const access = (plugin: Plugin, checks: bool, templates: number, completes: bool, hovers: bool, grammar: bool) -> Access ->
     Access {
         language: plugin.language,
         selection: plugin.actions.some(a -> ["edit", "report"].includes(a.kind)),
         file: plugin.actions.some(a -> ["panel", "format"].includes(a.kind)),
         changes: plugin.actions.some(a -> ["edit", "insert", "format"].includes(a.kind)),
-        inspection: checks, templates: templates > 0, completion: completes, hover: hovers
+        inspection: checks, templates: templates > 0, completion: completes, hover: hovers, syntax: grammar
     }
 
 const added = (before: Access, after: Access) -> text[] -> {
@@ -74,7 +74,8 @@ const added = (before: Access, after: Access) -> text[] -> {
         if after.inspection && !before.inspection { "file inspections" } else { "" },
         if after.templates && !before.templates { "templates" } else { "" },
         if after.completion && !before.completion { "completion context" } else { "" },
-        if after.hover && !before.hover { "hovered word" } else { "" }
+        if after.hover && !before.hover { "hovered word" } else { "" },
+        if after.syntax && !before.syntax { "syntax, completions and file structure" } else { "" }
     ]
     return differences.filter(label -> label != "")
 }
@@ -88,7 +89,28 @@ const canApply = (line: number, lines: number, expected: text, current: text) ->
 const acceptsRow = (line: number, lines: number, progress: number) -> bool ->
     line >= 0 && line <= lines && (progress == -1 || (progress >= 0 && progress <= 1))
 
-export { review, commands, matches, access, added, context, canApply, acceptsRow }
+// Reserve Cradle, JVM and service files for their built-in analyzers.
+// A syntax provider may style only one of the supported editor languages.
+const syntaxTargets = (language: text) -> text[] -> match language.lower() {
+    "python" -> ["py"],
+    "ruby" -> ["rb"],
+    "rust" -> ["rs"],
+    "swift" -> ["swift"],
+    "shell" -> ["sh"],
+    "powershell" -> ["ps1"],
+    "groovy" -> ["groovy"],
+    "javascript" -> ["js", "cjs", "mjs"],
+    "jsx" -> ["jsx"],
+    "typescript" -> ["ts"],
+    "tsx" -> ["tsx"],
+    "css" -> ["css"],
+    "toml" -> ["toml"],
+    "markdown" -> ["md"],
+    "text" -> ["txt"],
+    _ -> []
+}
+
+export { review, commands, matches, access, added, context, canApply, acceptsRow, syntaxTargets }
 
 const tidy = Action { id: "tidy", title: "Clean lines", kind: "edit" }
 const sample = (actions: Action[]) -> Plugin -> Plugin {
@@ -98,26 +120,26 @@ const sample = (actions: Action[]) -> Plugin -> Plugin {
 
 test "valid actions are namespaced" {
     let plugin = sample([tidy])
-    let result = review(plugin, 2, true, false, 0, false, false)
+    let result = review(plugin, 2, true, false, 0, false, false, false)
     return result.change && result.read && result.message == "" &&
         commands(plugin)[0].id == "plugin.clean.tidy"
 }
 test "duplicate action IDs are ambiguous" {
-    review(sample([tidy, tidy]), 1, true, false, 0, false, false).message != ""
+    review(sample([tidy, tidy]), 1, true, false, 0, false, false, false).message != ""
 }
 test "unverified or incomplete plugins stay out of the editor" {
-    review(sample([tidy]), 0, true, false, 0, false, false).message != "" &&
-    review(sample([tidy]), 1, false, false, 0, false, false).message != "" &&
-    review(sample([tidy]), 1, true, false, 33, false, false).message != ""
+    review(sample([tidy]), 0, true, false, 0, false, false, false).message != "" &&
+    review(sample([tidy]), 1, false, false, 0, false, false, false).message != "" &&
+    review(sample([tidy]), 1, true, false, 33, false, false, false).message != ""
 }
 test "templates and inspections need no action handler" {
-    review(sample([]), 1, false, true, 0, false, false).message == "" &&
-    review(sample([]), 1, false, false, 2, false, false).message == ""
+    review(sample([]), 1, false, true, 0, false, false, false).message == "" &&
+    review(sample([]), 1, false, false, 2, false, false, false).message == ""
 }
 test "language helpers need no action handler" {
-    let result = review(sample([]), 1, false, false, 0, false, true)
+    let result = review(sample([]), 1, false, false, 0, false, true, false)
     return result.read && !result.change && result.message == "" &&
-        review(sample([]), 1, false, false, 0, false, false).message != ""
+        review(sample([]), 1, false, false, 0, false, false, false).message != ""
 }
 test "limit text to the declared scope" {
     context("insert", "private", "secret") == "" &&
@@ -127,8 +149,8 @@ test "limit text to the declared scope" {
 }
 test "a tool window can read but cannot edit" {
     let plugin = sample([Action { id: "stats", title: "Stats", kind: "panel" }])
-    let ok = review(plugin, 1, false, false, 0, true, false)
-    return ok.read && !ok.change && ok.message == "" && review(plugin, 1, true, false, 0, false, false).message != ""
+    let ok = review(plugin, 1, false, false, 0, true, false, false)
+    return ok.read && !ok.change && ok.message == "" && review(plugin, 1, true, false, 0, false, false, false).message != ""
 }
 test "panels cannot jump past the end of a file" {
     acceptsRow(0, 1, -1) && acceptsRow(1, 1, 0.7) && !acceptsRow(2, 1, 0) && !acceptsRow(1, 1, 1.1)
@@ -138,15 +160,26 @@ test "diagnostics require the exact original line" {
 }
 
 test "updates show only added capabilities" {
-    let first = access(sample([tidy]), false, 1, true, false)
-    let next = access(sample([Action { id: "clean", title: "Clean", kind: "format" }]), true, 0, true, true)
+    let first = access(sample([tidy]), false, 1, true, false, false)
+    let next = access(sample([Action { id: "clean", title: "Clean", kind: "format" }]), true, 0, true, true, false)
     let delta = added(first, next)
     return delta.length == 3 && delta.includes("file inspections") && delta.includes("hovered word") &&
         delta.includes("entire active file") && added(next, next).length == 0
 }
 test "language scope expands from one target to all" {
     let initial = Plugin { api: 1, id: "clean", name: "Clean", version: "1", description: "Tidy", language: "Java|Kotlin", actions: [tidy] }
-    let limited = access(initial, false, 0, false, false)
-    let all = access(sample([tidy]), false, 0, false, false)
+    let limited = access(initial, false, 0, false, false, false)
+    let all = access(sample([tidy]), false, 0, false, false, false)
     return added(limited, all)[0] == "additional file types" && added(all, limited).length == 0
+}
+test "static language support has no read or write access" {
+    let result = review(sample([]), 1, false, false, 0, false, false, true)
+    let before = access(sample([]), false, 0, false, false, false)
+    let after = access(sample([]), false, 0, false, false, true)
+    return !result.read && !result.change && result.message == "" && added(before, after).length == 1
+}
+test "grammar scope protects built-in languages" {
+    syntaxTargets("Cradle").length == 0 && syntaxTargets("java").length == 0 &&
+        syntaxTargets("*").length == 0 && syntaxTargets("Python")[0] == "py" &&
+        syntaxTargets("JavaScript").includes("mjs")
 }

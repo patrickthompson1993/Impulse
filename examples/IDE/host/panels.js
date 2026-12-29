@@ -327,8 +327,7 @@ function rowsIn(parent,items,make,name,cursor=null,height=28) {
   return reveal
 }
 function outline(){
-  const file=activePath()
-  const defs=(isJvm(file)?jvm.symbols(file).slice():S.symbols.filter(d=>d.path===file)).sort((a,b)=>a.start-b.start)
+  const defs=fileSymbols(current()).slice().sort((a,b)=>a.start-b.start)
   const content=box('outline',box('subhead',icon('outline'),'Structure',grow(),buttonCmd('structure','','search')))
   const scroll=box('outlineScroll')
   rowsIn(scroll,defs,s=>{
