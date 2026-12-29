@@ -1,0 +1,78 @@
+// Edit the widgets in Tools → Visual plugin studio or change the bindings below.
+// Only the active file and this view's last state are given to the plugin.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Widget { id: text, kind: text, label: text, value: text, tone: text, line: number, data: number[] }
+record View { title: text, state: text, widgets: Widget[] }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "flow-lens", name: "Flow Lens", version: "1.0.0",
+    description: "Follow a file through an interactive diagram and explore each line.",
+    language: "*", actions: [
+        Action { id: "explore", title: "Explore file flow", kind: "view" }
+    ]
+}
+
+const layout = () -> Widget[] -> [
+    // @impulse-layout
+    Widget { id: "lines", kind: "metric", label: "Source lines", value: "$lines", tone: "accent", line: 0, data: [] },
+    Widget { id: "ratio", kind: "donut", label: "Nonblank", value: "$density", tone: "violet", line: 0, data: [0] },
+    Widget { id: "trim", kind: "toggle", label: "Trim spaces", value: "off", tone: "info", line: 0, data: [] },
+    Widget { id: "length", kind: "chart", label: "Line widths", value: "$widths", tone: "accent", line: 1, data: [] },
+    Widget { id: "input", kind: "node", label: "Input", value: "$language", tone: "info", line: 0, data: [6,51] },
+    Widget { id: "relay", kind: "node", label: "Relay", value: "$chars", tone: "violet", line: 0, data: [50,22] },
+    Widget { id: "output", kind: "node", label: "Output", value: "$lines", tone: "accent", line: 0, data: [94,51] },
+    Widget { id: "in-relay", kind: "edge", label: "input", value: "relay", tone: "info", line: 0, data: [] },
+    Widget { id: "out-relay", kind: "edge", label: "relay", value: "output", tone: "accent", line: 0, data: [] },
+    Widget { id: "selected", kind: "inline", label: "Last event", value: "$event", tone: "violet", line: 1, data: [] }
+    // @end-impulse-layout
+]
+
+record Data { lines: number, chars: number, language: text, widths: number[], density: number, event: text }
+
+// Store only control values, keyed by widget ID. This is private to one window.
+const read = (state: text, id: text, fallback: text) -> text -> {
+    let values = state.split("|").filter(part -> part.startsWith(id + "="))
+    return if values.length == 0 { fallback } else { values[0].split("=")[1] }
+}
+
+const bind = (w: Widget, d: Data, state: text) -> Widget -> {
+    let value = match w.value {
+        "$lines" -> text(d.lines),
+        "$chars" -> text(d.chars),
+        "$language" -> d.language,
+        "$event" -> d.event,
+        "$density" -> text(floor(d.density * 100 + 0.5)) + "%",
+        "$widths" -> "Jump to line",
+        _ -> w.value,
+    }
+    let data = if w.value == "$widths" { d.widths } else {
+        if w.value == "$density" { [d.density] } else {
+            if w.kind == "slider" && w.data.length == 3 {
+                [w.data[0], w.data[1], number(read(state, w.id, text(w.data[2])))]
+            } else { w.data }
+        }
+    }
+    let display = if w.kind == "toggle" { read(state, w.id, value) } else { value }
+    return Widget { id: w.id, kind: w.kind, label: w.label, value: display, tone: w.tone, line: w.line, data }
+}
+
+const view = (action: text, source: text, language: text, event: text, value: text, state: text) -> View -> {
+    let cards = layout()
+    let control = cards.some(w -> w.id == event && (w.kind == "toggle" || w.kind == "slider"))
+    let other = state.split("|").filter(s -> s != "" && !s.startsWith(event + "="))
+    let next = if control { other.join("|") + "|" + event + "=" + value } else { state }
+    let lines = source.split("\n")
+    let trim = read(next, "trim", "off") == "on"
+    let widths = lines.take(128).map(s -> if trim { s.trim().length } else { s.length })
+    let density = lines.filter(s -> s.trim() != "").length / lines.length
+    let data = Data { lines: lines.length, chars: source.length, language, widths, density, event: if event == "" { "ready" } else { event } }
+    return View { title: "File flow", state: next, widgets: cards.map(w -> bind(w, data, next)) }
+}
+export { manifest, view }
+
+test "independent control values" { read("|a=on|b=40", "b", "0") == "40" }
+test "the empty file has a view" { view("explore", "", "Text", "", "", "").widgets.length == layout().length }

@@ -8,6 +8,7 @@ import java.nio.file.*;
 import java.util.*;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiClass;
 import com.intellij.psi.PsiMethod;
 import com.intellij.psi.PsiNameIdentifierOwner;
 import com.intellij.psi.PsiModifier;
@@ -160,6 +161,7 @@ public final class ImpulseKotlin {
     private final Set<Integer> movable = new TreeSet<>();
     private final Map<Path, Integer> javaFiles = new HashMap<>();
     private final Map<Site, Symbol> javaMethods = new LinkedHashMap<>();
+    private final Map<Site, Set<Site>> javaTypes = new LinkedHashMap<>();
     private final Map<KtValueArgument, KtParameter> argumentTargets = new IdentityHashMap<>();
     private final Set<KtExpression> integerArguments = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<KtClass,FirRegularClass> classes = new LinkedHashMap<>();
@@ -209,6 +211,21 @@ public final class ImpulseKotlin {
         var site = javaSite(method);
         if (site == null) return;
         reference(index, javaMethods.computeIfAbsent(site, s -> new Symbol(method, s)), usage);
+    }
+    private void classReference(int index, PsiElement target, PsiElement usage) {
+        if (!(usage instanceof KtNameReferenceExpression)) return;
+        if (target instanceof KtClass cls && cls.isTopLevel()) {
+            reference(index, cls, usage);
+        } else if (target instanceof PsiClass cls && cls.getContainingClass() == null &&
+                usage.getText().equals(cls.getName())) {
+            addJavaType(cls, new Site(index, usage.getTextOffset()));
+        }
+    }
+    private void addJavaType(PsiClass cls, Site usage) {
+        var site = javaSite(cls);
+        if (site == null) return;
+        if (++count > 200000) throw new IllegalStateException("Open a smaller Kotlin source root.");
+        javaTypes.computeIfAbsent(site, k -> new TreeSet<>()).add(usage);
     }
     private static boolean present(Symbol m) {
         return m != null && m.complete && m.declaration != null;
@@ -319,8 +336,7 @@ public final class ImpulseKotlin {
         var id = cls.getLookupTag().getClassId();
         if (!id.isLocal()) {
             var symbol = FirSymbolProviderKt.getSymbolProvider(session).getClassLikeSymbolByClassId(id);
-            if (symbol != null && psi(symbol.getSource()) instanceof KtClass owner && owner.isTopLevel())
-                reference(index, owner, user.getReferenceExpression());
+            if (symbol != null) classReference(index, psi(symbol.getSource()), user.getReferenceExpression());
         }
         var args = user.getTypeArguments();
         var types = type.getTypeArguments();
@@ -363,11 +379,10 @@ public final class ImpulseKotlin {
                     m.qualified = cls.getSymbol().getClassId().asSingleFqName().asString();
                 } else if (elem instanceof FirResolvedTypeRef type && psi(type.getSource()) instanceof KtTypeReference ref) {
                     typeUse(index, ref, type.getConeType(), 0);
-                } else if (elem instanceof FirResolvedQualifier qualifier && qualifier.getSymbol() != null &&
-                        psi(qualifier.getSymbol().getSource()) instanceof KtClass owner && owner.isTopLevel()) {
+                } else if (elem instanceof FirResolvedQualifier qualifier && qualifier.getSymbol() != null) {
                     PsiElement use = psi(qualifier.getSource());
                     if (use instanceof KtDotQualifiedExpression qualified) use = qualified.getSelectorExpression();
-                    if (use instanceof KtNameReferenceExpression) reference(index, owner, use);
+                    classReference(index, psi(qualifier.getSymbol().getSource()), use);
                 } else if (elem instanceof FirSimpleFunction fn && psi(fn.getSource()) instanceof KtNamedFunction decl) {
                     PsiElement token = decl.getNameIdentifier();
                     if (token != null && decl.getName() != null) {
@@ -422,9 +437,8 @@ public final class ImpulseKotlin {
                         javaReference(index, method, psi(ref.getSource()));
                     else if (symbol instanceof FirConstructorSymbol) {
                         if (target instanceof KtConstructor<?> ctor) target = ctor.getContainingClassOrObject();
-                        if (target instanceof KtClass owner && owner.isTopLevel()
-                                && psi(ref.getSource()) instanceof KtNameReferenceExpression use)
-                            reference(index, owner, use);
+                        if (target instanceof PsiMethod ctor && ctor.isConstructor()) target = ctor.getContainingClass();
+                        classReference(index, target, psi(ref.getSource()));
                     }
                 } else if (elem instanceof FirImport imp && psi(imp.getSource()) instanceof KtImportDirective dir
                         && !dir.isAllUnder() && dir.getImportedFqName() != null && dir.getImportedReference() != null) {
@@ -432,6 +446,15 @@ public final class ImpulseKotlin {
                     int start = dir.getImportedReference().getTextRange().getEndOffset() - name.shortName().asString().length();
                     imports.computeIfAbsent(name.asString(), k -> new ArrayList<>())
                            .add(new Import(new Site(index, start), dir.getAliasName() != null));
+                    // Include unused imports too. Resolve the fully qualified
+                    // class, even if a second module defines the same short name.
+                    if (!javaFiles.isEmpty()) {
+                        var id = org.jetbrains.kotlin.name.ClassId.topLevel(name);
+                        var cls = FirSymbolProviderKt.getSymbolProvider(session).getClassLikeSymbolByClassId(id);
+                        if (cls != null && psi(cls.getSource()) instanceof PsiClass owner &&
+                                name.asString().equals(owner.getQualifiedName()))
+                            addJavaType(owner, new Site(index, start));
+                    }
                 }
                 elem.acceptChildren(this, null);
                 return null;
@@ -575,8 +598,14 @@ public final class ImpulseKotlin {
                 foreign.add("[" + m.declaration.json(false) + "," + (m.eligible && m.complete ? 1 : 0)
                         + "," + sites + "," + (calls == null ? "null" : "[" + String.join(",", calls) + "]") + "]");
             }
+            var types = new StringJoiner(",", "[", "]");
+            for (var entry : javaTypes.entrySet()) {
+                var sites = new StringJoiner(",", "[", "]");
+                for (var site : entry.getValue()) sites.add(site.json(false));
+                types.add("[" + entry.getKey().json(false) + "," + sites + "]");
+            }
             interop = ",\"interop\":{\"version\":1,\"foreign\":" + foreign + ",\"exports\":" + exports
-                    + ",\"parents\":" + foreignParents + ",\"members\":" + members + "}";
+                    + ",\"parents\":" + foreignParents + ",\"members\":" + members + ",\"types\":" + types + "}";
         }
         String locals=",\"constants\":" + constants + ",\"hierarchy\":" + hierarchy +
                 ",\"overrides\":" + overrides + ",\"contracts\":" + contracts;

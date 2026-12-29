@@ -221,6 +221,7 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
         run(sys.executable, native / 'tests/Workbench.py', staged)
         run(sys.executable, native / 'tests/Search.py', staged)
         run(sys.executable, native / 'tests/IndexCache.py', staged)
+        run(sys.executable, native / 'tests/ServicesWorkbench.py', staged)
     package(staged, work / archive.name)
     # Swap the validated copy on the destination volume. Only this copy may
     # acquire Finder metadata. The ZIP always comes from the clean staging area.

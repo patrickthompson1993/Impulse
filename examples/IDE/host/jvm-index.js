@@ -416,6 +416,92 @@ const jvmIndex=(()=>{
     }
     return true
   }
+  // Search the indexed declarations (including unloaded cache entries), never
+  // all the source texts. Keep the best 80 as we go and yield between batches
+  // so rapidly typing a new query can discard a broad search mid-flight.
+  let symbolRanks
+  async function querySymbols(db,input,methods,path,active=()=>true){
+    if(!active())return
+    let query=input.trim().slice(0,256)
+    const suffix=query.match(/:(\d+)$/),line=suffix?Math.max(1,Math.min(10000000,+suffix[1])):0
+    if(suffix)query=query.slice(0,suffix.index).trimEnd()
+    let args=null
+    if(methods){
+      const start=query.indexOf('('),stop=query.lastIndexOf(')')
+      if(start>=0&&stop>=start){
+        args=query.slice(start+1,stop).replace(/\s+/g,'').toLowerCase()
+        query=query.slice(0,start).trimEnd()+' '+query.slice(stop+1)
+      }else if(start>=0)query=query.slice(0,start)
+    }
+    const [pattern,...terms]=query.toLowerCase().trim().split(/\s+/)
+    const qualified=pattern.replace(/[$#]/g,'.'),dot=qualified.lastIndexOf('.')
+    const owner=qualified.slice(0,Math.max(0,dot)),name=qualified.slice(dot+1)
+    const pieces=name.includes('*')?name.split('*').filter(Boolean):null
+    function spelling(word){
+      if(!name)return 0
+      const value=word.toLowerCase()
+      if(value===name)return 0
+      if(value.startsWith(name))return 1
+      if(pieces){
+        let from=0
+        for(const piece of pieces){
+          const at=value.indexOf(piece,from)
+          if(at<0)return -1
+          from=at+piece.length
+        }
+        return 2
+      }
+      if(value.length<name.length)return -1
+      if(value.includes(name))return 3
+      let i=0,initials=true
+      for(const ch of name){
+        const at=value.indexOf(ch,i)
+        if(at<0)return -1
+        if(at>0&&value[at]===word[at]&&word[at-1]!=='_')initials=false
+        i=at+ch.length
+      }
+      return initials?2:4
+    }
+    symbolRanks??=Array.from({length:5},(_,i)=>[cr('jvm.symbolRank',i,true,true),
+      cr('jvm.symbolRank',i,false,true),cr('jvm.symbolRank',i,false,false)])
+    const pkg=db.files.get(path)?.packageName,top=[]
+    const cmp=(a,b)=>a===b?0:a<b?-1:1
+    const compare=(a,b)=>a.rank-b.rank||cmp(a.d.word,b.d.word)||cmp(a.d.name,b.d.name)||
+      cmp(a.d.path,b.d.path)||a.d.start-b.d.start
+    let count=0,began=performance.now()
+    for(let i=0;i<db.symbols.length;i++){
+      if((i&255)===255&&performance.now()-began>5){
+        await new Promise(resolve=>setTimeout(resolve,0))
+        if(!active())return
+        began=performance.now()
+      }
+      const d=db.symbols[i]
+      if(methods?d.kind!=='method':!types.has(d.kind))continue
+      const quality=spelling(d.word)
+      if(quality<0)continue
+      if(owner){
+        const actual=d.name.slice(0,-d.word.length-1).replaceAll('$','.').toLowerCase()
+        if(actual!==owner&&!actual.endsWith('.'+owner))continue
+      }
+      if(args!==null&&d.params.map(p=>p.type).join(',').replace(/\s+/g,'').toLowerCase()!==args)continue
+      if(terms.length){
+        const detail=(d.path+' '+d.name+' '+d.signature).toLowerCase()
+        if(!terms.every(term=>detail.includes(term)))continue
+      }
+      count++
+      const row={d,rank:symbolRanks[quality][path===d.path?0:d.project===pkg?1:2]}
+      if(top.length===80&&compare(row,top[79])>=0)continue
+      let lo=0,hi=top.length
+      while(lo<hi){
+        const mid=(lo+hi)>>1
+        if(compare(row,top[mid])<0)hi=mid
+        else lo=mid+1
+      }
+      top.splice(lo,0,row)
+      if(top.length>80)top.pop()
+    }
+    if(active())return {items:top.map(row=>row.d),total:count,line}
+  }
   // Join javac/K2 offsets onto existing tokens. A partially matched group never
   // supplies rename edits. A changed generation invalidates the whole table.
   // Validate every tuple before touching the previous compiler index.
@@ -580,6 +666,23 @@ const jvmIndex=(()=>{
         const link=child[1].concat(parent[1]),key=link.join()
         if(!relations.has(key))(method?overrides:hierarchy).push(link)
         relations.add(key)
+      }
+      // Cross-language types use the JVM binary name in Java and the source
+      // declaration site in Kotlin. They can be navigated from either side
+      // without enabling a file rename on incomplete mixed-language evidence.
+      const types=source.interop.types===undefined?[]:source.interop.types
+      if(!Array.isArray(types)||types.length>200000)return
+      for(const group of types){
+        if(!Array.isArray(group)||group.length!==2)return
+        const [dest,sites]=group
+        if((n?!isPoint(dest,java.files):!isKey(dest))||!Array.isArray(sites)||!sites.length||sites.length>200000)return
+        const row=destination(dest)
+        if(row&&(![4,5].includes(row[0])||linked.has(row)))return
+        if(row)linked.add(row)
+        for(const site of sites){
+          if(!isPoint(site,source.files))return
+          if(row)row.push(shift(site,n))
+        }
       }
       for(const group of source.interop.foreign){
         if(!Array.isArray(group)||group.length!==4)return
@@ -1690,6 +1793,6 @@ const jvmIndex=(()=>{
     }
     return {prefix,items:[...items.values()].sort((a,b)=>a.priority-b.priority||a.label.localeCompare(b.label)).slice(0,90),signature,hover,call}
   }
-  return {language,syntax,rowTokens,index,serialize,deserialize,cacheVersion,combine,update,resolve,usages,locate,complete,bindMethods,renamePlan,
+  return {language,syntax,rowTokens,index,serialize,deserialize,cacheVersion,combine,update,querySymbols,resolve,usages,locate,complete,bindMethods,renamePlan,
     hierarchy,family,familyPlan,signatureInfo,signaturePlan,deletePlan,moveInfo,movePlan,extractionInfo,extractionPlan,localPlan,inlinePlan,inlineMethodPlan,matchesCandidate}
 })()

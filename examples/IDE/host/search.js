@@ -39,7 +39,57 @@ function navigationLabel(item,key){
   return label
 }
 function palette(opened='everywhere') {
-  const restoreSelection=commandSelection()
+  const restoreSelection=commandSelection(),space=S.space
+  const covered=new Set(),known=new Set()
+  const symbolKey=s=>s.path+'\0'+s.line+'\0'+shortName(s.name)
+  const status=small(),toggle=button('Pause',()=>{
+    if(paused){paused=false;draw(true)}
+    else{paused=true;stop();toggle.textContent='Resume';status.textContent='Index paused'}
+    q.focus()
+  },'soft')
+  const indexing=box('symbolIndex',status,toggle)
+  indexing.hidden=true
+  let pending=false,done=false,paused=false,explicit=false,request=0,timer
+  function stop(){pending=false;request++;clearTimeout(timer)}
+  function seek(enabled){
+    indexing.hidden=!enabled
+    if(!enabled){if(pending)stop();return}
+    if(done||pending||paused)return
+    const id=++request
+    const valid=()=>id===request&&space===S.space&&q.isConnected
+    pending=true
+    toggle.hidden=false;toggle.textContent='Pause'
+    status.textContent='Indexing symbols…'
+    const publish=({items:batch,total,ready,skipped,reused},complete=false)=>{
+      if(!valid())return
+      let added=false
+      for(const s of batch){
+        const key=symbolKey(s)
+        if(known.has(key))continue
+        known.add(key)
+        items.push({kind:'symbol',symbol:s,entry:{title:s.name,detail:s.path+' · '+s.line,recent:rank('symbol',-1,s.path===activePath())}})
+        added=true
+      }
+      status.textContent=(complete?ready+' indexed':ready+' / '+total)+(skipped?' · '+skipped+' skipped':'')
+      status.title=reused+' from cache. '+(skipped?'Some files exceeded limits or could not be read.':'Unopened files stay closed.')
+      if(added)draw(true)
+    }
+    timer=setTimeout(async()=>{
+      try{
+        const stats=await workspaceSymbols.scan(covered,valid,publish)
+        if(!valid())return
+        pending=false
+        if(!stats){seek(true);return}
+        done=true
+        toggle.hidden=true
+        publish(stats,true)
+      }catch(error){
+        if(!valid())return
+        pending=false;paused=true;toggle.textContent='Retry'
+        status.textContent='Index interrupted';status.title=errorText(error)
+      }
+    },live==='symbol'?0:90)
+  }
   const modes=['everywhere','quick','symbol','actions','bookmarks']
   const tabs=box('scopeTabs')
   const q=field('Search everywhere')
@@ -75,8 +125,13 @@ function palette(opened='everywhere') {
         add('bookmarks',d.line(line-1).trim()||'(blank)',path+':'+line,0,'bookmark',()=>navigate({path,line}))
       }
     }else if(kind==='symbol'){
+      if(pluginLanguages.get(activePath()))covered.add(activePath())
       for(const s of pluginLanguages.definitions(current()))add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,true),symbolGlyph(s),()=>navigate(s))
-      for(const s of S.symbols)add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,s.path===activePath()),symbolGlyph(s),()=>navigate(s))
+      for(const s of S.symbols){
+        if(isJvm(s.path))covered.add(s.path)
+        else known.add(symbolKey(s))
+        add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,s.path===activePath()),symbolGlyph(s),()=>navigate(s))
+      }
     }else if(kind==='actions'){
       for(const c of commandList)add('actions',c.title,c.group+' · '+c.id,rank('actions',S.commands.indexOf(c.id)),c.icon,()=>dispatch(c.id),keys(commandKey(c)))
     }
@@ -87,10 +142,11 @@ function palette(opened='everywhere') {
     if(!item)return
     closeDialog()
     if(item.kind==='actions')restoreSelection()
-    Promise.resolve(item.kind==='quick'?(loc?navigate({path:item.path,...loc}):openDoc(item.path)):item.run(loc)).catch(fault)
+    Promise.resolve(item.kind==='quick'?(loc?navigate({path:item.path,...loc}):openDoc(item.path)):item.symbol?workspaceSymbols.open(item.symbol,space):item.run(loc)).catch(fault)
   }
   let revealRow
-  const select=(n,reveal=true)=>{
+  const select=(n,reveal=true,manual=true)=>{
+    if(manual)explicit=true
     results.querySelector('[aria-selected="true"]')?.setAttribute('aria-selected','false')
     selected=n
     if(!list[n]){q.removeAttribute('aria-activedescendant');hint.textContent='No matches';return}
@@ -108,7 +164,9 @@ function palette(opened='everywhere') {
     draw();q.focus()
   }
   for(const mode of modes)tabs.append(button(cr('navigator.scope',mode,'').title,()=>change(mode),'scopeTab'))
-  function draw(){
+  function draw(refreshed=false){
+    if(refreshed!==true)explicit=false
+    const chosen=explicit&&list[selected]
     const scope=cr('navigator.scope',opened,q.value)
     live=scope.kind;q.placeholder=scope.hint
     for(let i=0;i<modes.length;i++)tabs.children[i].classList.toggle('selected',modes[i]===live)
@@ -119,6 +177,7 @@ function palette(opened='everywhere') {
     const eligible=new Set(modes.filter(k=>cr('navigator.include',line?'quick':live,k)))
     for(const kind of eligible)prepare(kind)
     const key=term.toLowerCase(),words=key.split(/\s+/).filter(Boolean)
+    seek(!line&&cr('navigator.scan',live,key.length))
     const matches=[]
     for(const item of items){
       if(!eligible.has(item.kind))continue
@@ -139,13 +198,13 @@ function palette(opened='everywhere') {
       matches.push(item)
     }
     list=matches.sort((a,b)=>b.score-a.score)
-    selected=0
+    selected=chosen?Math.max(0,list.indexOf(chosen)):0
     results.disconnectRows?.();results.disconnectRows=null
     results.onscroll=null;results.onkeydown=null
     results.classList.remove('virtualList')
     results.replaceChildren();results.scrollTop=0
     revealRow=rowsIn(results,list,(it,i)=>{
-      const b=button('',()=>launch(i),'match',it.kind==='quick'?fileGlyph(it.path):it.glyph)
+      const b=button('',()=>launch(i),'match',it.kind==='quick'?fileGlyph(it.path):it.symbol?symbolGlyph(it.symbol):it.glyph)
       b.setAttribute('role','option');b.id='choice'+i;b.tabIndex=-1
       b.setAttribute('aria-selected',String(i===selected))
       b.setAttribute('aria-setsize',String(list.length))
@@ -157,7 +216,7 @@ function palette(opened='everywhere') {
     },'Search results',null,34)
     results.setAttribute('role','listbox')
     if(!list.length)results.append(blank('No matches',scope.kind==='bookmarks'?'Toggle a bookmark on a line to find it here.':'Try a shorter search.'))
-    select(0)
+    select(selected,true,false)
   }
   q.oninput=draw
   q.onkeydown=e=>{
@@ -173,8 +232,8 @@ function palette(opened='everywhere') {
     if(e.key==='Tab'){e.preventDefault();change(modes[cr('navigator.move',modes.indexOf(live),e.shiftKey?-1:1,modes.length).index])}
   }
   modal('Search everywhere',box('palette',tabs,box('lookup',icon('search'),q),results),
-    box('modalFoot',hint,grow(),small('↑ ↓  Select    ↵  Open    Tab  Switch    >  Actions    @  Symbols')),'paletteModal')
-  finishDialog=()=>results.disconnectRows?.()
+    box('modalFoot',hint,indexing,grow(),small('↑ ↓  Select    ↵  Open    Tab  Switch    @  Symbols')),'paletteModal')
+  finishDialog=()=>{stop();results.disconnectRows?.()}
   draw();q.focus()
 }
 
@@ -363,7 +422,9 @@ function invalidateFileSearch(space,paths=null,direct=false){
   if(state?.space!==space)return
   state.ticket++;state.engine.stop()
   textCache.invalidate(state)
+  state.symbolRevision=(state.symbolRevision||0)+1
   if(!paths){
+    state.symbols=null
     state.recent.clear();state.characters=0;state.cache=new WeakMap()
     state.grams.clear();state.gramBytes=0;textCache.reset(state)
   }else{
@@ -376,7 +437,7 @@ function invalidateFileSearch(space,paths=null,direct=false){
         part=dirname(part).slice(0,-1)
       }
       if(!affected)continue
-      if(doc){state.cache?.delete(doc);forgetTextIndex(state,doc)}
+      if(doc){state.symbols?.delete(doc);state.cache?.delete(doc);forgetTextIndex(state,doc)}
       const item=state.recent.get(path)
       if(item){state.characters-=item.source.length;state.recent.delete(path)}
     }

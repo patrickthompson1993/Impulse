@@ -161,6 +161,8 @@ extension IDEApplication {
         let navigate = group("Navigate")
         command(navigate, "Find Action…", "actions", "p", [.command, .shift])
         command(navigate, "Go to File…", "quick", "p")
+        command(navigate, "Go to JVM Class…", "jvmClasses", "")
+        command(navigate, "Go to JVM Method…", "jvmMethods", "")
         command(navigate, "Go to Symbol…", "symbol", "o", [.command, .option])
 
         command(navigate, "Recent Files…", "recents", "e")
@@ -197,6 +199,9 @@ extension IDEApplication {
 
         project.addItem(.separator())
         command(project, "JVM Tools and Tasks", "jvm", "j", [.command, .option])
+        command(project, "Pause JVM Program", "jvmPause", "")
+        command(project, "Evaluate Expression…", "jvmEvaluate", "")
+        command(project, "Attach to Local JVM…", "jvmAttach", "")
         command(project, "Sync JVM Project", "jvmSync", "")
         command(project, "Toggle Live JVM Analysis", "jvmAnalyze", "")
         command(project, "Optimize Imports", "jvmImports", "")
@@ -227,6 +232,7 @@ extension IDEApplication {
         command(tools, "Database Explorer and SQL Console…", "database", "")
         tools.addItem(.separator())
         command(tools, "Manage Cradle Plugins…", "plugins", "")
+        command(tools, "Visual Plugin Studio…", "visualStudio", "")
         command(tools, "New Cradle Plugin…", "newPlugin", "")
         command(tools, "Test Plugin from Editor", "tryPlugin", "")
         command(tools, "Inspect Code…", "inspectProject", "")

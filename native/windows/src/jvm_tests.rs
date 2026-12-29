@@ -181,6 +181,10 @@ fn java_input_debug_breakpoint_and_cancel() {
     let pause = host.wait("paused");
     assert_eq!(pause["frames"][0]["line"], 4, "{pause}");
     assert!(pause.to_string().contains("21"));
+    host.send(json!({"id":"debug","command":"evaluate","pause":pause["pause"],"request":4,"frame":0,"expressions":["value * 2","value = 7"]}));
+    let evaluated = host.wait("evaluated");
+    assert_eq!(evaluated["results"][0]["value"], "42", "{evaluated}");
+    assert!(evaluated["results"][1]["error"].is_string());
     host.send(json!({"id":"debug","command":"runToCursor","line":5,"path":"a folder/Main.java"}));
     let second = host.wait("paused");
     assert_eq!(second["frames"][0]["line"], 5);
@@ -482,4 +486,180 @@ fn flight_recording_real_samples_and_time_limit() {
     assert!(report["allocationEvents"].as_u64().unwrap() > 0);
     assert!(!report.to_string().contains("not-for-the-report"));
     assert!(report.to_string().contains("Main"));
+}
+
+#[test]
+fn bounded_debugger_protocol() {
+    let point = json!({"path":"Test.java","line":42,"condition":"i > 0","logMessage":"{i}\tµ","hitCount":3});
+    assert_eq!(
+        points(&json!({"points":[point]})).unwrap(),
+        format!(
+            "breakpoints2\t{}\t42\t{}\t{}\t3\n",
+            B64.encode("Test.java"),
+            B64.encode("i > 0"),
+            B64.encode("{i}\tµ")
+        )
+    );
+    for invalid in [json!(1.1), json!(-1), json!(1000000001)] {
+        let mut bad = point.clone();
+        bad["hitCount"] = invalid;
+        assert!(points(&json!({"points":[bad]})).is_err());
+    }
+    let evaluate = json!({"request":4,"pause":7,"frame":0,"expressions":["i + 1","µ\n"]});
+    assert_eq!(
+        evaluate_message(&evaluate).unwrap(),
+        format!(
+            "evaluate\t4\t7\t0\t{}\t{}\n",
+            B64.encode("i + 1"),
+            B64.encode("µ\n")
+        )
+    );
+    for (field, value) in [
+        ("request", json!(0)),
+        ("pause", json!(-1)),
+        ("frame", json!(48)),
+        ("expressions", json!([])),
+        ("expressions", json!([" "])),
+        ("expressions", json!(["a".repeat(2049)])),
+        ("expressions", json!(vec!["x"; 33])),
+    ] {
+        let mut bad = evaluate.clone();
+        bad[field] = value;
+        assert!(evaluate_message(&bad).is_err());
+    }
+}
+
+#[test]
+fn verify_attach_and_pause_arguments() {
+    assert!(thread_message(&json!({"pause":0,"thread":0})).is_err());
+    assert!(thread_message(&json!({"pause":34,"thread":128})).is_err());
+    assert_eq!(
+        thread_message(&json!({"pause":34,"thread":3})).unwrap(),
+        "thread\t34\t3\n"
+    );
+    assert!(exception_mode(&json!({"mode":"all\nstop"}), "mode").is_err());
+    let mut host = host();
+    let mut a = project("javac", "debug", json!({"Main.java":MAIN}));
+    a["attachPort"] = json!(5005);
+    assert!(host.app.handle("jvmStart", a, None, |_| panic!()).is_err());
+    let folder = host._home.0.join("workspace");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("Main.java"), MAIN).unwrap();
+    let ws = Workspace::open(&folder, false, &host.app.data).unwrap();
+    for port in [
+        json!(0),
+        json!(65536),
+        json!("host:5005"),
+        json!(-1),
+        json!(true),
+    ] {
+        let a = json!({"root":ws.root(),"action":"debug","engine":"javac","paths":["Main.java"],"id":"safe","attachPort":port});
+        assert!(host
+            .app
+            .handle("jvmStart", a, Some(&ws), |_| panic!())
+            .unwrap_err()
+            .contains("port"));
+    }
+}
+
+#[test]
+#[ignore = "requires a JDK 21"]
+fn attach_to_local_jvm_and_detach_without_terminating() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        process::{Child, Stdio},
+        time::Instant,
+    };
+    struct Target(Child);
+    impl Drop for Target {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut host = host();
+    let folder = host._home.0.join("independent program");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("Main.java"), MAIN).unwrap();
+    let ws = Workspace::open(&folder, false, &host.app.data).unwrap();
+    assert!(host
+        .app
+        .tools
+        .command("javac")
+        .unwrap()
+        .args(["-g", "Main.java"])
+        .current_dir(&folder)
+        .status()
+        .unwrap()
+        .success());
+    let mut target = Target(
+        host.app
+            .tools
+            .command("java")
+            .unwrap()
+            .args([
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0",
+                "-cp",
+                ".",
+                "Main",
+            ])
+            .current_dir(&folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = BufReader::new(target.0.stdout.take().unwrap());
+    let mut log = String::new();
+    out.read_line(&mut log).unwrap();
+    let port = log
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let a = json!({"root":ws.root(),"action":"debug","id":"external","engine":"javac","paths":["Main.java"],"points":[{"path":"Main.java","line":4}],"attachPort":port,"exceptions":"off"});
+    assert!(host
+        .app
+        .handle("jvmStart", a.clone(), Some(&ws), |_| false)
+        .is_err());
+    host.app.handle("jvmStart", a, Some(&ws), |_| true).unwrap();
+    host.wait("attached");
+    let pause = host.wait("paused");
+    assert_eq!(pause["frames"][0]["line"], 4, "{pause}");
+    assert!(host
+        .app
+        .handle(
+            "jvmCommand",
+            json!({"id":"external","command":"input","text":"unwanted"}),
+            None,
+            |_| false
+        )
+        .is_err());
+    host.send(json!({"id":"external","command":"exceptions","mode":"uncaught"}));
+    host.send(json!({"id":"external","command":"thread","pause":pause["pause"],"thread":pause["threadIndex"]}));
+    let other = host.wait("paused");
+    assert_eq!(other["thread"], pause["thread"]);
+    host.send(json!({"id":"external","command":"stop"}));
+    host.finish(130);
+    target
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"survived\n")
+        .unwrap();
+    let start = Instant::now();
+    while target.0.try_wait().unwrap().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Target still suspended"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    out.read_to_string(&mut log).unwrap();
+    assert!(
+        log.contains("Score: 42") && log.contains("survived"),
+        "{log}"
+    );
 }

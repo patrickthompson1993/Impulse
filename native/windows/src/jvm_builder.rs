@@ -234,6 +234,21 @@ impl Job {
     }
     pub(super) fn build(&mut self) -> ResultOf<i32> {
         let scratch = Scratch::create(&self.data)?;
+        if self.control.attaching {
+            let probe = scratch.0.join("ImpulseProbe.java");
+            create(&probe, include_bytes!("../../ide/ImpulseProbe.java"))?;
+            let mut cmd = self.tools.command("java")?;
+            cmd.args(["--add-modules", "jdk.jdi"])
+                .arg(probe)
+                .arg("--attach")
+                .arg(
+                    self.a["attachPort"]
+                        .as_u64()
+                        .ok_or("Missing port.")?
+                        .to_string(),
+                );
+            return self.run(&mut cmd, &scratch.0, Mode::Debug);
+        }
         let mut inputs = self.prepare(&scratch.0)?;
         let action = field(&self.a, "action")?.to_owned();
         if action != "verify" {

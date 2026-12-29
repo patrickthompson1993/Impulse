@@ -254,6 +254,8 @@ fn private_job(data: PathBuf, id: &str) -> Job {
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
             debug: false,
+            attaching: false,
+            exception_mode: Mutex::new(String::new()),
             input: Mutex::new(None),
             points: Mutex::new(String::new()),
             notify: Arc::new(|_| true),

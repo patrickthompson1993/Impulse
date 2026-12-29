@@ -110,6 +110,13 @@ const relationLabel = (method: bool, parents: bool, concrete: bool) -> text ->
         if parents { "Supertypes" } else { if concrete { "Concrete types" } else { "Subtypes" } }
     }
 
+// An exact spelling in any module should outrank a prefix in the open file.
+// Prefer the current file, then the package, when spellings match equally.
+const symbolRank = (spelling: number, currentFile: bool, samePackage: bool) -> number -> {
+    const context = if currentFile { 0 } else { if samePackage { 1 } else { 2 } }
+    return spelling * 3 + context
+}
+
 // A project-wide search cannot prove what external clients use. Keep
 // automatic deletion inside the private scope audited by the compiler.
 const deletionMode = (eligible: bool, hidden: bool, references: number) -> text -> {
@@ -181,6 +188,24 @@ const inlineMethodMode = (eligible: bool, calls: number, pure: bool, bounded: bo
 const inlineInput = (kotlin: bool, input: text) -> text ->
     if kotlin { "(" + input + ")" } else { "((int) " + input + ")" }
 
+// Reserve one expression for the ad hoc evaluator alongside pinned watches.
+const watchProblem = (bytes: number, pinned: number, adding: bool) -> text ->
+    if bytes < 1 { "Enter a read-only expression." }
+    else { if bytes >= 2048 { "Shorten the expression to less than 2 KB." }
+    else { if adding && pinned >= 31 { "Remove a watch before pinning another. The limit is 31." } else { "" } } }
+
+// An outstanding request can finish after a frame switch or a step.
+const acceptsEvaluation = (pause: number, frame: number, request: number,
+    receivedPause: number, receivedFrame: number, receivedRequest: number) -> bool ->
+    pause > 0 && request > 0 && pause == receivedPause && frame == receivedFrame && request == receivedRequest
+
+// Old run configurations predate exception filters. Retain their behavior.
+const exceptionMode = (choice: text) -> text ->
+    if choice == "off" || choice == "all" || choice == "caught" { choice } else { "uncaught" }
+
+const followsSource = (sameRevision: bool, attached: bool, unsaved: bool) -> bool ->
+    sameRevision && !(attached && unsaved)
+
 const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
     !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
@@ -200,8 +225,28 @@ const newFile = (language: text, name: text) -> text -> {
 }
 
 export { dialect, syntax, snippets, plan, mavenPlan, validTask, newFile, Origin, frameSource, canBuildPartial, renameMode,
-    canNameArguments, signatureMode, parameterTypes, parameterText, deletionMode, moveMode, familyMode, relationLabel,
-    extractionType, extractionPrefix, extractionBody, localBinding, inlineLiteral, inlineMethodMode, inlineInput }
+    canNameArguments, signatureMode, parameterTypes, parameterText, deletionMode, moveMode, familyMode, relationLabel, symbolRank,
+    extractionType, extractionPrefix, extractionBody, localBinding, inlineLiteral, inlineMethodMode, inlineInput,
+    watchProblem, acceptsEvaluation, exceptionMode, followsSource }
+
+test "Class and method lookup ranks exact matches across project boundaries" {
+    return symbolRank(0, false, false) < symbolRank(1, true, true) &&
+        symbolRank(1, true, true) < symbolRank(1, false, true) &&
+        symbolRank(1, false, true) < symbolRank(1, false, false)
+}
+
+test "An attached JVM runs saved sources with an explicit exception filter" {
+    return exceptionMode("") == "uncaught" && exceptionMode("broken") == "uncaught" &&
+        exceptionMode("caught") == "caught" && exceptionMode("all") == "all" && exceptionMode("off") == "off" &&
+        followsSource(true, true, false) && !followsSource(true, true, true) && !followsSource(false, false, false)
+}
+
+test "Debug values belong to one pause, frame and expression request" {
+    return acceptsEvaluation(7, 3, 11, 7, 3, 11) && !acceptsEvaluation(7, 3, 11, 6, 3, 11) &&
+        !acceptsEvaluation(7, 3, 11, 7, 2, 11) && !acceptsEvaluation(7, 3, 11, 7, 3, 10) &&
+        watchProblem(2047, 31, false) == "" && watchProblem(2048, 0, false) != "" &&
+        watchProblem(1, 31, true) != "" && watchProblem(1, 30, true) == ""
+}
 
 test "Inlining needs a resolved private integer helper and harmless inputs" {
     return inlineMethodMode(true, 2, true, true) == "verify" && inlineMethodMode(false, 3, true, true) == "unsupported" &&

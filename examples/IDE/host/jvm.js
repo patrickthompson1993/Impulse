@@ -20,27 +20,29 @@ const jvm=(()=>{
   function refreshListing(){listingChanged=true}
   const symbols=path=>db.files.get(path)?.symbols||[]
   let inline=new Map(),previous=new Map()
+  const followsSource=path=>!!job&&cr('jvm.followsSource',job.generation===S.generation,!!job.spec.attachPort,!!S.space.docs.get(path)?.dirty)
   function selectFrame(index){
     const f=paused?.frames[index]
     if(!f)return
     paused.selected=index
+    paused.once='';paused.drawValues=null;evaluateFrame()
     inline=new Map()
-    if(job.generation!==S.generation||!f.path||f.line<1){S.currentLine=null;return}
+    if(!f.path||f.line<1||!followsSource(f.path)){S.currentLine=null;return}
     S.currentLine={path:f.path,line:f.line}
     const shown=(f.locals||[]).filter(v=>!v.name.includes('$')&&v.name!=='this').slice(0,4)
     const samples=shown.map(v=>{
-      const key=f.method+':'+v.name,prior=previous.get(key)
+      const key=(paused.thread||'')+':'+f.method+':'+v.name,prior=previous.get(key)
       previous.set(key,v.value)
       return {site:{role:'value'},label:v.name+' = '+v.value,prior,changed:prior!==undefined&&prior!==v.value}
     })
     if(samples.length)inline.set(f.path,new Map([[f.line,samples]]))
   }
-  const annotations=path=>paused&&job.generation===S.generation?inline.get(path):undefined
+  const annotations=path=>paused&&followsSource(path)?inline.get(path):undefined
   const debugCommands=['runToCursor','stepOver','stepOut','stepInto','stepBack','stop']
   const commands=['run','check','test','configure','debug','build','rename','changeSignature','format','liveValues','types','arrows','extractVariable','inlineConstant','extractFunction','eval',...debugCommands]
   const editing=['rename','changeSignature','jvmSafeDelete','jvmMove','jvmInline','extractFunction','extractVariable','inlineConstant']
   const browsing=['jvmHierarchy','jvmImplementations']
-  const handles=id=>['jvmAnalyze','jvmImports','jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace','jvmCache','jvmSafeDelete','jvmMove','jvmInline',...browsing].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
+  const handles=id=>['jvmClasses','jvmMethods','jvmAttach','jvmPause','jvmEvaluate','jvmAnalyze','jvmImports','jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace','jvmCache','jvmSafeDelete','jvmMove','jvmInline',...browsing].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
   const partial=()=>!!(skipped||S.space?.truncated)
   const status=()=>job?'Running…':partial()?'Partial index':verified===S.generation?'Compiled':'Indexed'
   const location=d=>({path:d.path,start:d.start,end:d.start+d.word.length,line:d.line})
@@ -678,6 +680,105 @@ const jvm=(()=>{
     for(const s of sites.slice(0,50))list.append(button(s.path+' · '+s.line,()=>{closeDialog();return navigate(s)},'choice','link'))
     modal(target.name,list)
   }
+  async function symbolPicker(methods){
+    if(isJvm(activePath())){
+      if(!await ensureCurrent())return
+    }else if(indexedSpace!==S.space||listingChanged||dirtySources.size||directorySize!==S.space.docs.size){
+      return notify('Open a Java or Kotlin source, Gradle file or pom.xml to index this project.')
+    }
+    const path=activePath(),generation=S.generation,index=db,space=S.space,checkpoint=version
+    const input=field(methods?'Find JVM method':'Find JVM class','',methods?
+      'Name, initials or Class#method(int, String)':'Name, initials or package.Outer.Inner')
+    const list=box('jvmHierarchyList jvmSymbolList stack'),caption=small(''),preview=el('code','jvmSymbolPreview')
+    const hint=small('↑ ↓ Select   ·   Enter Open   ·   Add a path after a space or :line to jump to a line')
+    input.maxLength=256
+    input.setAttribute('role','combobox')
+    input.setAttribute('aria-expanded','true')
+    input.setAttribute('aria-autocomplete','list')
+    input.setAttribute('aria-controls',list.id='jvmSymbolResults')
+    list.setAttribute('role','listbox')
+    list.setAttribute('aria-label',methods?'Matching JVM methods':'Matching JVM classes')
+    caption.setAttribute('role','status')
+    let ticket=0,selected=0,items=[],line=0,busy=false,openFirst=false,opening=false
+    const visible=()=>dialog.open&&input.isConnected
+    const fresh=()=>index===db&&space===S.space&&generation===S.generation&&path===activePath()
+    const currentIndex=()=>fresh()&&checkpoint===version
+    const stale=()=>{closeDialog();notify('The project changed. Reopen the search for current locations.')}
+    function select(i){
+      if(!items.length)return
+      const mark=(index,value)=>{
+        const option=list.children[index]
+        if(!option)return
+        option.classList.toggle('selected',value)
+        option.setAttribute('aria-selected',String(value))
+      }
+      mark(selected,false)
+      selected=(i+items.length)%items.length
+      mark(selected,true)
+      const option=list.children[selected]
+      input.setAttribute('aria-activedescendant',option.id)
+      option.scrollIntoView({block:'nearest'})
+      preview.textContent=items[selected].signature||items[selected].name
+    }
+    async function jump(d){
+      if(!visible()||opening)return
+      if(!currentIndex()||!db.slots.has(d))return stale()
+      opening=true;input.readOnly=true
+      try{
+        await ensureSources([d.path])
+        if(!visible())return
+        // Hydration replaces cached declarations. Validate the live signature
+        // location before navigating, even if the timestamp looked unchanged.
+        const doc=space.docs.get(d.path)
+        if(!fresh()||doc?.source.slice(d.start,d.start+d.word.length)!==d.word||
+          !symbols(d.path).some(s=>s.start===d.start&&s.name===d.name&&s.word===d.word&&s.kind===d.kind))return stale()
+        closeDialog()
+        return navigate(line?{path:d.path,line}:location(d))
+      }finally{
+        opening=false;input.readOnly=false
+      }
+    }
+    async function search(){
+      const request=++ticket
+      busy=true;openFirst=false
+      items=[];list.replaceChildren();preview.textContent=''
+      input.removeAttribute('aria-activedescendant')
+      caption.textContent='Searching indexed declarations…'
+      const active=()=>request===ticket&&visible()
+      const result=await jvmIndex.querySymbols(index,input.value,methods,path,()=>active()&&currentIndex())
+      if(!active())return
+      if(!result)return stale()
+      busy=false;items=result.items;line=result.line
+      const {total}=result
+      caption.textContent=(partial()?'Partial index · ':'')+(total>80?'First 80 of '+total:total?total+' match'+(total===1?'':'es'):'No matching declarations')+
+        (line?' · go to line '+line:'')
+      const rows=document.createDocumentFragment()
+      for(const [i,d] of items.entries()){
+        const name=d.name.replaceAll('$','.')+(methods?'('+d.params.map(p=>p.type).join(', ')+')':'')
+        const entry=button(name,()=>jump(d),'choice',methods?'function':'box')
+        entry.append(small(d.path+':'+d.line))
+        entry.tabIndex=-1;entry.id='jvmSymbol'+i
+        entry.setAttribute('role','option');entry.setAttribute('aria-selected','false')
+        entry.title=d.signature||d.name
+        rows.append(entry)
+      }
+      list.append(rows)
+      select(0)
+      if(openFirst)list.firstElementChild?.click()
+    }
+    input.oninput=()=>search().catch(fault)
+    input.onkeydown=e=>{
+      if(e.isComposing||!['ArrowDown','ArrowUp','Enter','PageDown','PageUp'].includes(e.key))return
+      e.preventDefault();e.stopPropagation()
+      if(e.key==='Enter'){
+        if(busy)openFirst=true
+        else list.children[selected]?.click()
+      }else select(selected+(e.key.endsWith('Down')?1:-1)*(e.key.startsWith('Page')?8:1))
+    }
+    modal(methods?'Go to JVM method':'Go to JVM class',box('modalBody stack',input,caption,list,preview,hint),null,'jvmHierarchy jvmSymbols')
+    input.focus()
+    return search()
+  }
   function hierarchyEditor(binding,concrete,table){
     const {parents,children,members,method}=jvmIndex.hierarchy(binding,concrete)
     const {target,compiler}=binding,owner=binding.contract?.owner
@@ -977,6 +1078,10 @@ const jvm=(()=>{
     },'choice','box'))
     modal('JVM toolchains',view)
   }
+  const exceptionMode=spec=>cr('jvm.exceptionMode',String(spec.exceptions||''))
+  const exceptionPicker=(spec,change=()=>{})=>dropdown('Pause on exceptions',[
+    ['uncaught','Uncaught'],['caught','Caught'],['all','Caught and uncaught'],['off','None']
+  ],exceptionMode(spec),change)
   function configure(profile=null,task=''){
     // A button event is never a saved profile.
     if(profile&&typeof profile.target!=='string')profile=null
@@ -996,6 +1101,7 @@ const jvm=(()=>{
     const args=field('Program arguments',JSON.stringify(prefs.args||[]),'["12.5"]')
     const defaultTask=field('Run task',task||prefs.runTask||'run',':app:run')
     const filter=field('Test filter',prefs.filter||'','com.example.ModelTest')
+    const exceptions=exceptionPicker(prefs)
     const offline=field('Offline','','','checkbox');offline.checked=!!prefs.offline
     const wrapper=field('Project wrapper','','','checkbox');wrapper.checked=prefs.wrapper!==false
     const read=()=>{
@@ -1010,7 +1116,7 @@ const jvm=(()=>{
         throw Error('Enter a test name or pattern, such as relay.*.')
       if(engine.value==='maven'&&testFilter&&!/^[\p{L}\p{N}_$*][\p{L}\p{N}_$.*?#,+-]*$/u.test(testFilter))
         throw Error('Use a Surefire pattern such as AppTest or AppTest#greets.')
-      return {target:choice.value,args:values,engine:engine.value,runTask,filter:testFilter,offline:offline.checked,wrapper:wrapper.checked}
+      return {target:choice.value,args:values,engine:engine.value,runTask,filter:testFilter,offline:offline.checked,wrapper:wrapper.checked,exceptions:exceptions.value}
     }
     const profiles=profileControls(profile,read,saved=>configure(saved))
     const group=(title,input)=>el('label','stack',title,input)
@@ -1021,7 +1127,7 @@ const jvm=(()=>{
       el('label','row',offline,'Offline'),el('label','row',wrapper,'Prefer project wrapper'))
     const problem=span('danger'),description=small('')
     problem.setAttribute('role','alert')
-    const form=box('modalBody stack jvmForm',profiles,group('Build system',engine),direct,settings,description,problem)
+    const form=box('modalBody stack jvmForm',profiles,box('jvmFormGroup',group('Build system',engine),group('Pause on exceptions',exceptions)),direct,settings,description,problem)
     const update=()=>{
       if(settings)settings.hidden=engine.value==='direct'
       if(entry)entry.hidden=engine.value==='gradle'
@@ -1051,6 +1157,7 @@ const jvm=(()=>{
   function plan(action,target,task){
     const spec=maven()?cr('jvm.mavenPlan',action):cr('jvm.plan',action,gradle(),db.kotlin)
     const points=breakpoints().filter(p=>isJvm(p.path)&&p.enabled)
+    if(action==='debug')spec.exceptions=exceptionMode(config)
     if(spec.engine==='gradle'&&task)spec.task=task
     else if(spec.engine==='gradle'&&['run','debug'].includes(action)&&config.runTask)spec.task=config.runTask
     if(spec.engine==='maven'&&task){spec.task=task;spec.label='Maven · '+task}
@@ -1087,6 +1194,14 @@ const jvm=(()=>{
   }
 
   async function action(id,name){
+    if(id==='jvmClasses'||id==='jvmMethods')return symbolPicker(id==='jvmMethods')
+    if(id==='jvmAttach')return attach()
+    if(id==='jvmPause'){
+      if(!job?.debug)return notify('Start debugging a JVM program or attach to a local JVM first.')
+      if(paused)return showPanel('bottom','debug',true)
+      return command('pause')
+    }
+    if(id==='jvmEvaluate'||id==='eval'&&job?.debug)return showEvaluation()
     if(id==='jvmCache')return cacheSettings()
     if(id==='jvmAnalyze')return toggleAnalysis()
     if(id==='jvmImports')return optimizeImports()
@@ -1104,7 +1219,7 @@ const jvm=(()=>{
       if(id==='runToCursor'){
         const path=activePath(),doc=current(),session=job
         if(!doc||!/\.(java|kt)$/.test(path)||!db.files.has(path))return notify('Choose a Java or Kotlin source line.')
-        if(session.generation!==S.generation)return notify('Restart debugging before running to a changed line.')
+        if(!followsSource(path))return notify('Restart debugging before running to a changed line.')
         session.cursorPending=true
         try{await command(id,{path,line:doc.row(S.active.range().start)+1})}
         catch(error){session.cursorPending=false;throw error}
@@ -1138,6 +1253,47 @@ const jvm=(()=>{
     if(!await ensureCurrent())return
     if(!gradle())throw Error('Select Gradle in the JVM run configuration to start Spring Boot.')
     return launch(action,task,0,null,null,springProfile)
+  }
+  async function attach(){
+    if(job)throw Error('Stop the current JVM process before attaching.')
+    if(!supportsHost('jvm')||!root()||!isJvm(activePath()))
+      return notify('Open a local JVM source folder in the desktop IDE to attach.')
+    if(!await ensureCurrent())return
+    const port=field('Local JDWP port','5005','5005')
+    const exceptions=exceptionPicker(config)
+    const flag=code(''),issue=span('danger',''),space=S.space,path=activePath()
+    port.inputMode='numeric'
+    function change(){
+      const value=port.value.trim(),valid=/^\d{1,5}$/.test(value)&&Number(value)>0&&Number(value)<=65535
+      issue.textContent=valid?'':'Choose a port from 1 to 65535.'
+      flag.textContent=valid?'-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:'+Number(value):''
+      return valid
+    }
+    const ok=button('Attach',async()=>{
+      if(!change()){port.focus();return}
+      if(space!==S.space||path!==activePath()||job){closeDialog();throw Error('The active project changed. Open Attach again.')}
+      const attachPort=Number(port.value),id=crypto.randomUUID()
+      const spec={id,action:'debug',engine:'javac',root:root(),paths:[path],attachPort,exceptions:exceptions.value,points:breakpoints().filter(p=>isJvm(p.path)&&p.enabled)}
+      closeDialog()
+      job=last={id,spec,debug:true,text:'',started:performance.now(),generation:S.generation,title:'Local JVM · 127.0.0.1:'+attachPort}
+      previous.clear();inline.clear();paused=null;S.currentLine=null
+      showPanel('bottom','debug',true);renderBar();statusBar()
+      try{await host.request('jvmStart',spec)}
+      catch(error){
+        if(job?.id===id){last.text=errorText(error);last.code=1;job=null;refresh()}
+        throw error
+      }
+    },'primary','bug')
+    port.oninput=change
+    port.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();ok.click()}}
+    change()
+    const body=box('modalBody stack',small('Choose a JVM you started on this computer. Open the exact source revision that it runs.'),
+      el('label','field','127.0.0.1 · JDWP port',port),issue,el('label','field','Pause on exceptions',exceptions),
+      small('To pause your app at startup, add this JVM option before its main class. Set a breakpoint here, then attach.'),
+      row(flag,ib('Copy JVM option','copy',()=>flag.textContent&&copyText(flag.textContent))),
+      small('Attaching skips the build. The target keeps its own input and output. Detach resumes it and leaves it running.'))
+    modal('Attach to local JVM',body,box('modalFoot',button('Cancel',closeDialog,'secondary'),ok))
+    port.focus();port.select()
   }
   async function launch(action,task,profileSeconds=0,afterSync=null,selection=null,springProfile=''){
     if(job)throw Error('Stop the current JVM process before starting another.')
@@ -1368,6 +1524,8 @@ const jvm=(()=>{
       drawText();return
     }
     if(e.event==='ready'){job.ready=true;renderDock(true);return}
+    if(e.event==='attached'&&job.spec.attachPort){job.attached=true;renderDock(true);return}
+    if(e.event==='evaluated'){evaluationResult(e);return}
     if(e.event==='cursorRejected'){
       job.cursorPending=false;notify(e.message);return
     }
@@ -1375,8 +1533,9 @@ const jvm=(()=>{
       job.cursorPending=false;paused=null;S.currentLine=null;refresh();return
     }
     if(e.event==='paused'){
-      job.cursorPending=false;paused=e
+      job.cursorPending=false;paused=e;S.currentLine=null
       for(const frame of e.frames)frame.path=sourcePath(frame.path)
+      if(e.handler)e.handler.path=sourcePath(e.handler.path)
       selectFrame(Math.max(0,e.frames.findIndex(f=>f.path&&f.line>0)))
       if(S.currentLine){
         navigate(S.currentLine).then(()=>{if(paused===e)showPanel('bottom','debug',true)}).catch(fault)
@@ -1392,6 +1551,10 @@ const jvm=(()=>{
       const done=job
       job=null;paused=null;S.currentLine=null;done.code=e.code;done.ms=performance.now()-done.started
       if(e.message)done.text+='\n'+e.message+'\n'
+      if(done.spec.attachPort){
+        pushOutput(done.title,done.text.trim()||'Local debugger closed.',e.code===0?'jvm':'bad',done.ms)
+        refresh();drawText();return
+      }
       if(done.spec.action==='verify'){
         // These diagnostics refer to an unpublished copy, never to live text.
         done.finish(done)
@@ -1435,31 +1598,169 @@ const jvm=(()=>{
     if(!results.length)for(const t of db.tests)list.append(button(t.name,()=>navigate(location(t)),'testRow','dot'))
     return list
   }
+  function editPoint(path,line,focus){
+    const doc=S.space.docs.get(path),p=doc?.breakpoints.get(line),rev=doc?.rev
+    if(!doc||!/\.(java|kt)$/.test(path))return
+    const condition=field('Condition',p?.condition||'','speed > 2 && values[0] != 0')
+    const log=field('Log message',p?.logMessage||'','Speed {speed} → impulse {speed * gain}')
+    const hits=field('Every N hits',p?.hitCount?String(p.hitCount):'','1')
+    hits.inputMode='numeric'
+    const issue=span('danger','')
+    const body=box('modalBody stack',small(path+' · line '+line),
+      el('label','field','Condition',condition),
+      small('Read fields, array elements and local variables. Calls and assignments are disabled.'),
+      el('label','field','Log message',log),
+      small('A message logs without stopping. Use {expression} for values, {{ and }} for literal braces.'),
+      el('label','field','Every N hits',hits),
+      small('Count visits before checking the condition. Leave empty to check every time.'),issue)
+    const save=button('Save breakpoint',()=>{
+      if(S.space.docs.get(path)!==doc||doc.rev!==rev||doc.breakpoints.get(line)!==p){
+        issue.textContent='This line changed. Close this dialog and open the breakpoint again.'
+        return
+      }
+      const count=hits.value.trim()
+      if(count&&(!/^\d+$/.test(count)||Number(count)<1||Number(count)>1e9)){
+        issue.textContent='Enter a whole number from 1 to 1,000,000,000 or leave the field empty.'
+        hits.focus();return
+      }
+      for(const input of [condition,log])if(new TextEncoder().encode(input.value).length>=2048){
+        issue.textContent='Keep each expression and log message below 2 KB.'
+        input.focus();return
+      }
+      toggleBreakpoint(path,line,condition.value.trim(),true,{logMessage:log.value.trim(),hitCount:Number(count)})
+      closeDialog()
+    },'primary')
+    body.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();save.click()}}
+    modal('JVM breakpoint',body,box('modalFoot',button('Cancel',closeDialog,'secondary'),save))
+    const target=focus==='log'?log:focus==='hits'?hits:condition
+    target.focus();target.select()
+  }
+  function showEvaluation(){
+    if(!paused)return notify('Pause at a Java or Kotlin breakpoint to evaluate an expression.')
+    const doc=current(),range=doc&&S.active.range()
+    const text=doc?.source.slice(range.start,range.end).trim()
+    if(text&&text.length<2048&&!text.includes('\n'))paused.draft=text
+    showPanel('bottom','debug',true)
+    const input=$('.jvmEval input')
+    input?.focus();input?.select()
+  }
+  // Request one bounded batch per selected frame. Replacing the result table
+  // in place keeps a draft expression and keyboard focus during a JDI reply.
+  function evaluateFrame(){
+    const current=paused
+    if(!current)return
+    const expressions=[...new Set([current.once,...watched].filter(Boolean))]
+    current.expressions=expressions
+    current.results=new Map()
+    current.request=0
+    current.drawValues?.()
+    if(!expressions.length)return
+    job.request=(job.request||0)%2000000000+1
+    const request=current.request=job.request
+    const frame=current.selected
+    command('evaluate',{request,pause:current.pause,frame,expressions}).catch(e=>{
+      if(current!==paused||request!==current.request)return
+      for(const key of expressions)current.results.set(key,{error:errorText(e)})
+      current.drawValues?.()
+    })
+  }
+  function evaluationResult(e){
+    if(!paused||![e.request,e.pause,e.frame].every(Number.isInteger))return
+    if(!cr('jvm.acceptsEvaluation',paused.pause,paused.selected,paused.request,e.pause,e.frame,e.request))return
+    const valid=Array.isArray(e.results)&&e.results.length===paused.expressions.length
+    paused.expressions.forEach((key,i)=>{
+      const row=valid&&e.results[i]
+      paused.results.set(key,row&&(typeof row.error==='string'||typeof row.value==='string'&&typeof row.type==='string')?
+        row:{error:'Incomplete debugger response. Evaluate again.'})
+    })
+    paused.drawValues?.()
+  }
+  function evaluationView(container,locals){
+    const saved=paused
+    const input=field('Evaluate expression',saved.draft||'','Read-only expression · speed * 2')
+    const once=box('jvmOnce'),list=box('jvmWatchList'),hint=small('')
+    const submit=pin=>{
+      if(saved!==paused)return
+      const value=input.value.trim()
+      const reason=cr('jvm.watchProblem',new TextEncoder().encode(value).length,watched.size,pin&&!watched.has(value))
+      if(reason){hint.textContent=reason;return}
+      hint.textContent=''
+      if(pin)watched.add(value)
+      saved.once=pin?'':value
+      saved.draft=input.value=value
+      evaluateFrame()
+    }
+    input.title='Read locals, fields and array elements. Assignments and method calls are disabled.'
+    input.oninput=()=>{saved.draft=input.value;hint.textContent=''}
+    input.onkeydown=e=>{
+      if(e.key==='Enter'&&!e.isComposing){e.preventDefault();e.stopPropagation();submit(e.shiftKey)}
+    }
+    const watch=button('Watch',()=>submit(true),'soft','eye')
+    watch.title='Pin across steps and frames · Shift+Enter'
+    container.append(box('jvmEval',input,button('Evaluate',()=>submit(false),'soft','code'),watch),hint,once)
+    locals.prepend(list)
+    function entry(key,pin){
+      const result=saved.results.get(key)
+      const name=button(key,()=>{saved.draft=input.value=key;input.focus();input.select()},'choice')
+      name.title=key+' · Edit expression'
+      const value=result?.error?span('danger',result.error):code(result?.value??'Reading…')
+      value.title=value.textContent
+      return box('row jvmWatchRow',token(pin?'Watch':'Result'),name,small(result?.type||''),grow(),value,
+        ib('Remove '+key,'x',()=>{
+          if(saved!==paused)return
+          if(pin)watched.delete(key)
+          if(saved.once===key)saved.once=''
+          evaluateFrame()
+        }))
+    }
+    saved.drawValues=()=>{
+      once.replaceChildren()
+      if(saved.once&&!watched.has(saved.once))once.append(entry(saved.once,false))
+      list.replaceChildren(...[...watched].map(key=>entry(key,true)))
+    }
+    saved.drawValues()
+  }
   function debugView(container){
-    const toolbar=row(button('Resume',()=>action('debug'),'soft','play'),...['stepOver','stepInto','stepOut','runToCursor','stop'].map(id=>buttonCmd(id)))
-    for(const b of toolbar.querySelectorAll('button'))if(b.dataset.command!=='stop')b.disabled=!paused
+    const toolbar=row(button('Resume',()=>action('debug'),'soft','play'),...['stepOver','stepInto','stepOut','runToCursor'].map(id=>buttonCmd(id)))
+    toolbar.classList.add('wrap')
+    for(const b of toolbar.querySelectorAll('button'))b.disabled=!paused
+    if(!paused)toolbar.firstChild.replaceWith(button('Pause',()=>action('jvmPause'),'soft jvmPause','pause'))
+    toolbar.append(job.spec.attachPort?button('Detach',()=>action('stop'),'soft jvmDetach','stop'):buttonCmd('stop'))
+    if(job.spec.attachPort)toolbar.append(token(job.attached?'Attached':'Connecting…'))
+    const session=job
+    const exceptions=exceptionPicker(session.spec,async mode=>{
+      if(session!==job)return
+      exceptions.disabled=true
+      const before=exceptionMode(session.spec)
+      session.spec.exceptions=mode
+      try{await command('exceptions',{mode})}
+      catch(e){session.spec.exceptions=exceptions.value=before;fault(e)}
+      finally{exceptions.disabled=false}
+    })
+    toolbar.append(grow(),small('Pause on exceptions'),exceptions)
     container.append(toolbar)
     if(!paused)return
-    toolbar.append(token(paused.reason||'Paused'),small(paused.thread||''))
-    if(job.generation!==S.generation)container.append(small('The source changed. Restart debugging to follow the current lines.'))
-    const addWatch=async()=>{
-      const value=await promptDialog('Watch a variable','Local variable, field or array element','','Add watch','this.restitution')
-      if(!value)return
-      if(!/^[\w$]+(?:\.[\w$]+|\[\d+\])?$/.test(value))throw Error('Watch a name such as speed, this.restitution or args[0].')
-      watched.add(value)
-      renderDock()
+    const active=paused,header=box('row wrap jvmStop',span('jvmReason',active.reason||'Paused'))
+    if(active.handler?.path&&active.handler.line>0&&followsSource(active.handler.path)){
+      const where=active.handler
+      header.append(button('Go to catch',()=>followsSource(where.path)&&navigate(where),'soft jvmCatch','layers'))
     }
-    toolbar.append(button('Watch',addWatch,'soft','eye'))
+    if(active.threads?.length){
+      const options=active.threads.slice(0,128).map((t,i)=>[i,t.name+' · '+t.status+' · '+t.method])
+      const threads=dropdown('Suspended thread',options,active.threadIndex,async value=>{
+        if(active!==paused||session!==job||active.threadIndex===Number(value))return
+        threads.disabled=true
+        try{await command('thread',{pause:active.pause,thread:Number(value)})}
+        catch(e){threads.value=String(active.threadIndex);threads.disabled=false;fault(e)}
+      })
+      header.append(grow(),small(active.moreThreads?'First 128 threads':'Thread'),threads)
+    }else header.append(small(active.thread||''))
+    container.append(header)
+    if(!followsSource(paused.frames[paused.selected]?.path))container.append(small('The source changed. Restart debugging to follow the current lines.'))
     const stack=box('jvmFrames'),locals=box('jvmLocals')
     function frame(f,index){
       for(const [i,b] of [...stack.children].entries())b.classList.toggle('selected',i===index)
       locals.replaceChildren(label('Variables · '+f.method))
-      for(const key of watched){
-        const [base,member]=key.replace('[','.[').split('.')
-        const v=f.locals.find(x=>x.name===base)
-        const entry=member?v?.fields?.find(x=>x.name===member):v
-        locals.append(row(token('Watch'),code(key),grow(),code(entry?.value??'Unavailable'),ib('Remove '+key,'x',()=>{watched.delete(key);renderDock()})))
-      }
       for(const v of f.locals||[]){
         const entry=row(code(v.name),small(v.type),grow(),code(v.value))
         entry.title=v.value;locals.append(entry)
@@ -1470,12 +1771,13 @@ const jvm=(()=>{
     paused.frames.forEach((f,i)=>{
       const b=button(f.method+' · '+f.line,async()=>{
         const active=paused
-        if(f.path&&job.generation===S.generation)await navigate(f)
+        if(f.path&&followsSource(f.path))await navigate(f)
         if(paused&&paused===active){selectFrame(i);refresh()}
       },'choice','layers')
       b.title=f.path||f.method;stack.append(b)
     })
     if(paused.frames.length)frame(paused.frames[paused.selected||0],paused.selected||0)
+    evaluationView(container,locals)
     container.append(box('jvmSplit',stack,locals))
   }
   function panel(body,key){
@@ -1502,9 +1804,10 @@ const jvm=(()=>{
         if(live&&sourceFile(activePath()))actions.append(button('Optimize imports',optimizeImports,'soft','list'))
       }
       actions.append(button('Analyze trace',()=>action('jvmTrace'),'soft','layers'))
+      if(!job&&supportsHost('jvm')&&root())actions.append(button('Attach…',attach,'soft','bug'))
       if(jvmCache.info(S.space).available)actions.append(button('Index cache',cacheSettings,'soft','box'))
       if(buildSystem())actions.append(button(maven()?'Maven phases':'Gradle tasks',()=>action('jvmTasks'),'soft','list'))
-      if(job)actions.append(button('Stop',()=>action('stop'),'danger','stop'))
+      if(job)actions.append(button(job.spec.attachPort?'Detach':'Stop',()=>action('stop'),'danger','stop'))
       wrap.append(actions)
       if(live)wrap.append(row(token('Live'),small(hasAnalysis()?live.summary:live.sequence?'Checking edits…':live.summary)))
     }
@@ -1546,7 +1849,7 @@ const jvm=(()=>{
       const log=el('pre','jvmLog',last.text||'Starting…');log.id='jvmLog'
       wrap.append(row(span(last.code==null?'dim':last.code===0?'success':'danger',last.title+' · '+(job?'Running':('exit '+last.code))),
         last.ms&&small(elapsed(last.ms)),grow(),ib('Copy build output','copy',()=>copyText(last.text))),log)
-      if(job?.ready){
+      if(job?.ready&&!job.spec.attachPort){
         const input=field('Program input','','Send a line to stdin')
         const send=async()=>{const text=input.value;await command('input',{text:text+'\n'});input.value='';input.focus()}
         input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();send().catch(fault)}}
@@ -1582,7 +1885,7 @@ const jvm=(()=>{
     }
     details.append(button('Open JVM tools',()=>action('jvm'),'soft','box'))
   }
-  return {check,changed,refreshListing,symbols,ensureSources,runGradle,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,
+  return {check,changed,refreshListing,symbols,ensureSources,runGradle,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,editPoint,
     quickFix,get liveStatus(){return live?{current:hasAnalysis(),summary:live.summary,sequence:live.sequence}:null},
     get indexStats(){return indexStats},
     saved(docs){if(indexedSpace===S.space)jvmCache.schedule(indexedSpace,db,docs.map(d=>d.path))},

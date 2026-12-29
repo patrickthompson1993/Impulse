@@ -450,18 +450,43 @@ final class ServicesDatabase: @unchecked Sendable {
         return draft
     }
 
-    // Schema rehearsal gets a distinct, disposable connection. There is no
-    // handle for retaining it and no operation for promoting it into a copy.
+    // A review token belongs to this exact in-memory image. The staging API
+    // accepts no replacement SQL. Consume the token even if staging fails.
+    private var migrationReview: (token: String, statements: [String])?
+
+    func forgetReview() { migrationReview = nil }
+
     func previewMigration(_ statements: [String], cancelled: @escaping () -> Bool = { false }) throws -> Payload {
+        forgetReview()
+        let (_, report) = try migration(statements, retain: false, cancelled: cancelled)
+        guard let count = report["changes"] as? Int, count > 0 else { return report }
+        let token = UUID().uuidString
+        migrationReview = (token, statements)
+        var result = report
+        result["reviewToken"] = token
+        return result
+    }
+
+    func stageMigration(_ token: String, cancelled: @escaping () -> Bool = { false }) throws -> (ServicesDatabase, Payload) {
+        guard let review = migrationReview, review.token == token else {
+            throw IDEError("Run a fresh dry run before staging this migration.")
+        }
+        forgetReview()
+        return try migration(review.statements, retain: true, cancelled: cancelled)
+    }
+
+    private func migration(_ statements: [String], retain: Bool,
+                           cancelled: @escaping () -> Bool) throws -> (ServicesDatabase, Payload) {
         guard (1...16).contains(statements.count), statements.reduce(0, { $0 + $1.utf8.count }) <= 65_536 else {
             throw IDEError("Select one to sixteen schema statements, up to 64 KiB in total.")
         }
         let begin = DispatchTime.now().uptimeNanoseconds
         let draft = try fork(cancelled: cancelled)
         var steps = [Payload]()
+        var staged = false
         defer {
             draft.stop()
-            if sqlite3_get_autocommit(draft.db) == 0 { try? draft.internalCommand("ROLLBACK") }
+            if !staged && sqlite3_get_autocommit(draft.db) == 0 { try? draft.internalCommand("ROLLBACK") }
         }
         draft.start(cancelled)
         for (i, sql) in statements.enumerated() {
@@ -478,9 +503,36 @@ final class ServicesDatabase: @unchecked Sendable {
         guard result != SQLITE_ROW else { throw IDEError("Foreign key check failed. Preview discarded.") }
         guard result == SQLITE_DONE else { throw draft.failure }
         draft.stop()
-        try draft.internalCommand("ROLLBACK")
-        return ["steps": steps, "rolledBack": true,
-                "ms": Double(DispatchTime.now().uptimeNanoseconds - begin) / 1_000_000]
+        let updated = try draft.catalog(cancelled: cancelled)
+        let changed = steps.compactMap { $0["table"] as? String }.filter { !$0.isEmpty }
+        var diff = [Payload]()
+        var seen = Set<String>()
+        var bytes = try JSONSerialization.data(withJSONObject: steps).count
+        for table in changed where seen.insert(table).inserted {
+            guard !cancelled() else { throw IDEError("Preview canceled.") }
+            let before: Payload = tables.contains(table) ? try inspect(table, cancelled: cancelled) : [:]
+            let after = try draft.inspect(table, cancelled: cancelled)
+            let change: Payload = ["table": table, "before": before, "after": after]
+            bytes += try JSONSerialization.data(withJSONObject: change).count
+            guard bytes <= 524_288 else { throw IDEError("Review a smaller schema change. Preview discarded.") }
+            diff.append(change)
+        }
+        guard !cancelled() else { throw IDEError("Preview canceled.") }
+        var report: Payload = ["steps": steps, "rolledBack": !retain, "diff": diff, "changes": changed.count]
+        if retain {
+            guard let first = changed.first else { throw IDEError("This script leaves the schema unchanged.") }
+            try draft.internalCommand("PRAGMA query_only=ON")
+            draft.writeTable = first
+            draft.writeKind = "MIGRATION"
+            report["kind"] = draft.writeKind
+            report["token"] = draft.id
+            report["tables"] = updated["tables"]
+            staged = true
+        } else {
+            try draft.internalCommand("ROLLBACK")
+        }
+        report["ms"] = Double(DispatchTime.now().uptimeNanoseconds - begin) / 1_000_000
+        return (draft, report)
     }
 
     private var ddlKind = ""
@@ -569,6 +621,7 @@ final class ServicesDatabase: @unchecked Sendable {
     }
 
     func stage(_ sql: String, cancelled: @escaping () -> Bool = { false }) throws -> (ServicesDatabase, Payload) {
+        forgetReview()
         let draft = try fork(cancelled: cancelled)
         do {
             try draft.mutate(sql, cancelled: cancelled)
@@ -892,11 +945,21 @@ enum ServicesActuator: String {
         guard let contexts = json["contexts"] as? Payload, !contexts.isEmpty else { throw invalid }
         if contexts.count > 8 { partial = true }
         var observed = false
-        for (id,value) in contexts.prefix(8) {
+        // Internal context ordinals keep repeated names separate, including
+        // those whose context labels were suppressed by the privacy filter.
+        let selected = Array(contexts.prefix(8))
+        let slots = Dictionary(uniqueKeysWithValues:selected.enumerated().map { ($0.element.key,$0.offset) })
+        var parents = [Int](repeating:-1,count:selected.count)
+        for (slot,pair) in selected.enumerated() {
+            let (id,value) = pair
             guard let context = value as? Payload, let data = context[rawValue] as? Payload else { continue }
             observed = true
             let contextName = Self.label(id) ?? "application"
             if self == .beans {
+                if let parent = context["parentId"] as? String {
+                    if let index = slots[parent], index != slot { parents[slot] = index }
+                    else { partial = true }
+                }
                 if data.count > 4096 { partial = true }
                 for (key,value) in data.prefix(4096) {
                     guard budget > 0 else { break }
@@ -909,7 +972,7 @@ enum ServicesActuator: String {
                     let names = aliases.prefix(8).compactMap { Self.label($0) }
                     if dependencies.count != deps.count || aliases.count != names.count { partial = true }
                     add(["name":name,"type":type,"scope":Self.label(bean["scope"]) ?? "unknown",
-                         "dependencies":deps,"aliases":names,"context":contextName])
+                         "dependencies":deps,"aliases":names,"context":contextName,"slot":slot])
                 }
                 continue
             }
@@ -943,6 +1006,7 @@ enum ServicesActuator: String {
             }
         }
         guard observed else { throw invalid }
+        if self == .beans { return ["entries":entries,"partial":partial,"parents":parents] }
         return ["entries":entries,"partial":partial]
     }
 }
@@ -1175,7 +1239,7 @@ private final class ServicesTicket: @unchecked Sendable {
                     if let file { db = try .snapshot(file) } else { db = try .sample() }
                     created = db
                     payload = try db.catalog { ticket.cancelled }
-                case "inspect", "relations", "sql", "migration", "stage", "commit", "rollback", "discard", "exportCopy":
+                case "inspect", "relations", "sql", "migration", "stageMigration", "stage", "commit", "rollback", "discard", "exportCopy":
                     guard let connection, try args.string("id") == connection.id else { throw IDEError("Reopen the database and try again.") }
                     let current = committed ?? connection
                     let preview = pending ?? current
@@ -1195,6 +1259,9 @@ private final class ServicesTicket: @unchecked Sendable {
                         guard pending == nil else { throw IDEError("Resolve the pending change first.") }
                         guard let statements = args["statements"] as? [String] else { throw IDEError("Select migration statements.") }
                         payload = try current.previewMigration(statements) { ticket.cancelled }
+                    case "stageMigration":
+                        guard pending == nil else { throw IDEError("Resolve the pending change first.") }
+                        (created, payload) = try current.stageMigration(args.string("reviewToken")) { ticket.cancelled }
                     case "stage":
                         guard pending == nil else { throw IDEError("Resolve the pending change first.") }
                         (created, payload) = try current.stage(args.string("sql")) { ticket.cancelled }
@@ -1207,6 +1274,8 @@ private final class ServicesTicket: @unchecked Sendable {
                         payload = ["done": true]
                     case "discard":
                         guard pending == nil else { throw IDEError("Roll back or commit the pending change first.") }
+                        current.forgetReview()
+                        connection.forgetReview()
                         created = nil
                         payload = ["done": true]
                     default:
@@ -1227,7 +1296,7 @@ private final class ServicesTicket: @unchecked Sendable {
                         self.postgres = nil
                         self.committed = nil
                         self.pending = nil
-                    case "stage": self.pending = created
+                    case "stage", "stageMigration": self.pending = created
                     case "commit":
                         self.committed = created
                         self.pending = nil
@@ -1352,7 +1421,7 @@ private final class ServicesTicket: @unchecked Sendable {
         operation = ticket
         do {
             switch action {
-            case "sample", "inspect", "relations", "sql", "migration", "stage", "commit", "rollback", "discard":
+            case "sample", "inspect", "relations", "sql", "migration", "stageMigration", "stage", "commit", "rollback", "discard":
                 submit(args, ticket: ticket, reply: reply)
             case "exportCopy":
                 guard !testing, committed != nil, pending == nil, try args.string("id") == database?.id,
@@ -1951,7 +2020,7 @@ final class ServicesPostgres: @unchecked Sendable {
                 } else { sql += " ORDER BY ctid" }
                 parameters.append(String(offset))
                 sql += " LIMIT 101 OFFSET $\(parameters.count)::int"
-                if explain { return try selectPlan(sql,parameters) }
+                if explain { return try selectPlan(sql,parameters,visibleTables:[table]) }
                 let result = try execute(sql,parameters)
                 var data = [[Any]]()
                 for row in result {
@@ -2285,21 +2354,29 @@ private extension ServicesPostgres {
         var sortable: Bool { !hidden && (aggregate || source?.column.canSort == true) }
     }
 
-    func selectPlan(_ sql: String, _ parameters: [String]) throws -> Payload {
+    func selectPlan(_ sql: String, _ parameters: [String], visibleTables: [String]) throws -> Payload {
         // EXPLAIN without ANALYZE. The complete plan can contain predicates,
         // identifiers and literals. Send the document only the safe summary.
         let rows = try execute("EXPLAIN (FORMAT JSON) " + sql, parameters)
         guard let source = rows.first?.first ?? nil,
               let plans = try? JSONSerialization.jsonObject(with: Data(source.utf8)) as? [Payload],
               let root = plans.first?["Plan"] as? Payload else { throw IDEError("PostgreSQL did not return a usable execution plan.") }
-        var steps = [Payload]()
+        var steps = [Payload](), partial = false
         func visit(_ node: Payload, _ depth: Int) {
-            guard depth < 24, steps.count<64, let type = node["Node Type"] as? String, Self.safeName(type) else { return }
-            steps.append(["type":type,"depth":depth,"rows":node["Plan Rows"] as? Int ?? 0,"cost":node["Total Cost"] as? Double ?? 0])
+            guard depth < 24, steps.count<64, let type = node["Node Type"] as? String, Self.safeName(type) else {
+                partial = true
+                return
+            }
+            var step: Payload = ["type":type, "depth":depth, "rows":node["Plan Rows"] as? Int ?? 0,
+                                "cost":node["Total Cost"] as? Double ?? 0, "startup":node["Startup Cost"] as? Double ?? 0,
+                                "width":node["Plan Width"] as? Int ?? 0, "parallel":node["Parallel Aware"] as? Bool ?? false]
+            if let name = node["Relation Name"] as? String, !ServicesPrivacy.sensitive(name),
+               visibleTables.contains(where: { $0.utf8.elementsEqual(name.utf8) }) { step["table"] = name }
+            steps.append(step)
             for child in node["Plans"] as? [Payload] ?? [] { visit(child, depth+1) }
         }
         visit(root,0)
-        return ["plan":steps]
+        return ["plan":steps, "partial":partial]
     }
 
     func select(_ query: ServicesSelect, columns: [[Column]], explain: Bool, start: UInt64) throws -> Payload {
@@ -2412,7 +2489,7 @@ private extension ServicesPostgres {
             return "pg_catalog.left((v\(index))::text,\(limit+1))"
         }
         let sql = "SELECT " + display.joined(separator:",") + " FROM (" + inner + ") AS projected"
-        if explain { return try selectPlan(sql,parameters) }
+        if explain { return try selectPlan(sql,parameters,visibleTables:query.tables.map(\.name)) }
         let result = try execute(sql,parameters)
         var clipped = false, masked = outputs.contains(where:\.hidden)
         let data = try result.prefix(300).map { row -> [Any] in

@@ -10,13 +10,13 @@ record Review { read: bool, change: bool, message: text }
 
 const validAction = (action: Action) -> bool ->
     action.id.trim() != "" && action.title.trim() != "" &&
-    ["edit", "report", "insert", "panel", "format"].includes(action.kind)
+    ["edit", "report", "insert", "panel", "view", "format"].includes(action.kind)
 
 const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templates: number, panels: bool, assists: bool, grammar: bool) -> Review -> {
     let actions = plugin.actions
     let canRead = assists || actions.some(a -> a.kind != "insert")
     let canChange = actions.some(a -> ["edit", "insert", "format"].includes(a.kind))
-    let needRun = actions.some(a -> a.kind != "panel")
+    let needRun = actions.some(a -> a.kind != "panel" && a.kind != "view")
     let needPanel = actions.some(a -> a.kind == "panel")
     let distinct = actions.every(a -> actions.filter(b -> b.id == a.id).length == 1)
     let identity = plugin.name.trim() != "" && plugin.version.trim() != "" &&
@@ -29,7 +29,7 @@ const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templa
                         if needRun && !runs { "Export run to handle your actions." } else {
                             if needPanel && !panels { "Export panel to draw a tool window." } else {
                                 if !distinct { "Give each action a unique ID." } else {
-                                    if actions.every(a -> validAction(a)) { "" } else { "Use a title, ID and kind of edit, report, insert, format or panel." }
+                                    if actions.every(a -> validAction(a)) { "" } else { "Use a title, ID and kind of edit, report, insert, format, panel or view." }
                                 }
                             }
                         }
@@ -59,7 +59,7 @@ const access = (plugin: Plugin, checks: bool, templates: number, completes: bool
     Access {
         language: plugin.language,
         selection: plugin.actions.some(a -> ["edit", "report"].includes(a.kind)),
-        file: plugin.actions.some(a -> ["panel", "format"].includes(a.kind)),
+        file: plugin.actions.some(a -> ["panel", "view", "format"].includes(a.kind)),
         changes: plugin.actions.some(a -> ["edit", "insert", "format"].includes(a.kind)),
         inspection: checks, templates: templates > 0, completion: completes, hover: hovers, syntax: grammar
     }
@@ -86,6 +86,35 @@ const context = (kind: text, selected: text, line: text) -> text ->
 const canApply = (line: number, lines: number, expected: text, current: text) -> bool ->
     line >= 1 && line <= lines && expected == current
 
+// Visual plugins return data, never application markup. This policy is also
+// used by the command-line preview. Positions are logical canvas units.
+record Widget { id: text, kind: text, label: text, value: text, tone: text, line: number, data: number[] }
+const widgetIssue = (w: Widget, lines: number) -> text -> {
+    let n = w.data.length
+    return if w.line < 0 || w.line > lines { "Link to an existing source line, or use 0." } else {
+        if !["neutral", "accent", "success", "warning", "danger", "info", "violet"].includes(w.tone) {
+            "Use neutral, accent, success, warning, danger, info or violet."
+        } else { match w.kind {
+        "metric" -> "",
+        "text" -> "",
+        "section" -> "",
+        "button" -> "",
+        "toggle" -> if w.value == "on" || w.value == "off" { "" } else { "Set a toggle to on or off." },
+        "slider" -> if n == 3 && w.data[0] < w.data[1] && w.data[2] >= w.data[0] && w.data[2] <= w.data[1] { "" } else { "Set slider data to [minimum, maximum, current]." },
+        "bar" -> if n == 1 && w.data[0] >= 0 && w.data[0] <= 1 { "" } else { "Give a bar one fraction from 0 to 1." },
+        "donut" -> if n == 1 && w.data[0] >= 0 && w.data[0] <= 1 { "" } else { "Give a donut one fraction from 0 to 1." },
+        "chart" -> if n > 0 && (w.line == 0 || w.line + n - 1 <= lines) { "" } else { "Give a chart at least one value. Linked values must fit in the source." },
+        "sparkline" -> if n > 0 && (w.line == 0 || w.line + n - 1 <= lines) { "" } else { "Give a sparkline at least one value. Linked values must fit in the source." },
+        "node" -> if n == 2 && w.data.every(x -> x >= 0 && x <= 100) { "" } else { "Give a node [x, y] in percent, from 0 to 100." },
+        "edge" -> "",
+        "inline" -> if w.line > 0 { "" } else { "Choose a source line for the inline widget." },
+        _ -> "Unknown widget kind.",
+        } }
+    }
+}
+const checkWidgets = (widgets: Widget[], lines: number) -> text[] ->
+    widgets.map(w -> widgetIssue(w, lines))
+
 const acceptsRow = (line: number, lines: number, progress: number) -> bool ->
     line >= 0 && line <= lines && (progress == -1 || (progress >= 0 && progress <= 1))
 
@@ -110,7 +139,7 @@ const syntaxTargets = (language: text) -> text[] -> match language.lower() {
     _ -> []
 }
 
-export { review, commands, matches, access, added, context, canApply, acceptsRow, syntaxTargets }
+export { review, commands, matches, access, added, context, canApply, acceptsRow, syntaxTargets, checkWidgets }
 
 const tidy = Action { id: "tidy", title: "Clean lines", kind: "edit" }
 const sample = (actions: Action[]) -> Plugin -> Plugin {
@@ -182,4 +211,16 @@ test "grammar scope protects built-in languages" {
     syntaxTargets("Cradle").length == 0 && syntaxTargets("java").length == 0 &&
         syntaxTargets("*").length == 0 && syntaxTargets("Python")[0] == "py" &&
         syntaxTargets("JavaScript").includes("mjs")
+}
+
+test "visual tools can read the file but do not get edit rights" {
+    let plugin = sample([Action { id: "pulse", title: "Pulse", kind: "view" }])
+    let result = review(plugin, 1, false, false, 0, false, false, false)
+    let grant = access(plugin, false, 0, false, false, false)
+    return result.message == "" && result.read && !result.change && grant.file && !grant.changes
+}
+test "linked chart must fit and slider cannot read missing values" {
+    let chart = Widget { id: "c", kind: "chart", label: "Costs", value: "", tone: "info", line: 3, data: [1, 2] }
+    let slide = Widget { id: "s", kind: "slider", label: "Rate", value: "", tone: "accent", line: 0, data: [1] }
+    return widgetIssue(chart, 4) == "" && widgetIssue(chart, 3) != "" && widgetIssue(slide, 3) != ""
 }

@@ -184,7 +184,13 @@ impl Job {
             });
             let mut input = control.input.lock().unwrap();
             if mode == Mode::Debug {
-                let _ = tx.try_send(control.points.lock().unwrap().clone());
+                let mode = control.exception_mode.lock().unwrap();
+                let initial = control.points.lock().unwrap().replacen(
+                    "breakpoints2",
+                    &format!("breakpoints2\t@{mode}"),
+                    1,
+                );
+                let _ = tx.try_send(initial);
             }
             *input = Some(tx);
             drop(input);
@@ -199,6 +205,7 @@ impl Job {
         let mut exited = None;
         let mut disconnected = false;
         let mut failure = None;
+        let mut detach_until = None;
         let tick = Duration::from_millis(18);
         loop {
             if exited.is_none() {
@@ -212,9 +219,18 @@ impl Job {
                     }
                 }
                 if control.cancelled() || failure.is_some() || limited {
-                    // Dropping the Job handle terminates the entire process tree.
-                    drop(guard.take());
-                    let _ = child.kill();
+                    // Give the probe a chance to resume and detach. The externally
+                    // launched target never belongs to our process group.
+                    if control.attaching && detach_until.is_none() {
+                        if let Some(input) = control.input.lock().unwrap().take() {
+                            let _ = input.try_send("stop\n".to_owned());
+                        }
+                        detach_until = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                    if detach_until.is_none_or(|t| Instant::now() >= t) {
+                        drop(guard.take());
+                        let _ = child.kill();
+                    }
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -262,7 +278,13 @@ impl Job {
                             Ok(event)
                                 if matches!(
                                     event["event"].as_str(),
-                                    Some("paused" | "cursorRejected" | "cursorRunning")
+                                    Some(
+                                        "paused"
+                                            | "evaluated"
+                                            | "cursorRejected"
+                                            | "cursorRunning"
+                                            | "attached"
+                                    )
                                 ) =>
                             {
                                 stream.flush(control);

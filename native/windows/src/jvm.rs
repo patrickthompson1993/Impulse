@@ -198,8 +198,20 @@ fn location(a: &Value) -> ResultOf<String> {
     }
     Ok(format!("{}\t{}", B64.encode(p), line(a)?))
 }
+fn thread_message(a: &Value) -> ResultOf<String> {
+    match (a["pause"].as_u64(), a["thread"].as_u64()) {
+        (Some(p @ 1..=2_000_000_000), Some(i @ 0..=127)) => Ok(format!("thread\t{p}\t{i}\n")),
+        _ => Err("Choose a thread from the current debugger pause.".into()),
+    }
+}
+fn exception_mode<'a>(a: &'a Value, key: &str) -> ResultOf<&'a str> {
+    match a[key].as_str() {
+        Some(m @ ("off" | "all" | "uncaught" | "caught")) => Ok(m),
+        _ => Err("Choose caught, uncaught, all or no exceptions.".into()),
+    }
+}
 fn points(a: &Value) -> ResultOf<String> {
-    let mut result = "breakpoints".to_owned();
+    let mut result = "breakpoints2".to_owned();
     let Some(items) = a["points"].as_array() else {
         return Ok(result + "\n");
     };
@@ -208,12 +220,53 @@ fn points(a: &Value) -> ResultOf<String> {
     }
     for item in items.iter().filter(|p| p["enabled"] != false) {
         let cond = item["condition"].as_str().unwrap_or_default();
-        if cond.len() > 2048 || result.len() > 256 * 1024 {
-            return Err("Shorten the breakpoint conditions.".into());
+        let log = item["logMessage"].as_str().unwrap_or_default();
+        let hits = match &item["hitCount"] {
+            Value::Null => 0,
+            value => value
+                .as_u64()
+                .filter(|n| *n <= 1_000_000_000)
+                .ok_or("Enter a hit count between 0 and 1,000,000,000.")?,
+        };
+        if cond.len() > 2048 || log.len() > 2048 || cond.contains('\0') || log.contains('\0') {
+            return Err("Shorten the breakpoint condition or message.".into());
         }
-        result.push_str(&format!("\t{}\t{}", location(item)?, B64.encode(cond)));
+        result.push_str(&format!(
+            "\t{}\t{}\t{}\t{hits}",
+            location(item)?,
+            B64.encode(cond),
+            B64.encode(log)
+        ));
+        if result.len() > 256 * 1024 {
+            return Err("Reduce the total size of the breakpoints.".into());
+        }
     }
     Ok(result + "\n")
+}
+fn evaluate_message(a: &Value) -> ResultOf<String> {
+    let number = |key: &str, min: u64, max: u64| {
+        a[key]
+            .as_u64()
+            .filter(|n| *n >= min && *n <= max)
+            .ok_or("Select an active debugger frame.")
+    };
+    let request = number("request", 1, 2_000_000_000)?;
+    let pause = number("pause", 1, 2_000_000_000)?;
+    let frame = number("frame", 0, 47)?;
+    let values = strings(&a["expressions"], 32)?;
+    if values.is_empty() {
+        return Err("Enter at least one expression.".into());
+    }
+    let mut result = format!("evaluate\t{request}\t{pause}\t{frame}");
+    for expr in values {
+        if expr.trim().is_empty() || expr.len() > 2048 {
+            return Err("Use 1 to 2,048 bytes per expression.".into());
+        }
+        result.push('\t');
+        result.push_str(&B64.encode(expr))
+    }
+    result.push('\n');
+    Ok(result)
 }
 fn strings(v: &Value, max: usize) -> ResultOf<Vec<String>> {
     let values = v
@@ -273,6 +326,8 @@ struct Control {
     cancel: AtomicBool,
     done: AtomicBool,
     debug: bool,
+    attaching: bool,
+    exception_mode: Mutex<String>,
     points: Mutex<String>,
     input: Mutex<Option<mpsc::SyncSender<String>>>,
     notify: Emit,
@@ -305,7 +360,7 @@ impl Control {
                 *self.points.lock().unwrap() = value.clone();
                 value
             }
-            "input" => {
+            "input" if !self.attaching => {
                 let s = field(a, "text")?;
                 if s.len() > 65536 {
                     return Err("Send at most 64 KB of input.".into());
@@ -316,6 +371,14 @@ impl Control {
                     s.to_owned()
                 }
             }
+            "evaluate" if self.debug => evaluate_message(a)?,
+            "pause" if self.debug => "pause\n".into(),
+            "thread" if self.debug => thread_message(a)?,
+            "exceptions" if self.debug => {
+                let mode = exception_mode(a, "mode")?;
+                *self.exception_mode.lock().unwrap() = mode.into();
+                format!("exceptions\t{mode}\n")
+            }
             "runToCursor" if self.debug => format!("runToCursor\t{}\n", location(a)?),
             "stepInto" | "stepOut" | "stepOver" | "resume" if self.debug => format!("{op}\n"),
             _ => return Err("This program cannot accept that debugger action.".into()),
@@ -324,7 +387,7 @@ impl Control {
         if let Some(tx) = input.as_ref() {
             tx.try_send(value)
                 .map_err(|_| "JVM input is busy. Try again.")?
-        } else if op != "breakpoints" {
+        } else if !matches!(op, "breakpoints" | "exceptions") {
             return Err("Wait for the JVM program to start.".into());
         }
         Ok(Value::Null)
@@ -436,11 +499,28 @@ impl Jvm {
             ws.verify(&a)?;
             Some(Workspace::open(ws.root(), false, &self.data)?)
         };
+        let attaching = !a["attachPort"].is_null();
+        if attaching
+            && (root.is_empty()
+                || !matches!(a["attachPort"].as_u64(), Some(1..=65535))
+                || action != "debug"
+                || engine != "javac"
+                || partial)
+        {
+            return Err("Choose a local JVM port (1–65535) and an open project folder.".into());
+        }
+        let mode = if a["exceptions"].is_null() {
+            "uncaught"
+        } else {
+            exception_mode(&a, "exceptions")?
+        };
         let control = Arc::new(Control {
             id,
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
             debug: action == "debug",
+            attaching,
+            exception_mode: Mutex::new(mode.into()),
             points: Mutex::new(points(&a)?),
             input: Mutex::new(None),
             notify: self.notify.clone(),

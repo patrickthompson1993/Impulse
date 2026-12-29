@@ -40,6 +40,20 @@ Sync and launch read Maven’s resolved model through a temporary Maven 3 extens
 
 In a browser, open the IDE with `#maven` for the same six-file example. Run commands open a local command preview. Use a desktop build for native compilation and breakpoints.
 
+## Debug Java and Kotlin
+
+Set a breakpoint in the gutter and start **Debug**. With no breakpoints a launched program stops in `main`. Use **Step Into**, **Step Over**, **Step Out** or **Run to Cursor**. Pick an executable line in a loaded class for the latter. If the line is blank, ambiguous or unavailable, Impulse keeps the program paused.
+
+Choose **Pause** to inspect a running program. The thread picker shows up to 128 suspended threads with stack frames, including the thread that hit the breakpoint. Select one to inspect its frames and evaluate watches. **Resume** continues the process. Stepping and **Run to Cursor** follow the selected thread.
+
+**Pause on exceptions** defaults to uncaught exceptions. Set it in the run configuration, in the Attach dialog or during debugging. Choose **Caught**, **Caught and uncaught** or **None** to change which exceptions stop execution. A caught exception shows its class and message, with **Go to catch** when Impulse can locate the handler in your project. The probe skips internal caught exceptions when it finds no application frame in the first 32 frames or at the throw and catch sites.
+
+Right-click a gutter breakpoint to configure it. **Every N hits** counts visits before checking the condition. For example, set it to `10` and use `speed > 12 && samples.length > 0` to inspect only high speeds on every tenth visit. Add a log message such as `speed {speed}, first {samples[0]}` to log without stopping. Use `{{` and `}}` for literal braces. An invalid condition at a stopping breakpoint pauses with a diagnostic. A broken logpoint reports the error and continues.
+
+Choose a frame in the Debug panel to see its variables and editor annotations. Select code and choose **Run → Evaluate Expression** or type in the evaluator. Press Enter to inspect once or Shift+Enter to pin a watch. Up to 31 watches can follow stack frame changes and later stops in this workspace. Expressions support locals, fields, array indices, lengths, arithmetic, comparisons, short-circuit logic and conditional expressions. The evaluator reads the suspended VM without invoking getters, methods or constructors. Assignment and increment are unavailable. A missing local may require recompiling with debug information.
+
+For a JVM you start yourself, open the matching source folder. Start the process with a loopback JDWP listener, for example `java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005 -cp out app.Main`. Set a breakpoint and choose **Run → Attach to Local JVM**. Use port `5005` or the port you started it with. The IDE connects only to `127.0.0.1`, skips compilation and leaves input and output in the original terminal. **Detach** resumes the process without terminating it.
+
 ## Try a checked rename
 
 Create two files in an empty local folder.
@@ -75,7 +89,18 @@ Impulse compiles a temporary copy including indexed test sources. It resolves ev
 - Reflection, generated sources outside the index and downstream consumers outside the open folder are outside the proof. A failed compiler check leaves files unchanged. Review JVM output, refresh changed files and sync again.
 - Browser and desktop builds without native JVM tools offer highlighting, completion, local navigation and explicitly labeled text previews for unambiguous matches. Use a compiler-enabled build to resolve overloads.
 
+## Jump to a class or method
+
+Open a Java or Kotlin file, a Gradle script or a Maven POM. Use **Navigate → Go to JVM class** or **Go to JVM method** in the browser or desktop IDE. Search runs over the current project index, including unsaved source changes. It works before a compiler sync.
+
+- Try `NP` for `NumberParser`, `relay.Gauge` for one package or `Outer.Inner` for a nested class.
+- Try `Parser#read(int, String)` for one overload. Use the parameter types as written, including generic arguments. Use `read()` for zero parameters.
+- Add a path fragment after a space to narrow a module, as in `Meter#rA logic`. Use `*` between name fragments. Add `:42` at the end to open line 42 of the matching file.
+- The list shows up to 80 matches. Use ↑ and ↓ or Page Up and Page Down to inspect signatures. Press Enter to jump. A **Partial index** label means files outside the current index are missing from the results.
+
 ## Navigate a hierarchy and refactor related methods
+
+After syncing a Java and Kotlin project, use **Go to Definition** or **Find Usages** on a top-level class or interface in either language. Imports, constructor names, class literals and generic type arguments link to the declaration. For example, a Kotlin `Gauge(n)` and `List<Gauge>` resolve to the same Java `relay.Gauge` and exclude `other.Gauge`. The match uses compiler identities. Use the declaration's original spelling when navigating. Aliases and generated classes may be missing, and mixed-language type renames are disabled.
 
 1. Open a Java or Kotlin source, select a project class or interface and choose **Navigate → JVM Type Hierarchy**. Sync when prompted. The view lists supertypes, subtypes and declared methods. Type a name, signature or file path to filter the results. Press Enter to open the first match.
 2. Select a method declaration or a call. **Navigate → Go to JVM Implementations** shows concrete implementations below that declaration. Use **Show hierarchy** for overridden methods and abstract declarations.
@@ -112,6 +137,10 @@ For Java the same command creates a private static method. The compiler resolves
 For a local calculation, select a return expression or local initializer and use **Refactor → Extract Variable**. A Java selection such as `value * factor` in `return value * factor + 1;` becomes `final int subtotal = value * factor; return subtotal + 1;` if you name it `subtotal`. Impulse checks whether introducing a variable before the statement could change evaluation order. A conditional branch or the right side of a short-circuit operator can prevent extraction.
 
 Use **Refactor → Inline Constant** on an immutable local initialized with a supported literal. Review the replacement of each use and the removal of the local declaration. Mutating locals and initializers with side effects require manual review.
+
+**Refactor → Inline JVM Method** expands a small, private integer helper in its own file. For example, select `square` in `private fun square(a: Int): Int = a * a` or `private static int square(int a) { return a * a; }`. Review the updated calls, unchanged overloads and removed helper. Impulse recompiles the preview and verifies that copied variable references still resolve to the same declarations.
+
+The current command handles a single arithmetic expression with decimal integers, parentheses, addition, subtraction and multiplication. It accepts direct calls with integer literals, integer parameters and Java primitive locals. A call like `square(++count)` is blocked because duplicating the argument would increment twice. Evaluate it in a local first. Check reflective uses separately and run the affected tests before saving.
 
 ## Move or delete a method
 
@@ -173,13 +202,18 @@ python3 -B native/ide/tests/JVMAnalysis.py
 bash tools/build-ide-mac.sh
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --analysis-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --debug-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --threads-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --attach-only
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --hierarchy-only
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --family-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --types-only
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --local-only
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --inline-only
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --method-only
 ```
 
-To run the two-module Mac editor fixture, put Maven 3.9 on `PATH` and run `python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --maven-only`. The test uses a disposable Maven repository by default. Set `IMPULSE_MAVEN_TEST_REPO` to an isolated test cache to reuse downloaded artifacts between runs.
+The `--types-only` check builds three Gradle modules with the local JDK and Kotlin SDK. It checks navigation in both directions and verifies that same-named classes in different packages stay separate. To run the two-module Mac editor fixture, put Maven 3.9 on `PATH` and run `python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --maven-only`. The test uses a disposable Maven repository by default. Set `IMPULSE_MAVEN_TEST_REPO` to an isolated test cache to reuse downloaded artifacts between runs.
 
 The incremental benchmark reports the first index, the 95th percentile for 30 one-file updates and the corresponding check including synchronous UI refresh. It excludes disk loading, animation frames, painting and JVM startup. Compare repeated runs on the same machine and fixture.
 

@@ -61,3 +61,8 @@
 .matches .match mark{background:transparent;color:var(--accent);font-weight:700}
 .matches .match{min-height:34px}
 .matches .match .clip{overflow:hidden;text-overflow:ellipsis}
+.symbolIndex:not([hidden]){display:flex;align-items:center;gap:5px;min-width:0;font-variant-numeric:tabular-nums}
+.symbolIndex button{font-size:11px;padding:2px 6px}
+.symbolIndex small{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.paletteModal .modalFoot>small:last-child{white-space:nowrap}
+@media(max-width:620px){.paletteModal .modalFoot>small:last-child{display:none}}

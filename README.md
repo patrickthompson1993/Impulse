@@ -2,7 +2,7 @@
 
 A local IDE for macOS, Windows and the browser. Follow a value from a line of code into a running UI, save an interaction as a test, then trace the effect of an edit across connected projects.
 
-[First run](docs/IDE.md) · [Cradle syntax](docs/SYNTAX.md) · [Build with GCC](docs/GCC.md) · [Connected projects](docs/RELAY.md) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
+[First run](docs/IDE.md) · [Visual plugin guide](docs/IDE-PLUGINS.md#build-a-visual-plugin) · [Cradle syntax](docs/SYNTAX.md) · [Build with GCC](docs/GCC.md) · [Connected projects](docs/RELAY.md) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
 
 ![Impulse showing Cradle source and an interactive UI preview](docs/preview.png)
 
@@ -33,10 +33,10 @@ See the [Impulse handbook](docs/IDE.md#edit-and-navigate) for live templates, ch
 | --- | --- | --- |
 | Editing | Highlighting, completion, navigation, search, rename and refactoring previews, themes and custom keymaps | Native windows, menus and direct folder access |
 | Cradle | Run, test, REPL, execution replay, live values, UI preview, captured interactions and WebAssembly builds | Bundled command-line compiler |
-| Java, Kotlin, Gradle and Maven | Incremental source indexing, highlighting, suggestions, references and sample projects | [JDK and K2 compiler analysis, checked refactorings](docs/IDE-JVM.md), Gradle and Maven sync, task execution, test results and JDI debugging |
+| Java, Kotlin, Gradle and Maven | Incremental source indexing, highlighting, suggestions, references and sample projects | [JDK and K2 compiler analysis, checked refactorings](docs/IDE-JVM.md), Gradle and Maven sync, task execution, test results, conditional breakpoints, watches and local JVM attach |
 | Services and data | [Spring routes, beans and configuration, SQLite explorer and SQL console](docs/IDE-SERVICES.md) | Local Spring requests, SQLite copies, migration previews and read-only PostgreSQL sessions |
 | Performance | [Cradle measurements, report comparison and flame graphs](docs/IDE-PROFILER.md) | Native Cradle CPU sampling, Java Flight Recorder, JVM attachment and heap dump analysis |
-| Extensions | [Write Cradle plugins](docs/IDE-PLUGINS.md), try Python and Rust highlighting, run inspections, preview grouped fixes, build tool windows and exchange tested plugin packs | Same SDK and native menus |
+| Extensions | [Write Cradle plugins](docs/IDE-PLUGINS.md), try Python and Rust highlighting, run inspections, preview grouped fixes, design interactive diagrams and charts, capture UI tests and exchange tested plugin packs | Same SDK and native menus |
 | Impulse Relay | Compare saved project snapshots and trace dependency paths | Multi-folder history, Git import/export, parallel copies, read-only MCP and live events |
 | Development tools | Project import and ZIP export | Interactive terminal, Git graph, staging, branch and remote controls, conflict resolution and GitHub reviews |
 

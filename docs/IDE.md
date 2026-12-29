@@ -13,7 +13,7 @@ Press Shift twice to run any of these actions.
 | Inspect Java and Kotlin overloads, sync Gradle or Maven and preview refactorings | [Sync JVM project](IDE-JVM.md) |
 | Follow a Spring route to its bean and configuration, run a local request or query SQLite or PostgreSQL | [Spring Boot endpoints and beans](IDE-SERVICES.md) |
 | Record a JVM application, drill into allocations or time a Cradle calculation | [CPU, memory and allocation profiler](IDE-PROFILER.md) |
-| Try Python and Rust syntax, write a formatter, tool window or inspection in Cradle | [Manage Cradle plugins](IDE-PLUGINS.md) |
+| Design visual plugins, try Python and Rust syntax, write a formatter or inspection in Cradle | [Manage Cradle plugins](IDE-PLUGINS.md) |
 | Apply checked fixes across selected files or export diagnostics | [Inspect code…](IDE-PLUGINS.md#inspect-a-whole-project) |
 
 ## First run
@@ -113,6 +113,8 @@ Open **JVM tools and tasks** to watch the first index build, pause it or resume 
 On the desktop, open **JVM index cache** and choose **Enable for this folder** to reuse saved symbols between visits. Enable this only for a trusted folder. The local database stores paths, symbol names, types, references, positions and file metadata. It excludes comments, literals and unsaved changes. The active file and files without matching disk metadata are read again. Refactoring and compiler analysis use live source. Records expire after 30 days of inactivity and are removed when the database is next opened. Choose **Turn off and clear** to remove a folder’s records immediately. The Windows implementation still needs a live Windows session to verify its file metadata checks.
 
 **Find in Files** builds a separate index in memory as it reads files. Later literal searches can skip files that lack a required three-character sequence. Impulse verifies possible matches against the actual text. Regular expressions, short terms and ambiguous Unicode case matches fall back to scanning. The filter uses up to 24 MiB for its bit sets.
+
+Press Shift twice and enter `@` followed by a name to search for symbols across the workspace, including unopened files. You can pause indexing and resume it in the search window. The list updates as matches arrive. Opening a result checks its location again. This navigation index recognizes declarations and plugin-defined symbols. Use compiler references before changing code. Files over 1 MiB are skipped and discovery stops at 256 MiB of input or 150,000 symbols.
 
 To prepare a large project before searching, open **Edit → Manage search index**, optionally enter a file filter such as `*.java, *.kt, !build/` and choose **Build index**. Pause at any time. Choosing **Build index** again picks up the remaining files. Files outside the filter still appear in searches. **Refresh results** in Find in Files bypasses the index and rereads unopened files.
 

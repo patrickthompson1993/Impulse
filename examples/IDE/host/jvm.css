@@ -55,3 +55,19 @@
 .jvmHierarchyList .choice{align-items:center;text-align:left;gap:8px;overflow-wrap:anywhere;white-space:normal;flex-shrink:0}
 .jvmHierarchyList .choice small{margin-left:auto;text-align:right;max-width:62%}
 .jvmHierarchyList .choice:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
+.jvmSymbols .jvmSymbolList{height:min(42vh,386px);scroll-padding:4px;overscroll-behavior:contain}
+.jvmSymbols .jvmSymbolList .choice{font:12px/1.45 var(--mono);overflow:visible}
+.jvmSymbols .jvmSymbolList .choice small{max-width:47%;color:var(--muted)}
+.jvmSymbols .jvmSymbolPreview{display:block;min-height:1.5em;max-height:4.4em}
+.margin .point.jvmLogpoint{color:var(--accent)}
+.margin .point.jvmLogpoint .ico{fill:transparent}
+.jvmEval{display:grid;grid-template-columns:minmax(100px,1fr) auto auto;gap:6px}
+.jvmEval input{font-family:var(--mono);min-width:0}
+.jvmEval+small:empty,.jvmOnce:empty,.jvmWatchList:empty{display:none}
+.jvmWatchRow{gap:7px;min-width:0}
+.jvmWatchRow .choice{font-family:var(--mono);width:auto;min-width:44px;max-width:47%;display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.jvmWatchRow .danger,.jvmWatchRow code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:32px}
+.jvmWatchRow .ib{flex:none}
+.jvmStop{gap:6px;min-width:0}
+.jvmStop select{flex:0 1 310px;max-width:100%;min-width:120px;text-overflow:ellipsis}
+.jvmReason{color:var(--accent);overflow-wrap:anywhere;max-width:100%;font:12px/1.4 var(--mono)}

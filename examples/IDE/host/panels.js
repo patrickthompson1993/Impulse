@@ -370,7 +370,9 @@ function renderSide(quiet=false){
     }
     list.append(label('Breakpoints'))
     for(const b of breakpoints()){
-      const item=button(fileName(b.path)+' · '+b.line,()=>navigate(b),'choice','dot')
+      const details=[b.logMessage&&'Log '+b.logMessage,b.condition&&'if '+b.condition,b.hitCount&&'every '+b.hitCount+' hits'].filter(Boolean)
+      const item=button([fileName(b.path),b.line,...details].join(' · '),()=>navigate(b),'choice','dot')
+      item.title=item.textContent
       list.append(row(item,ib('Edit breakpoint','edit',e=>pointMenu(e,b.path,b.line))))
     }
     if(!breakpoints().length)list.append(small('Click the gutter or press F9.'))

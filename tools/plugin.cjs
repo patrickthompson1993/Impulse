@@ -11,6 +11,9 @@ const {runCradlePlugin}=require('../examples/IDE/host/plugin-worker.js')
 const sdk=require('../examples/IDE/host/plugin-sdk.js')
 const {compileTemplate}=require('../examples/IDE/host/templates.js')
 const usage=[
+  'node tools/plugin.cjs new-view Name.cradle',
+  'node tools/plugin.cjs preview Plugin.cradle [sample.txt] [events.json]',
+  'node tools/plugin.cjs replay Plugin.cradle capture.impulse-view.json',
   'node tools/plugin.cjs check Plugin.cradle [more.cradle …]',
   'node tools/plugin.cjs pack team.impulse-plugins.json Plugin.cradle [more.cradle …]',
   'node tools/plugin.cjs verify team.impulse-plugins.json',
@@ -29,9 +32,9 @@ function smallFile(name,limit){
     return new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,used))
   }finally{fs.closeSync(fd)}
 }
-function isolate(wasm,source){
+function isolate(wasm,source,op='check',args=[]){
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(__filename,{workerData:{module:wasm,source,op:'check',args:[]},
+    const worker=new Worker(__filename,{workerData:{module:wasm,source,op,args},
       env:{},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:96,stackSizeMb:4}})
     let done=false
     const timer=setTimeout(()=>finish(Error('The plugin took too long to check.')),3500)
@@ -61,10 +64,75 @@ function setup(){
     if(result.error||!result.ok)throw Error(result.error?.message||'Cannot check plugin policy.')
     return result.value
   }
-  return async source=>sdk.checked(source,await isolate(wasm,sdk.sourceText(source)),invoke,compileTemplate)
+  const check=async source=>sdk.checked(source,await isolate(wasm,sdk.sourceText(source)),invoke,compileTemplate)
+  check.preview=async(source,input,events,options={})=>{
+    const item=await check(source)
+    const action=item.manifest.actions.find(a=>a.kind==='view'&&(!options.action||a.id===options.action))
+    if(!action)throw Error('Choose a plugin with a visual action.')
+    if(!Array.isArray(events)||events.length>16)throw Error('Provide an array of at most 16 events.')
+    const language=options.language||(item.manifest.language==='*'?'Text':item.manifest.language)
+    if(typeof language!=='string'||!/^[-a-zA-Z0-9.#+_]{1,48}$/.test(language))throw Error('Choose a sample language.')
+    if(typeof input!=='string'||Buffer.byteLength(input)>sdk.limit||input.includes('\0'))throw Error('Choose a sample up to 64 KiB.')
+    const sample=input.replace(/\r\n?/g,'\n'),lines=sample.split('\n').length
+    let last
+    for(const event of [{id:'',value:''},...events]){
+      if(last){
+        const w=last.widgets.find(w=>w.id===event?.id),v=event?.value
+        const valid=w&&typeof v==='string'&&(
+          (w.kind==='toggle'&&v===(w.value==='on'?'off':'on'))||
+          (w.kind==='slider'&&v.trim()&&Number.isFinite(Number(v))&&Number(v)>=w.data[0]&&Number(v)<=w.data[1]&&String(Number(v))===v)||
+          (!w.line&&['chart','sparkline'].includes(w.kind)&&/^(0|[1-9][0-9]*)$/.test(v)&&Number(v)<w.data.length)||
+          (!w.line&&['button','node'].includes(w.kind)&&v===w.value))
+        if(!valid)throw Error('Use a visible interactive widget ID and its actual event value.')
+      }
+      const args=[action.id,sample,language,event.id,event.value,last?.state||'']
+      last=sdk.view(await isolate(wasm,source,'view',args),lines,invoke)
+    }
+    return last
+  }
+  return check
 }
 async function main([command,...files]){
   if(command==='--help'||command==='-h'){console.log(usage);return}
+  if(command==='new-view'){
+    if(files.length!==1||!files[0].endsWith('.cradle'))throw Error(usage)
+    const name=path.basename(files[0],'.cradle').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[-_ ]+/g,' ').trim()
+    const id=name.toLowerCase().replaceAll(' ','-')
+    if(!sdk.validID.test(id))throw Error('Choose a simple plugin name of up to 40 letters, digits or dashes.')
+    const starter=smallFile(path.join(__dirname,'../examples/IDE/Plugins/FlowLens.cradle'),sdk.limit)
+      .replace('"flow-lens"',JSON.stringify(id)).replace('"Flow Lens"',JSON.stringify(name))
+    await setup()(starter)
+    fs.writeFileSync(files[0],starter,{encoding:'utf8',flag:'wx',mode:0o600})
+    console.log(json?JSON.stringify({ok:true,id,output:files[0]}):'Created '+files[0])
+    return
+  }
+  if(command==='replay'){
+    if(files.length!==2)throw Error(usage)
+    const f=JSON.parse(smallFile(files[1],2*1024*1024))
+    if(f?.format!=='impulse.view.1'||!sdk.validID.test(f.action)||typeof f.language!=='string'||!f.language||
+       typeof f.action!=='string'||!Array.isArray(f.expected?.widgets))throw Error('Choose a visual replay from Impulse.')
+    const view=await setup().preview(smallFile(files[0],sdk.limit),f.sample,f.events,f)
+    const equal=require('node:util').isDeepStrictEqual
+    for(const key of ['title','state'])if(view[key]!==f.expected[key])throw Error('The resulting view '+key+' changed.')
+    for(let i=0;i<Math.max(view.widgets.length,f.expected.widgets.length);i++){
+      const actual=view.widgets[i],before=f.expected.widgets[i]
+      if(!equal(actual,before)){
+        const field=['id','kind','label','value','tone','line','data'].find(k=>!equal(actual?.[k],before?.[k]))
+        throw Error('Widget '+(i+1)+(actual?' ('+actual.id+')':'')+' changed'+(field?' · '+field:'')+'.')
+      }
+    }
+    console.log(json?JSON.stringify({ok:true,command,events:f.events.length,widgets:view.widgets.length}):
+      'Replay passed · '+f.events.length+' events · '+view.widgets.length+' widgets')
+    return
+  }
+  if(command==='preview'){
+    if(!files.length||files.length>3)throw Error(usage)
+    const input=files[1]?smallFile(files[1],sdk.limit):'// My example\nconst speed = 1'
+    const events=files[2]?JSON.parse(smallFile(files[2],16384)):[]
+    const view=await setup().preview(smallFile(files[0],sdk.limit),input,events)
+    console.log(json?JSON.stringify({ok:true,command,view}):JSON.stringify(view,null,2))
+    return
+  }
   const output=command==='pack'?files.shift():null
   if(!['check','pack','verify'].includes(command)||!files.length||files.length>sdk.max||command==='verify'&&files.length!==1)throw Error(usage)
   const validate=setup()

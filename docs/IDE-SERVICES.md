@@ -95,7 +95,10 @@ Put an Impulse `# @expect` line above the method to check `status`, `elapsed` in
 2. In a trusted project on Mac, click **Inspect once**. Review the complete URL before approving a single loopback GET. To work offline or with an authenticated service, save the response from your own authorized client as a JSON file. Select **Load JSON** in the corresponding section on any platform. Keep exported metadata private.
 3. **Health** shows [overall and component statuses](https://docs.spring.io/spring-boot/api/rest/actuator/health.html). Health details, error messages and headers are omitted. An HTTP 503 may still contain a meaningful status.
 4. **Mappings** compares [MVC and WebFlux handler methods](https://docs.spring.io/spring-boot/api/rest/actuator/mappings.html) against verb and route shape, then class and method names. **Beans** compares [bean names, aliases and types](https://docs.spring.io/spring-boot/api/rest/actuator/beans.html) and lets you filter by dependency.
-5. Choose a result to visit its source declaration. **Compare runtime** returns to the observation. **Source only**, **Runtime only** and **Check type** are investigation hints. Generated beans, active profiles and build differences can all affect these results.
+5. **Runtime graph** shows dependencies on the left and consumers on the right. Choose a node, then **Focus** to follow the connection, or jump to a possible injection site. **Previous focus** retraces the path. **Bean list** returns to the existing comparison and filter.
+6. Choose a result to visit its source declaration. **Compare runtime** returns to the observation. **Source only**, **Runtime only** and **Check type** are investigation hints. Generated beans, active profiles and build differences can all affect these results.
+
+The graph uses dependency names reported by Actuator. It checks the current application context first, then each recorded parent. Aliases and parent matches are labeled. If a name has multiple providers or is missing from the snapshot, the graph keeps the edge unresolved. Source injection links use the profile selected in the preview. Runtime wiring can differ.
 
 A fresh starter includes Actuator with its default exposure. Spring Boot typically [exposes only health](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.exposing). Keep restricted endpoints protected. Impulse never changes exposure, tries credentials or follows redirects. The base path must start with a single slash and use simple path segments, such as `/actuator`. Live checks use HTTP on `127.0.0.1` and ports 1024 through 65535.
 
@@ -109,6 +112,8 @@ The worker parses local declarations without running the application. Reopening 
 - **Beans** follows constructor, field and method dependencies, with reverse links to consumers. Inspect qualifiers, primary candidates, active profiles and possible missing or ambiguous dependencies. A source link opens the matching declaration. Filter by type, provider alias or qualifier as well as name.
 - **Configuration** compares local application properties and YAML profile declarations. Follow a key to a source or consumer. The preview uses available literal settings for server paths and ports. Environment variables, external files, command-line settings and application code may override them.
 - **Database** also indexes local SQL table and view declarations and JPA entity mappings. Select a declaration and inspect its source location or compare mapped names against a matching open snapshot. This check finds possible drift. It doesn't apply migrations.
+
+Under **Configuration**, choose **Compare profiles** to compare the preview against another local profile. Filter the matrix by key or narrow it to differences. Public routing values are visible. Other values stay hidden, so a changed source means a possible override. Follow a key to its file, an `@Value` consumer, a placeholder or a field under `@ConfigurationProperties`. Direct constructor and field bindings use common kebab-case and camelCase spellings. Nested objects and dynamically created bindings need a runtime check. See [Spring Boot’s external configuration rules](https://docs.spring.io/spring-boot/reference/features/external-config.html) for precedence.
 
 Choose **Beans → Check wiring** to list shared names, possible missing or ambiguous dependencies and cycles. Select a flagged bean and follow each linked step of a cycle. **Show all beans** restores the full list. Changing the preview profile clears the inspection so you can run it again. The check examines up to 256 inputs per declaration and traces only unambiguous, eager constructor or factory dependencies in the same module. Field injection, setters, lazy providers and optional values do not create cycle warnings.
 
@@ -132,6 +137,32 @@ This is static analysis. Custom composed annotations, generated sources, framewo
 The review checks simple names, text and numeric type families, primary keys, explicit required and unique constraints, and single-column joins. It recognizes Java fields, zero-argument property getters, Kotlin properties, and direct annotations including `@Table`, `@Column`, `@Id` and `@JoinColumn`. It uses `@Access` or the placement of `@Id` to choose a Java access style. When a name is absent it tries snake case, and for an owning to-one relationship it assumes an `_id` suffix unless a referenced name is available. Confirm inferred names against the actual provider. See the [Jakarta Persistence access rules](https://jakarta.ee/specifications/persistence/3.2/jakarta-persistence-spec-3.2).
 
 Treat these results as review hints. Each comparison uses one `CREATE TABLE` declaration or the selected database schema. It does not replay changes across migration files, resolve custom converters, infer an entire inheritance hierarchy or expand embedded, collection and multi-column relationship mappings. Up to 128 direct members appear per entity.
+
+### Inspect repository methods
+
+In **Beans**, search by repository, entity or method name. Select a method under **Repository queries**. Starting **Spring Boot** with the cursor on that method opens it directly. Click an argument, mapped property or **Method source** to jump to its declaration. For example, this Kotlin repository describes a read against the sample database.
+
+```kotlin
+@Entity
+@Table(name = "requests")
+class Request(
+    @Id val id: Long,
+    val status: Int,
+    @Column(name = "duration_ms") val latency: BigDecimal
+)
+
+interface Requests : JpaRepository<Request, Long> {
+    fun findTop3ByStatusAndLatencyBetweenOrderByLatencyDesc(
+        status: Int, lo: BigDecimal, hi: BigDecimal
+    ): List<Request>
+}
+```
+
+Choose **Open SQL preview**, **Try sample**, then **Run query**. Enter `200`, `19` and `45`. The two matching durations are `41.2` and `19` in descending order. The preview infers integer and decimal input controls from the method signature. **Back to previous item** returns to the repository. The query is editable and runs only when requested.
+
+Impulse follows the [Spring Data naming rules](https://docs.spring.io/spring-data/commons/reference/repositories/query-methods-details.html) for common reads, selected [predicates](https://docs.spring.io/spring-data/commons/reference/repositories/query-keywords-reference.html), simple sorts, reserved ID methods and single-column association IDs. It checks the argument count and links direct property references. For literal [declared queries](https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html), it checks simple named and numbered bindings and follows direct JPQL field references. Original SQL, SpEL and modifying queries stay in the source editor.
+
+These previews estimate single-table results using non-null values and up to 100 rows. An existence check shows one matching row. A count can exceed 100. Projected return types, provider rules, runtime sorting and pagination, custom repositories and database collations can change behavior. Up to 128 methods with 64 arguments each appear per repository.
 
 ## Keep SQL drafts for the current project
 
@@ -183,7 +214,11 @@ GROUP BY s.id, s.name
 ORDER BY avg_ms DESC;
 ```
 
-Choose **Run query**, then **Explain** to compare the rows with SQLite's query plan. A scan can be reasonable on a small table. Test with representative data before adding indexes in your application.
+Choose **Run query**, then **Explain** to compare the rows with SQLite's query plan. Select any step to learn what it does. A scan can be reasonable on a small table. Test with representative data before adding indexes in your application.
+
+Use **Pin plan** on either database. Change the query or its parameters and explain it again to see the change in operations. **Unpin plan** clears the comparison. Pinning keeps aggregate counts for this connection only. It excludes the SQL, identifiers and parameter values. The console's separate query history still includes submitted SQL.
+
+[SQLite's plan text](https://sqlite.org/eqp.html) can change across versions. Impulse labels familiar operations and keeps the individual planner lines visible. A PostgreSQL plan shows the estimated rows and cost of each step, with estimated row width and startup cost available on expansion. Only compare costs under the same planner settings. These [planner estimates](https://www.postgresql.org/docs/15/using-explain.html) use relative units and include child work. Avoid adding the costs together. **Explain** does not run `EXPLAIN ANALYZE`.
 
 | Action | Shortcut or control |
 | --- | --- |
@@ -198,7 +233,7 @@ The console accepts one read-only query at a time using supported SQLite functio
 
 SQLite [deserialization](https://sqlite.org/c3ref/deserialize.html) keeps the original file outside the engine. A query authorizer, read-only mode, resource limits and a function allowlist restrict operations. Follow [SQLite guidance for untrusted databases](https://sqlite.org/security.html). Open only files you trust. Display masking can't reliably identify every secret inside a database.
 
-### Compare and rehearse migrations
+### Review and apply migrations to a private copy
 
 Select a table declaration under **Migrations** with SQLite or PostgreSQL open. Choose **Compare schema** to inspect the matching database definition. Impulse compares names, common type families, primary and foreign keys, required fields and single-column uniqueness. Additional database columns are listed separately. This checks the selected declaration and can flag columns changed by subsequent migrations. PostgreSQL uses metadata only.
 
@@ -211,10 +246,14 @@ CREATE TABLE alerts(id INTEGER PRIMARY KEY, request_id INTEGER REFERENCES reques
 ```
 
 1. Choose **Review migration**. Check the proposed statements and their order. You can also review a whole SQL file from a table declaration. For a mixed script, highlight just the supported schema statements in the console.
-2. Choose **Dry run**. Impulse creates a temporary memory copy, runs the statements in order and checks foreign keys. The transaction rolls back automatically. The preview has no save operation.
+2. Choose **Dry run**. Impulse creates a temporary memory copy, runs the statements in order and checks foreign keys. The transaction rolls back automatically.
 3. Look for **Rolled back**, the verified operations and any skipped objects. To see the error path, try `CREATE UNIQUE INDEX by_status ON requests(status);`. Repeated status values make the constraint fail. The preview flags the failing statement and discards the entire copy.
 
-The preview accepts up to 16 statements and 64 KiB total on an SQLite snapshot up to 32 MiB. It supports ordinary `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX` and `ALTER TABLE … ADD COLUMN` with simple constraints. Statements requiring triggers, data changes, extension functions, attached databases or unsupported schema operations are blocked. Test a real migration with your application's database and migration tool before deployment.
+4. Inspect **Schema comparison**. Each table shows added columns, indexes and references. Choose **Include unchanged** for its existing entries. The full SQL remains available under the ordered steps.
+5. Choose **Stage migration** to rerun that exact script on a fresh private copy. Each successful dry run authorizes one staging attempt on that in-memory version. Another review, a row edit or a discarded copy invalidates it. An unchanged schema needs no staging.
+6. **Roll back** abandons just the staged transaction. **Commit to copy** refreshes the catalog in memory and lets you query the migrated data. Choose **Export copy → Export new file** to save a separate database. **Discard copy** restores the original snapshot, including its schema. Reopen a source file to see any outside changes.
+
+The migration workflow accepts up to 16 statements and 64 KiB total on an SQLite snapshot up to 32 MiB. It supports ordinary `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX` and `ALTER TABLE … ADD COLUMN` with simple constraints. Statements requiring triggers, data changes, extension functions, attached databases or unsupported schema operations are blocked. Test a real migration with your application's database and migration tool before deployment.
 
 ### Review a write on a private copy
 
@@ -267,6 +306,8 @@ xcrun swiftc -swift-version 5 -parse-as-library \
   native/ide/tests/ServicesFixtures.swift -o "$temp/check"
 "$temp/check"
 ```
+
+To exercise the packaged Mac app directly, run `python3 -B native/ide/tests/ServicesWorkbench.py dist/Impulse.app`. A second argument can select an alternate `IDE.html`. The test copies the app into a temporary location, signs the copy locally and opens six temporary files in WebKit. It verifies a blocked HTTP action in an untrusted project, Spring navigation, repository queries with typed parameters, a native SQLite plan, a JOIN, a migration dry run and a private edit with rollback, commit and discard. Original fixture files must remain unchanged.
 
 For an end-to-end loopback test, run `IMPULSE_RELAY_FIXTURE="$temp/check" node tests/ide-services.mjs` with JDK 21, Gradle and the starter dependencies already in the Gradle cache. The test builds the bundled starter offline, launches it in a temporary directory with a random loopback port, and routes three requests from the IDE through the Swift client. It checks the dev profile, all nine HTTP assertions and three live Actuator endpoints. The isolated test process enables mappings and beans on its ephemeral loopback port. The test harness replaces the workspace bridge and confirmation dialog.
 

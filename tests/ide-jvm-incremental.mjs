@@ -115,6 +115,25 @@ try{
   assert.deepEqual(cache.after,cache.before)
   assert.ok(cache.before.usages.every(s=>s.length>=3))
   assert.ok(cache.rejected&&cache.hydrated&&cache.removed)
+  const lookup=await p.evaluate(async()=>{
+    const {EditBuffer,jvmIndex:idx}=window.fixture
+    const db=idx.combine(new Map()),active='app/Reader.kt'
+    for(const [path,text] of [
+      [active,'package app\nclass Reader { fun parseValues(i: Int): Int = i }'],
+      ['core/Reader.java','package core;\nclass Reader { static class NumberParser { int parse(int i, String s){return i;} int parse(){return 0;} } }']
+    ]){
+      const doc=Object.assign(new EditBuffer(path,text),{size:text.length,diskStamp:'fresh'})
+      const packet=idx.serialize(idx.index(doc))
+      idx.update(db,path,idx.deserialize({path,size:doc.size,diskStamp:'fresh',loaded:false,rev:0},packet))
+    }
+    const names=async(q,method=false)=>(await idx.querySymbols(db,q,method,active)).items.map(d=>d.name+' '+d.params.length)
+    return {classes:await names('Reader'),nested:await names('Reader.NP'),method:await names('Reader$NumberParser#parse(int, String)',true),
+      exact:await names('parse',true),wild:await names('p*v* app',true),empty:await names('parse()',true),
+      line:(await idx.querySymbols(db,'Reader:13',false,active)).line,cancelled:!await idx.querySymbols(db,'*',true,active,()=>false)}
+  })
+  assert.deepEqual(lookup,{classes:['app.Reader 0','core.Reader 0'],nested:['core.Reader$NumberParser 0'],
+    method:['core.Reader$NumberParser.parse 2'],exact:['core.Reader$NumberParser.parse 2','core.Reader$NumberParser.parse 0','app.Reader.parseValues 1'],
+    wild:['app.Reader.parseValues 1'],empty:['core.Reader$NumberParser.parse 0'],line:13,cancelled:true})
   const compiler=await p.evaluate(()=>{
     const {EditBuffer,jvmIndex:idx}=window.fixture
     const db=idx.combine(new Map()),files=['Motion.kt','Use.kt']
@@ -171,6 +190,32 @@ try{
   assert.equal(compiler.edits['Motion.kt'],'package app\nfun bounce(n: Int) = n * 2\nfun tap(n: Double) = n * 3')
   assert.equal(compiler.edits['Use.kt'],'package ui\nimport app.bounce\nimport app.tap\nfun show() = "tap = ${bounce(n = 3)}"\nval value = tap(2.5)')
   assert.equal(compiler.parameter['Use.kt'],'package ui\nimport app.tap\nfun show() = "tap = ${tap(velocity = 3)}"\nval value = tap(2.5)')
+  const mixedTypes=await p.evaluate(()=>{
+    const {EditBuffer,jvmIndex:idx}=window.fixture
+    const a='core/Gauge.java',b='app/Meter.kt'
+    const java='class Gauge { Meter read() { return null; } }'
+    const kt='class Meter { fun read(): Gauge = Gauge() }'
+    const name=btoa('Meter'),base=[0,java.indexOf('Gauge')],child=[0,kt.indexOf('Meter')]
+    const j=[0,java.indexOf('Meter')],k=[0,kt.indexOf('Gauge')],other=[0,kt.lastIndexOf('Gauge')]
+    const graph=(types=[[base,[k,other]]],keys=[[name,[j]]])=>{
+      const db=idx.combine(new Map())
+      for(const [path,source] of [[a,java],[b,kt]])idx.update(db,path,idx.index(new EditBuffer(path,source)),source)
+      const packets=[
+        {language:'Java',files:[a],methods:[[4,base],[0,[0,java.indexOf('read')]]],
+          interop:{version:1,foreign:[],types:keys}},
+        {language:'Kotlin',files:[b],methods:[[4,child]],interop:{version:1,foreign:[],exports:[],members:[[name,child]],types}}
+      ]
+      idx.bindMethods(db,packets,()=>true)
+      const get=(path,site)=>idx.locate(db,db.files.get(path),site[1]).resolved
+      const source=get(a,base),consumer=get(b,child)
+      return {valid:!!db.javac,connected:source?.sites.length===3&&consumer?.sites.length===2&&!consumer.rename&&!source.rename&&
+        source===get(b,k)&&source===get(b,other)&&consumer===get(a,j)}
+    }
+    const invalid=[null,{},[[base,[]]],[[base,[[1,k[1]]]]],[[base,[k,k]]],[[base,[k]],[base,[other]]],
+      [[[0,java.indexOf('read')],[k]]],[[base,[[0,k[1],1]]]],[[base,['wrong']]]]
+    return {connected:graph().connected,rejected:invalid.every(types=>!graph(types).valid)&&!graph([],[[{},[j]]]).valid}
+  })
+  assert.ok(mixedTypes.connected&&mixedTypes.rejected)
   const graph=await p.evaluate(()=>{
     const {EditBuffer,jvmIndex:idx}=window.fixture
     const source='interface Lens { int scale(); }\nclass Bright implements Lens { public int scale() { return 2; } }\n'+
@@ -330,6 +375,17 @@ try{
     S.space.truncated=true;jvm.refreshListing()
     await checkProject()
     ensure(jvm.status()==='Partial index'&&jvm.indexStats.files===n+1,'Truncated folder did not report a partial index')
+    await jvm.action('jvmClasses')
+    const chooser=document.querySelector('dialog.jvmSymbols'),input=chooser.querySelector('input')
+    ensure(chooser.querySelectorAll('[role=option]').length===80&&chooser.textContent.includes('Partial index'),'Lookup did not bound or label the partial results')
+    for(const value of ['File','File9998']){
+      input.value=value
+      input.dispatchEvent(new Event('input'))
+    }
+    input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))
+    const until=performance.now()+3000
+    while(current().path!=='src/File9998.kt'&&performance.now()<until)await new Promise(resolve=>setTimeout(resolve,20))
+    ensure(current().path==='src/File9998.kt'&&S.active.range().start===6,'Search opened a stale or wrong result')
     const warm=a=>a.sort((x,y)=>x-y)[Math.floor(a.length*.95)]
     return {files:n,declarations,coldMs:Math.round(cold.ms),incrementalP95Ms:+warm(times).toFixed(2),
       checkWithUiP95Ms:+warm(totals).toFixed(2),edits:times.length}

@@ -15,7 +15,7 @@ async function page(fixture){
   const p=await browser.newPage({offline:true,viewport:{width:1420,height:900},reducedMotion:'reduce'})
   p.setDefaultTimeout(10000)
   p.on('pageerror',err=>errors.push(err.message))
-  if(fixture)await p.addInitScript(({path,source,report,extras,companions})=>{
+  if(fixture)await p.addInitScript(({path,source,report,extras,companions,gitBranch})=>{
     const files=new Map([{path,text:source},...(companions||[])].map(({path,text})=>
       [path,{path,text,size:text.length,version:'1',diskStamp:companions?'v1':undefined}]))
     const read=path=>{
@@ -24,8 +24,9 @@ async function page(fixture){
     }
     window.diskReads=[]
     window.requests=[]
-    window.cradleIDE={capabilities:companions?['files']:extras?.native?['profile','nativeProfile']:extras?['jvm','profile']:report?['jvm']:[],request:async(op,args={})=>{
-      if(op==='workspace')return {root:'/fixture',name:'Profile',path,files:[...files.values()].map(({path,size,diskStamp})=>({path,size,diskStamp}))}
+    window.cradleIDE={capabilities:gitBranch?['git']:companions?['files']:extras?.native?['profile','nativeProfile']:extras?['jvm','profile']:report?['jvm']:[],request:async(op,args={})=>{
+      if(op==='workspace')return {root:gitBranch&&sessionStorage.projectRoot||'/fixture',name:'Profile',path,files:[...files.values()].map(({path,size,diskStamp})=>({path,size,diskStamp}))}
+      if(op==='gitStatus'&&gitBranch)return {branch:gitBranch,files:[],hidden:0}
       if(op==='read')return read(args.path)
       if(op==='readBatch')return {files:args.paths.map(read)}
       if(op==='export'){window.saved=args.base64;return true}
@@ -225,6 +226,63 @@ async function numeric(){
   assert.equal(await btn('Go to source').count(),0)
   await p.close()
   console.log('✓ Real Cradle WASM and compiler timings, trace, drill-down, comparison, cancellation, range and source navigation')
+}
+
+async function budgets(){
+  const source=`// Timing ⚡️ with a multi-byte prefix
+const scale = (speed: number, paired: bool) -> number -> if paired { speed * 2 } else { speed }
+const main = () -> number -> scale(2, true)
+export { main, scale }
+budget scale(-1783558, true) < 3 ms
+budget scale(3, false) < 1 ms
+budget scale(3, false) < 0.001 ns
+`
+  const {p,btn,el,field,profile,record,exportJSON,selection,importJSON}=await page({path:'Main.cradle',source})
+  await profile()
+  const target=field('Performance budget'),inputs=p.locator('.prArguments input')
+  await target.waitFor()
+  assert.equal(await target.locator('option').count(),3)
+  await target.selectOption('0')
+  assert.match(await field('Profile target').inputValue(),/scale$/)
+  assert.deepEqual(await inputs.evaluateAll(fields=>fields.map(node=>node.value)),['-1783558','true'])
+  await inputs.first().fill('[-1783558]')
+  assert.equal(await target.inputValue(),'custom')
+  await inputs.first().fill('-1783558.0')
+  assert.equal(await target.inputValue(),'0')
+  await record()
+  assert.match(await el('.prBudget').innerText(),/Within budget/)
+  assert.match(await el('.prBudget').innerText(),/target < 3 ms/)
+  const raw=await exportJSON()
+  assert.doesNotMatch(JSON.stringify(raw),/budget|1783558|Timing ⚡️|Main\.cradle/)
+  await btn('Open budget').click()
+  assert.equal(await selection(),'budget scale(-1783558, true) < 3 ms')
+  await profile()
+  await btn('New recording').click()
+  await target.selectOption('1')
+  assert.deepEqual(await inputs.evaluateAll(fields=>fields.map(node=>node.value)),['3','false'])
+  await field('Execution engine').selectOption('worker')
+  await record()
+  const badge=el('.prBudget')
+  const warning=await badge.innerText()
+  assert.match(warning,/Budget missed/)
+  assert.match(warning,/target < 0\.001 ns/)
+  await el('.prBars').press('Home')
+  assert.equal(await el('.prBars').getAttribute('aria-valuenow'),'1')
+  assert.equal(await badge.innerText(),warning)
+  await btn('Open budget').click()
+  assert.equal(await selection(),'budget scale(3, false) < 0.001 ns')
+  await profile()
+  await btn('New recording').click()
+  await target.selectOption('1')
+  await inputs.last().fill('true')
+  assert.equal(await target.inputValue(),'custom')
+  await record()
+  assert.equal(await badge.count(),0)
+  await importJSON({...raw,budget:{ns:1}})
+  await el('.prNotices').filter({hasText:/Opened from file/}).waitFor()
+  assert.equal(await badge.count(),0)
+  await p.close()
+  console.log('✓ Compiler budgets, typed inputs, strictest duplicate, warnings, Unicode source and private exports')
 }
 
 async function data(){
@@ -514,7 +572,7 @@ async function focused(){
     frames:[['Host','a','()V',1],['Host','b','()V',2],['Worker','target','(I)V',3],
       ['Worker','target','(I)V',4],['Worker','target','(J)V',5],['Work','child','()V',6]],
     types:['Payload'],stacks:[[2,3,0],[5,2,0],[3,1],[4,1],[5,3,1]],
-    bins:[2,3,11,13,5,0,0,0].map((n,i)=>[i*250,n,i===6?4:0,i===7?2:0,i===7?1024:0,-1,0,-1,-1,-1,0,0,0]),
+    bins:[2,3,11,13,5,0,0,0].map((n,i)=>[i*250,n,i===6?4:0,i===7?2:0,i===7?1024:0,i/10,1,(i+1)*1024,-1,-1,0,0,0]),
     points:[[0,0,11,0,-1,2,0],[1,0,11,1,-1,3,0],[2,0,22,2,-1,11,0],[3,0,22,3,-1,13,0],
       [4,0,22,4,-1,5,0],[6,1,11,0,-1,4,0],[7,2,22,4,0,2,1024]],
     waits:[[0,50000000,0,22,11,3,0,0],[125000000,375000000,2,11,-1,1,-1,0]],droppedWaits:0,
@@ -588,6 +646,65 @@ async function focused(){
   assert.equal(await total(),'21')
   await btn('All methods').click()
   assert.equal(await total(),'34')
+  await bars.press('Home')
+  await bars.press('Shift+ArrowRight')
+  await btn('Pin interval').click()
+  assert.equal(await field('Compare recording').inputValue(),'interval')
+  assert.equal(await bars.getAttribute('aria-valuetext'),'500 ms to 1 s')
+  assert.equal(await total(),'24')
+  assert.match(await el('.prRefLabel').innerText(),/0 ms – 500 ms · 5/)
+  assert.equal(await p.locator('.prGhost').count(),0)
+  assert.equal(await p.locator('.prReference').count(),1)
+  await btn('Flame graph').click()
+  const flame=field('Flame graph width')
+  assert.equal(await flame.inputValue(),'blend')
+  assert.match(await el('.prFrame[title^="Host.a"]').getAttribute('title'),/5 \(100%\) → 0 \(0%\) · −100 pp/)
+  assert.equal(await el('.prFrame[title^="Host.b"]').evaluate(x=>x.style.width),'50%')
+  assert.equal(await p.locator('.prFrame[data-shift="up"]').count(),3)
+  assert.equal(await p.locator('.prFrame[data-shift="down"]').count(),4)
+  await el('.prFrame[title*="(40%)"]').click()
+  assert.equal(await p.locator('.prCrumb').count(),3)
+  assert.match(await el('.prPathDelta').innerText(),/2 \(40%\) → 0 \(0%\)/)
+  await btn('All stacks').click()
+  await flame.selectOption('baseline')
+  assert.equal(await p.locator('.prFrame[data-shift="up"]').count(),0)
+  assert.equal(await el('.prFrame[title^="Host.a"]').evaluate(x=>x.style.width),'100%')
+  await flame.selectOption('current')
+  assert.equal(await p.locator('.prFrame[data-shift="down"]').count(),0)
+  await flame.selectOption('plain')
+  assert.equal(await p.locator('.prFrame').count(),3)
+  assert.equal(await p.locator('.prFrame[data-shift]').count(),0)
+  await flame.selectOption('blend')
+  await field('Stack direction').selectOption('reverse')
+  assert.match(await el('.prFrame[title^="Worker.target(I)V"]').getAttribute('title'),/2 \(40%\) → 11 \(45.8%\)/)
+  await field('Stack direction').selectOption('forward')
+  await el('.prFrame[title^="Work.child"]').click()
+  assert.match(await el('.prPathDelta').innerText(),/3 \(60%\) → 0 \(0%\)/)
+  await btn('Changes').click()
+  assert.match(await el('.prChangeRow').getAttribute('title'),/child.*60% → 0% · −60 pp/)
+  await field('Sample thread').selectOption('22')
+  assert.match(await el('.prRefLabel').innerText(),/500 ms · 0/)
+  assert.match(await el('.prMain').innerText(),/No comparable signal/)
+  await field('Sample thread').selectOption('all')
+  await btn('Swap intervals').click()
+  assert.equal(await total(),'5')
+  assert.match(await el('.prRefLabel').innerText(),/500 ms – 1 s · 24/)
+  assert.match(await el('.prChangeRow').getAttribute('title'),/child.*0% → 60% · \+60 pp/)
+  await btn('Memory & GC').click()
+  assert.equal(await total(),'2 KiB')
+  assert.match(await el('.prRefLabel').innerText(),/1 s · 4 KiB/)
+  assert.match(await p.locator('.prStat').nth(1).innerText(),/−50%/)
+  await btn('Thread activity').click()
+  assert.equal(await total(),'5')
+  assert.match(await el('.prRefLabel').innerText(),/1 s · 24/)
+  await btn('Replace interval').click()
+  await btn('Zoom selection').click()
+  assert.equal(await p.locator('.prReference').count(),0)
+  assert.match(await el('.prRefLabel').innerText(),/500 ms · 5/)
+  await bars.press('Enter')
+  assert.match(await el('.prNotices').innerText(),/Intervals overlap/)
+  await btn('Clear interval').click()
+  assert.equal(await field('Compare recording').isDisabled(),true)
   await btn('Threads & locks').click()
   await btn('Hotspots').click()
   await method.click()
@@ -618,6 +735,10 @@ async function focused(){
   assert.equal(await firstThread(),'11')
   await bars.press('Home')
   assert.equal(await total(),'175 ms')
+  await btn('Pin interval').click()
+  assert.equal(await total(),'250 ms')
+  assert.match(await el('.prRefLabel').innerText(),/175 ms/)
+  await btn('Clear interval').click()
   await bars.press('Enter')
   await btn('Focus peak bin').click()
   assert.equal(await bars.getAttribute('aria-valuetext'),'250 ms to 500 ms')
@@ -639,8 +760,10 @@ async function focused(){
   assert.equal(await total(),'1.6 KiB')
   await bars.press('Home')
   assert.equal(await total(),'512 B')
-  await bars.press('ArrowRight')
+  await btn('Pin interval').click()
+  assert.match(await el('.prRefLabel').innerText(),/512 B/)
   assert.equal(await total(),'1 KiB')
+  await btn('Clear interval').click()
   assert.match(await el('.prIdentity').innerText(),/Started before this selection/)
   await el('.prIO[data-event="2"]').click()
   assert.match(await el('.prIdentity').innerText(),/End of stream/)
@@ -671,6 +794,11 @@ async function focused(){
   await field('Compare recording').selectOption('1')
   await btn('Changes').click()
   assert.ok(await el('.prContent').evaluate(node=>node.scrollWidth<=node.clientWidth+2))
+  await btn('Flame graph').click()
+  assert.ok(await el('.prContent').evaluate(node=>node.scrollWidth<=node.clientWidth+2))
+  await el('.prFrame[title^="Worker.fresh"]').click()
+  assert.match(await el('.prPathDelta').innerText(),/0 \(0%\) → 40 \(58.8%\)/)
+  await btn('Changes').click()
   await p.setViewportSize({width:1320,height:850})
   assert.match(await el('.prChangeRow').getAttribute('title'),/fresh.*0% → 58.8% · \+58.8 pp/)
   await field('Show changes').selectOption('rise')
@@ -699,7 +827,7 @@ async function focused(){
   assert.equal(await btn('Changes').count(),0)
   assert.equal(await btn('Hotspots').getAttribute('aria-pressed'),'true')
   await p.close()
-  console.log('✓ Recursive callers, line hotspots, scoped waits, I/O and EOF, zoom and normalized baseline deltas')
+  console.log('✓ Recursive callers, line hotspots, scoped waits, I/O, pinned intervals and differential flame graphs')
 }
 
 async function jvm(jsonPath){
@@ -955,6 +1083,205 @@ async function heapDump(heap){
   console.log('✓ JDK heap import, exact shared-array dominator, root path, nested declaration and redacted export')
 }
 
+function hprof(child,n){
+  const nodes=Array.from({length:n},()=>[0,16,16,1,-1,-1,1,0])
+  nodes.push([1,256,256,1,-1,-1,1,0])
+  const total=n+1
+  return {format:'impulse.hprof.1',entry:'Imported heap dump',idBytes:8,objects:total,reachable:total,
+    edges:total,roots:total,unresolved:0,skipped:0,payload:n*16+256,livePayload:n*16+256,typeCount:2,
+    labels:['app.Ring','app.Ring$'+child],nodes,ranked:[...nodes.keys()].reverse(),trimmedPaths:0,
+    classes:[[1,1,1,256,256,1,n],[0,n,n,n*16,n*16,n,0]]}
+}
+
+async function baselines(){
+  const source='// source-must-stay-private\nconst main = (x: number) -> number -> x * 2\nexport { main }\n'
+  const {p,el,field,btn,profile,record,exportJSON,importJSON,read}=await page({
+    path:'Main.cradle',source,gitBranch:'feature/performance'
+  })
+  const reboot=async root=>{
+    await p.evaluate(root=>sessionStorage.projectRoot=root,root)
+    await p.reload()
+    await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+    await profile()
+  }
+  await profile()
+  await field('x').fill('123456789.25')
+  await record()
+  const raw=await exportJSON()
+  await btn('Project baselines').click()
+  await field('Baseline name').fill('Before cache')
+  await btn('Use current branch').click()
+  await p.waitForFunction(()=>document.querySelector('[aria-label="Save under"]')?.value==='feature/performance')
+  await btn('Save baseline').click()
+  await el('.prBaseline').waitFor()
+  assert.match(await el('.prBaseline').innerText(),/feature\/performance/)
+  assert.equal(await btn('Use as baseline').isDisabled(),true)
+  await field('Baseline name').fill('Before cache')
+  await btn('Save baseline').click()
+  await el('.prError').filter({hasText:/already exists/}).waitFor()
+  await field('Baseline name').fill('Worker timing')
+  await field('Save under').selectOption('')
+  await btn('Save baseline').click()
+  await p.locator('.prBaseline').nth(1).waitFor()
+  await field('Baseline group').selectOption('feature/performance')
+  assert.equal(await p.locator('.prBaseline').count(),1)
+  assert.equal(await btn('Use as baseline').isDisabled(),true)
+  const contents=await p.evaluate(async()=>{
+    const request=indexedDB.open('impulse-profiles',1)
+    const db=await new Promise(resolve=>request.onsuccess=()=>resolve(request.result))
+    const read=(store,fn)=>new Promise(resolve=>{
+      const task=db.transaction([store]).objectStore(store)[fn]()
+      task.onsuccess=()=>resolve(task.result)
+    })
+    const result=await Promise.all([read('labels','getAllKeys'),read('labels','getAll'),read('reports','getAll')])
+    db.close()
+    return JSON.stringify(result)
+  })
+  assert.ok(contents.includes('Before cache'))
+  assert.doesNotMatch(contents,/\/fixture|123456789\.25|source-must-stay-private|Main\.cradle/)
+  await reboot('/other')
+  await btn('Project baselines').click()
+  await el('.prBaselineResults').filter({hasText:/No saved baselines/}).waitFor()
+  await reboot('/fixture')
+  const slower={...raw,series:raw.series.map(value=>value*3)}
+  await importJSON(slower)
+  await el('.prReport').waitFor()
+  for(let i=2;i<=6;i++){
+    await importJSON(hprof('Other',i))
+    await p.waitForFunction(id=>document.querySelector('[aria-label="Recording"]')?.value===id,String(i))
+  }
+  await btn('Project baselines').click()
+  assert.equal(await btn('Use as baseline').isDisabled(),true)
+  await btn('Back to #6').click()
+  await field('Recording').selectOption('1')
+  await btn('Project baselines').click()
+  await field('Baseline group').selectOption('feature/performance')
+  await btn('Use as baseline').click()
+  assert.equal(await field('Recording').inputValue(),'1')
+  assert.equal(await field('Compare recording').inputValue(),'7')
+  assert.equal(await field('Recording').locator('option').count(),6)
+  assert.match(await field('Compare recording').locator('option:checked').innerText(),/Before cache/)
+  assert.match(await el('.prReview').innerText(),/Median/)
+  assert.deepEqual(await exportJSON(),slower)
+  await btn('Project baselines').click()
+  await field('Baseline group').selectOption('feature/performance')
+  await btn('Open').click()
+  assert.equal(await field('Recording').inputValue(),'7')
+  assert.match(await el('.prNotices').textContent(),/Saved baseline/)
+  assert.deepEqual(await exportJSON(),raw)
+  await btn('Project baselines').click()
+  await btn('Delete Before cache').click()
+  await btn('Cancel').click()
+  assert.equal(await p.locator('.prBaseline').count(),2)
+  await btn('Delete Before cache').click()
+  await btn('Delete baseline').click()
+  await p.waitForFunction(()=>document.querySelectorAll('.prBaseline').length===1)
+  await p.setViewportSize({width:390,height:740})
+  assert.ok(await el('.prLibrary').evaluate(node=>node.scrollWidth<=node.clientWidth+1))
+  await reboot('/fixture')
+  await btn('Project baselines').click()
+  await el('.prBaseline').waitFor()
+  assert.doesNotMatch(await read(),/Before cache/)
+  await btn('Open').click()
+  assert.deepEqual(await exportJSON(),raw)
+  await p.addInitScript(()=>Object.defineProperty(window,'indexedDB',{value:null}))
+  await reboot('/fixture')
+  await btn('Project baselines').click()
+  await el('.prError').filter({hasText:/Use JSON export/}).waitFor()
+  await btn('New recording').click()
+  await importJSON(raw)
+  await el('.prNotices').filter({hasText:/Opened from file/}).waitFor()
+  assert.deepEqual(await exportJSON(),raw)
+  await p.close()
+  console.log('✓ Opt-in local baselines, branch groups, project isolation, reload, private storage, compatible comparisons and deletion')
+}
+
+async function growth(){
+  const {p,el,btn,field,profile,read,importJSON}=await page()
+  await profile()
+  const histogram=(i,partial=false)=>{
+    const rows=[
+      ['app.Cache',[1,3,5,7,9][i],64],['app.Plateau',[1,1,2,3,4][i],128],
+      ['app.Burst',[0,5,0,0,0][i],1024],['app.Dip',[1,4,2,3,5][i],64],
+      ['app.Transient',[0,1,2,3,0][i],32]
+    ].filter(([,n])=>n).map(([name,n,size])=>[name,n,size*n])
+    return {format:'impulse.heap.1',entry:'app.Main',instances:rows.reduce((s,row)=>s+row[1],partial?1:0),
+      bytes:rows.reduce((s,row)=>s+row[2],partial?8:0),classCount:rows.length+(partial?1:0),classes:rows}
+  }
+  async function add(data,id){
+    await importJSON(data)
+    await p.waitForFunction(id=>document.querySelector('select[aria-label="Recording"]')?.value===id,String(id))
+  }
+  const matches=()=>p.locator('.prGrowth .prItem .clip').allTextContents()
+  for(let i=0;i<4;i++){
+    await add(histogram(i),i+1)
+    assert.equal(await btn('Investigate growth').isEnabled(),i>=2)
+  }
+  await btn('Investigate growth').click()
+  assert.deepEqual(await matches(),['app.Cache','app.Transient'])
+  assert.match(await el('.prInspect').innerText(),/3 rises · 0 falls · 0 flat/)
+  assert.match(await el('.prInspect').innerText(),/\+384 B/)
+  await field('Growth pattern').selectOption('repeat')
+  assert.deepEqual(await matches(),['app.Cache','app.Plateau','app.Transient'])
+  await field('Growth pattern').selectOption('net')
+  assert.deepEqual(await matches(),['app.Cache','app.Plateau','app.Dip','app.Transient'])
+  await field('Growth pattern').selectOption('recovery')
+  assert.deepEqual(await matches(),['app.Burst','app.Dip'])
+  assert.equal(await btn('Inspect class in #1').isDisabled(),true)
+  assert.equal(await btn('Compare endpoints').count(),0)
+  await field('Minimum change').selectOption('1024')
+  assert.deepEqual(await matches(),['app.Burst'])
+  await btn('Inspect peak #2').click()
+  assert.equal(await field('Filter classes').inputValue(),'app.Burst')
+  await btn('Investigate growth').click()
+  assert.equal(await field('Minimum change').inputValue(),'1024')
+  await field('Growth measure').selectOption('total')
+  assert.equal(await field('Minimum change').inputValue(),'0')
+  await field('Growth pattern').selectOption('steady')
+  await field('Include recording #1').uncheck()
+  assert.deepEqual(await matches(),['app.Cache','app.Plateau','app.Transient'])
+  await field('Include recording #2').uncheck()
+  assert.match(await read(),/Choose at least three/)
+  await btn('Reset order').click()
+  await btn('Reverse order').click()
+  assert.deepEqual(await matches(),[])
+  await btn('Reset order').click()
+  await field('Position of #3').selectOption('1')
+  assert.deepEqual(await matches(),[])
+  await btn('Reset order').click()
+  await field('Filter growth classes').fill('trans')
+  await p.waitForFunction(()=>document.querySelectorAll('.prGrowth .prItem').length===1)
+  assert.match(await el('.prIdentity').innerText(),/app\.Transient/)
+  await field('Filter growth classes').fill('')
+  await btn('Compare endpoints').click()
+  assert.equal(await field('Compare recording').inputValue(),'1')
+  assert.equal(await field('Recording').inputValue(),'4')
+  assert.equal(await field('Filter classes').inputValue(),'app.Transient')
+  await add(histogram(4,true),5)
+  await btn('Investigate growth').click()
+  assert.deepEqual(await matches(),['app.Cache'])
+  assert.match(await read(),/2 matching names omitted/)
+  assert.equal(await btn('Compare endpoints').count(),0)
+  await btn('Back to #5').click()
+  for(const [i,n] of [1,3,7].entries())await add(hprof('Sibling',n),i+6)
+  await btn('Investigate growth').click()
+  assert.equal(await field('Growth measure').inputValue(),'retained')
+  assert.deepEqual(await matches(),['app.Ring'])
+  assert.match(await el('.prInspect').innerText(),/\+96 B/)
+  await field('Growth measure').selectOption('live')
+  assert.match(await el('.prInspect').innerText(),/\+6/)
+  await p.setViewportSize({width:390,height:740})
+  assert.ok(await el('.prContent').evaluate(node=>node.scrollWidth<=node.clientWidth+1))
+  await btn('Compare endpoints').click()
+  assert.equal(await field('Compare recording').inputValue(),'6')
+  assert.equal(await field('Recording').inputValue(),'8')
+  assert.equal(await field('Filter retained objects').inputValue(),'app.Ring')
+  await el('.prObjectLink').click()
+  assert.match(await el('.prIdentity').innerText(),/Object #1/)
+  await p.close()
+  console.log('✓ Heap growth, recovery peaks, reordered captures, partial histograms, retained payload and object links')
+}
+
 async function relationships(){
   const {p,el,btn,field,profile,exportJSON,importJSON}=await page()
   await profile()
@@ -966,15 +1293,6 @@ async function relationships(){
   })
   const histogram=n=>({format:'impulse.heap.1',entry:'app.Main',instances:n+1,bytes:n*32+4096,classCount:2,
     classes:[['app.Ring$Other',1,4096],['app.Ring',n,n*32]]})
-  const hprof=(child,n)=>{
-    const nodes=Array.from({length:n},()=>[0,16,16,1,-1,-1,1,0])
-    nodes.push([1,256,256,1,-1,-1,1,0])
-    const total=n+1
-    return {format:'impulse.hprof.1',entry:'Imported heap dump',idBytes:8,objects:total,reachable:total,
-      edges:total,roots:total,unresolved:0,skipped:0,payload:n*16+256,livePayload:n*16+256,typeCount:2,
-      labels:['app.Ring','app.Ring$'+child],nodes,ranked:[...nodes.keys()].reverse(),trimmedPaths:0,
-      classes:[[1,1,1,256,256,1,n],[0,n,n,n*16,n*16,n,0]]}
-  }
   const reports=[jfr('app.Main',3),jfr('Another JVM',2),histogram(1),histogram(3),hprof('Old',1),hprof('New',3)]
   for(const [index,data] of reports.entries()){
     await importJSON(data)
@@ -1097,10 +1415,96 @@ async function compiled(dir){
   await offline.el('.prNotices [role="alert"]').waitFor()
   await offline.importJSON({...example,stackSamples:5,inlineSamples:3,partialStacks:1})
   await offline.dialog.getByText('1 incomplete stack path',{exact:true}).waitFor()
+  assert.equal(await offline.p.locator('.prReport option[value="samples"]').count(),0)
+  const timed={...example,sampleSpanNs:80000000,sampleMarks:[
+    ...Array.from({length:7},(_,i)=>[2000000*i,0]),[40000000,-1],[41000000,-1],
+    [60000000,-2],[61000000,-2],[62000000,-2],[80000000,-2]]}
+  await offline.importJSON(timed)
+  await offline.field('Batch chart').selectOption('samples')
+  const range=offline.el('.prBars')
+  assert.deepEqual(await offline.exportJSON(),timed)
+  assert.equal(await offline.p.locator('.prSamples i').count(),4)
+  assert.equal(await offline.el('.prReadout strong').textContent(),'13')
+  const all=await offline.el('.prStats').innerText()
+  await range.press('Home')
+  assert.equal(await offline.el('.prReadout strong').textContent(),'7')
+  assert.equal(await offline.el('.prStats').innerText(),all)
+  assert.doesNotMatch(await offline.read(),/System libraries/)
+  await range.press('ArrowRight')
+  assert.equal(await offline.el('.prReadout strong').textContent(),'0')
+  assert.match(await offline.read(),/Choose another diagnostic interval/)
+  await range.press('End')
+  assert.equal(await offline.el('.prReadout strong').textContent(),'4')
+  assert.equal(await offline.p.locator('.prItem').count(),1)
+  assert.match(await offline.el('.prIdentity').innerText(),/System libraries/)
+  await range.press('Shift+ArrowLeft')
+  assert.equal(await offline.el('.prReadout strong').textContent(),'6')
+  await offline.btn('Zoom selection').click()
+  assert.equal(await offline.p.locator('.prSamples i').count(),2)
+  await offline.btn('Earlier').click()
+  assert.equal(await offline.el('.prReadout strong').textContent(),'2')
+  await offline.btn('Pin interval').click()
+  assert.match(await offline.el('.prRefLabel').innerText(),/20 ms – 60 ms · 2/)
+  assert.equal(await offline.el('.prReadout strong').textContent(),'4')
+  await offline.btn('Changes').click()
+  assert.equal(await offline.p.locator('.prChangeRow').count(),2)
+  await offline.btn('Flame graph').click()
+  assert.equal(await offline.p.locator('.prFrame[data-shift="up"]').count(),1)
+  await offline.el('.prFrame[data-shift="up"]').click()
+  assert.match(await offline.el('.prPathDelta').innerText(),/0 \(0%\) → 4 \(100%\)/)
+  assert.match(await offline.el('.prNotices').innerText(),/Unequal interval lengths/)
+  assert.equal(await offline.el('.prStats').innerText(),all)
+  assert.equal(await offline.el('.prReview').textContent(),'')
+  await offline.field('Batch chart').selectOption('wall')
+  assert.equal(await offline.p.locator('.prSamples i').count(),3)
+  assert.equal(await offline.p.locator('.prReference').count(),0)
+  assert.equal(await offline.el('.prStats').innerText(),all)
+  await range.press('Home')
+  await offline.btn('Pin interval').click()
+  assert.match(await offline.el('.prReview').innerText(),/Need 8 batches per interval/)
+  assert.equal(await offline.p.locator('.prDelta').count(),4)
+  assert.equal(await offline.p.locator('.prChangeRow').count(),0)
+  assert.equal(await offline.btn('Changes').count(),0)
+  await offline.field('Batch chart').selectOption('cpu')
+  assert.match(await offline.el('.prRefLabel').innerText(),/Batch 1 – Batch 1 · 0 ms/)
+  assert.equal(await offline.el('.prReadout strong').textContent(),'1 ms')
+  await range.press('Enter')
+  assert.match(await offline.el('.prReview').innerText(),/Select disjoint batches/)
+  await offline.field('Batch chart').selectOption('samples')
+  await range.press('Home')
+  await offline.btn('Pin interval').click()
+  await offline.field('Compare recording').selectOption('1')
+  assert.equal(await offline.p.locator('.prReference').count(),0)
+  assert.match(await offline.el('.prContext').innerText(),/baseline has no sample timeline/)
+  for(const change of [
+    r=>delete r.sampleSpanNs,r=>r.sampleMarks.shift(),r=>r.sampleMarks[0][0]=3000000,
+    r=>r.sampleMarks[0][1]=-1,r=>r.sampleMarks[0][1]=-4,r=>r.sampleMarks[0].push('extra'),
+    r=>r.sampleMarks.at(-1)[0]++,r=>r.sampleSpanNs=16e9
+  ]){
+    const invalid=structuredClone(timed)
+    change(invalid)
+    await offline.importJSON(invalid)
+    await offline.el('.prNotices [role="alert"]').waitFor()
+    assert.deepEqual(await offline.exportJSON(),timed)
+  }
   await offline.importJSON({...example,samples:0,runnerSamples:0,systemSamples:0,work:[]})
   await offline.el('.prReport').filter({hasText:/no instruction samples/}).waitFor()
+  const phases=[...Array(8).fill(1),...Array(8).fill(2)]
+  await offline.importJSON({...example,series:phases,cpuSeries:phases})
+  await offline.el('.prSamples i:nth-child(16)').waitFor()
+  await range.press('Home')
+  for(let i=1;i<8;i++)await range.press('Shift+ArrowRight')
+  await offline.btn('Pin interval').click()
+  assert.match(await offline.el('.prReview').innerText(),/Possible slowdown/)
+  assert.equal(await range.getAttribute('aria-valuetext'),'Batch 9 to Batch 16')
+  await offline.btn('Swap intervals').click()
+  assert.match(await offline.el('.prReview').innerText(),/Possible speedup/)
+  await range.press('Shift+ArrowRight')
+  assert.match(await offline.el('.prReview').innerText(),/Select disjoint batches/)
+  await offline.field('Compare recording').selectOption('')
+  assert.equal(await offline.p.locator('.prReference').count(),0)
   await offline.p.close()
-  console.log('✓ Portable native report reader, CPU timing, missing samples and malformed recordings')
+  console.log('✓ Portable native reports, interval deltas, timing review, missing samples and malformed recordings')
   if(!dir)return
   const text=await readFile(join(dir,'native.json'),'utf8').catch(error=>{
     if(error.code!=='ENOENT')throw error
@@ -1151,6 +1555,8 @@ async function compiled(dir){
   assert.equal(raw.stackSamples,native.stackSamples)
   assert.deepEqual(raw.cpuSeries,native.cpuSeries)
   assert.deepEqual(raw.series,native.series)
+  assert.equal(raw.sampleSpanNs,native.sampleSpanNs)
+  assert.deepEqual(raw.sampleMarks,native.sampleMarks)
   assert.ok(raw.work.some(row=>row.spans.some(Boolean)))
   assert.doesNotMatch(JSON.stringify(raw),/profile-argument|revision|slots|offsets|arguments|\.cradle"/)
   await field('Batch chart').selectOption('cpu')
@@ -1160,10 +1566,27 @@ async function compiled(dir){
   assert.ok(await p.locator('.prFrame').count()>1)
   await btn('Call tree').click()
   assert.ok(await p.locator('.prTreeItem').count())
+  if(raw.sampleMarks){
+    await field('Batch chart').selectOption('samples')
+    const bins=new Array(Math.ceil(raw.sampleSpanNs/20e6)).fill(0)
+    for(const [ns] of raw.sampleMarks)bins[Math.min(Math.floor(ns/20e6),bins.length-1)]++
+    assert.equal(await p.locator('.prSamples i').count(),bins.length)
+    const selected=bins.findIndex(n=>n>0)
+    await el('.prBars').press('Home')
+    for(let i=0;i<selected;i++)await el('.prBars').press('ArrowRight')
+    assert.equal(await el('.prReadout strong').textContent(),String(bins[selected]))
+    assert.ok(await p.locator('.prTreeItem').count())
+    await el('.prBars').press('Enter')
+    assert.equal(await el('.prReadout strong').textContent(),raw.samples.toLocaleString())
+  }
   await btn('New recording').click()
   await el('.prArguments input').fill('30000')
   await record()
   await field('Compare recording').selectOption('1')
+  if(raw.sampleMarks){
+    await field('Batch chart').selectOption('samples')
+    assert.equal(await p.locator('.prGhost i').count(),Math.ceil(raw.sampleSpanNs/20e6))
+  }
   await btn('Changes').click()
   assert.ok(await p.locator('.prChangeRow').count())
   await importJSON({...raw,work:[{...raw.work[0],count:-1}]})
@@ -1345,6 +1768,7 @@ try{
   await heatmap()
   await projectCode()
   await cachedSources()
+  await budgets()
   await data()
   await longInput()
   await sharedState()
@@ -1352,6 +1776,8 @@ try{
   await focused()
   await dominators()
   await relationships()
+  await growth()
+  await baselines()
   await compiled(process.env.IMPULSE_PROFILE_NATIVE_DIR||process.env.IMPULSE_PROFILE_EXTRA_DIR)
   await jvm(process.env.IMPULSE_PROFILE_JSON)
   await external(process.env.IMPULSE_PROFILE_EXTRA_DIR)

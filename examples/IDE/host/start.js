@@ -40,7 +40,7 @@ async function dispatch(id) {
     if(id==='connections')return await openConnections()
     if(id==='profiler')return await profiler.open()
     if(id==='services'||id==='database'||id==='httpClient')return await services.open(id)
-    if(['plugins','newPlugin','tryPlugin','inspectPlugin','inspectProject'].includes(id)||id.startsWith('plugin.'))return await plugins.action(id)
+    if(['plugins','visualStudio','newPlugin','tryPlugin','inspectPlugin','inspectProject'].includes(id)||id.startsWith('plugin.'))return await plugins.action(id)
     if(id==='newShell')return await macTerminal.open()
     if(jvm.handles(id))return await jvm.action(id)
     if(['quick','actions','everywhere','symbol','bookmarks'].includes(id))return palette(id)

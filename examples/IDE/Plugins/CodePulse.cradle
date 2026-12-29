@@ -1,0 +1,46 @@
+// Open Tools → Visual plugin studio to change this dashboard.
+// The state argument is local to this view. Click any column to visit the line.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Widget { id: text, kind: text, label: text, value: text, tone: text, line: number, data: number[] }
+record View { title: text, state: text, widgets: Widget[] }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "code-pulse", name: "Code Pulse", version: "1.0.0",
+    description: "Explore line widths and whitespace. Choose a chart column to select the corresponding line.",
+    language: "*", actions: [
+        Action { id: "pulse", title: "Inspect line widths", kind: "view" }
+    ]
+}
+
+const view = (action: text, source: text, language: text, event: text, value: text, state: text) -> View -> {
+    let mode = if event == "trim" { value } else { state }
+    let trimmed = mode == "on"
+    let lines = source.split("\n")
+    let widths = lines.take(128).map(s -> if trimmed { s.trim().length } else { s.length })
+    let count = widths.length
+    let long = widths.filter(width -> width > 80).length
+    let title = if lines.length > count { "First " + text(count) + " lines" } else { language + " · " + text(count) + " lines" }
+    return View { title, state: mode, widgets: [
+        Widget { id: "width", kind: "metric", label: "Over 80 characters", value: text(long), tone: if long > 0 { "warning" } else { "success" }, line: 0, data: [] },
+        Widget { id: "short", kind: "donut", label: "Within 80", value: text(count - long), tone: "accent", line: 0, data: [(count - long) / count] },
+        Widget { id: "trim", kind: "toggle", label: "Ignore outer spaces", value: if trimmed { "on" } else { "off" }, tone: "violet", line: 0, data: [] },
+        Widget { id: "map", kind: "chart", label: "Characters per line", value: "Select a column to jump", tone: "info", line: 1, data: widths }
+    ] }
+}
+export { manifest, view }
+
+test "line widths retain the original coordinates" {
+    let result = view("pulse", "a\n   hello\n", "Text", "", "", "")
+    return result.widgets[3].data[1] == 8 && result.widgets[3].line == 1
+}
+test "trim event updates the view" {
+    let result = view("pulse", "a\n   hello\n", "Text", "trim", "on", "")
+    return result.widgets[3].data[1] == 5 && result.state == "on"
+}
+test "empty editor" {
+    view("pulse", "", "Text", "", "", "").widgets[1].data[0] == 1
+}

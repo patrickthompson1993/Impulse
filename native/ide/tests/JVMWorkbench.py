@@ -39,6 +39,68 @@ fun show(box: Box): String = box.repeatTitle(3)
         assert utility.read_text() == sibling
 
 
+def mixed_types(exe, root):
+    # Use the installed SDK so this fixture can run offline, without Gradle
+    # fetching a particular Kotlin plugin or a project dependency.
+    sdk = Path(shutil.which('kotlinc') or Path.home() / 'Library/Application Support/Impulse/Toolchains/kotlinc/bin/kotlinc').resolve().parents[1]
+    assert (sdk / 'lib/kotlin-stdlib.jar').is_file()
+    files = {
+        'settings.gradle': "rootProject.name = 'TypeGraph'\ninclude ':core', ':logic', ':app'\n// mixed-types\n",
+        'build.gradle': "subprojects { apply plugin: 'java-library' }\n",
+        'core/src/main/java/relay/Gauge.java': '''package relay;
+public class Gauge {
+    public Gauge(int n) {}
+    public int read() { return 42; }
+}
+''',
+        'core/src/main/java/other/Gauge.java': '''package other;
+public class Gauge {}
+''',
+        'logic/build.gradle': """
+sourceSets.main.java.srcDir 'src/main/kotlin'
+dependencies { api project(':core'); api files('STDLIB') }
+def buildKotlin = tasks.register('buildKotlin', Exec) {
+    dependsOn ':core:classes', 'compileJava'
+    commandLine 'kotlinc', 'src/main/kotlin/motion/Meter.kt', 'src/main/kotlin/other/Meter.kt',
+        '-classpath', project(':core').file('build/classes/java/main').absolutePath,
+        '-d', file('build/classes/java/main').absolutePath
+}
+classes.dependsOn buildKotlin
+""".replace('STDLIB', str(sdk / 'lib/kotlin-stdlib.jar').replace("'", "\\'")),
+        'logic/src/main/kotlin/other/Meter.kt': '''package other
+class Meter
+''',
+        'logic/src/main/kotlin/motion/Meter.kt': '''package motion
+import relay.Gauge
+class Meter(val n: Int) {
+    fun make(): Gauge = Gauge(n)
+    fun readAll(values: List<Gauge>) = values.first().read()
+    fun unrelated() = other.Gauge()
+}
+''',
+        'app/build.gradle': "dependencies { implementation project(':logic') }\ncompileJava.dependsOn ':logic:classes'\n",
+        'app/src/main/java/app/App.java': '''package app;
+import motion.Meter;
+public class App {
+    static Meter create() { return new Meter(42); }
+    static String name() { return Meter.class.getName(); }
+    static other.Meter unrelated() { return new other.Meter(); }
+}
+'''
+    }
+    project = root / 'TypeGraph'
+    for path, source in files.items():
+        dest = project / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(source.replace('\n', '\r\n').encode())
+    result = subprocess.run([exe,'--check-window',project / 'settings.gradle'],capture_output=True,text=True,timeout=150)
+    print(result.stdout.strip(), flush=True)
+    if result.returncode or 'TYPES PASS' not in result.stdout:
+        raise RuntimeError(result.stderr[-800:] or 'Mixed Gradle navigation failed.')
+    assert all((project / path).read_bytes() == text.replace('\n','\r\n').encode() for path,text in files.items())
+    assert (project / 'app/build/classes/java/main/app/App.class').is_file()
+
+
 def hierarchies(exe, root, subset=None, change=False):
     java = {
         'Lens.java': '''package relay;
@@ -325,6 +387,106 @@ def maven(exe, root, project):
     assert list((dest / 'app/target/surefire-reports').glob('TEST-*.xml'))
 
 
+def attach(exe,root):
+    demo = root / 'Attach'
+    demo.mkdir()
+    source = demo / 'Local.java'
+    body = """public class Local {
+    public static void main(String[] args) {
+        int offset = 7;
+        System.out.println("completed "+(offset * 3));
+    }
+}
+"""
+    source.write_text(body)
+    subprocess.run(['javac','-g','-d',root,source], check=True, timeout=20)
+    child = subprocess.Popen(['java','-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0',
+                              '-cp',root,'Local'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        message = child.stdout.readline()
+        port = int(message.strip().split(' ')[-1])
+        before = body + '// debug-attach %d\n' % port
+        source.write_text(before)
+        result = subprocess.run([exe,'--check-window',source], capture_output=True, text=True, timeout=50)
+        print(result.stdout.strip())
+        if result.returncode or 'ATTACH PASS' not in result.stdout:
+            raise RuntimeError(result.stderr[-800:] or 'Attach workbench failed.')
+        output,_ = child.communicate(timeout=5)
+        assert child.returncode == 0 and 'completed 21' in output
+        assert source.read_text() == before
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def threads(exe,root):
+    demo = root / 'Threads'
+    demo.mkdir()
+    source = demo / 'Main.java'
+    before = """// debug-threads
+import java.util.concurrent.CountDownLatch;
+public class Main {
+    static volatile int sink;
+    static final CountDownLatch ready = new CountDownLatch(1);
+    static void work() {
+        int sample = 21;
+        ready.countDown();
+        while (true) {
+            sink = sample;
+            try { Thread.sleep(5); } catch (InterruptedException e) { return; }
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        var worker = new Thread(Main::work, "my-worker");
+        worker.setDaemon(true);
+        worker.start();
+        ready.await();
+        try { throw new IllegalStateException("check me"); }
+        catch (IllegalStateException ex) { System.out.println("caught"); }
+        try { throw new ArithmeticException("should skip"); }
+        catch (ArithmeticException ex) { System.out.println("[ready]"); }
+        for (int i=0; i<1600 && System.in.available()==0; i++) Thread.sleep(10);
+        if (System.in.available()==0) throw new AssertionError("Input expected");
+        System.out.println("finished");
+    }
+}
+"""
+    source.write_text(before)
+    result = subprocess.run([exe,'--check-window',source], capture_output=True, text=True, timeout=65)
+    print(result.stdout.strip())
+    if result.returncode or 'THREADS PASS' not in result.stdout:
+        raise RuntimeError(result.stderr[-800:] or 'Thread workbench failed.')
+    assert source.read_text() == before
+
+
+def debugger(exe,root):
+    demo = root / 'JDI'
+    demo.mkdir()
+    source = demo / 'Main.java'
+    before = """// debug-evaluator
+public class Main {
+    public static void main(String[] args) {
+        int offset = 7;
+        compute(offset);
+    }
+    static void compute(int bias) {
+        int[] values = {2,4,8};
+        for (int i=1;i<=4;i++) {
+            int next = i + bias;
+            System.out.println(next);
+        }
+    }
+}
+"""
+    source.write_text(before)
+    result = subprocess.run([exe,'--check-window',source], capture_output=True, text=True, timeout=65)
+    print(result.stdout.strip())
+    if result.returncode or 'DEBUG PASS' not in result.stdout:
+        raise RuntimeError(result.stderr[-800:] or 'Debugger workbench failed.')
+    assert source.read_text() == before
+
+
 def check(app):
     native = Path(__file__).resolve().parents[1]
     project = native.parents[1]
@@ -346,6 +508,7 @@ def check(app):
           return checkProject()
         }
         window.fixtureRead=path=>S.space.docs.get(path)?.source
+        window.fixtureUsages=()=>S.usages
         window.fixtureOpen=path=>openDoc(path)
         window.fixtureAnalysis=()=>jvm.liveStatus
         window.fixtureProblems=()=>S.problems
@@ -382,6 +545,15 @@ def check(app):
         if '--analysis-only' in sys.argv:
             analysis(exe, root)
             return
+        if '--debug-only' in sys.argv:
+            debugger(exe,root)
+            return
+        if '--threads-only' in sys.argv:
+            threads(exe,root)
+            return
+        if '--attach-only' in sys.argv:
+            attach(exe,root)
+            return
         if '--maven-only' in sys.argv:
             maven(exe, root, project)
             return
@@ -390,6 +562,9 @@ def check(app):
             return
         if '--classes-only' in sys.argv:
             classes(exe, root)
+            return
+        if '--types-only' in sys.argv:
+            mixed_types(exe, root)
             return
         if '--hierarchy-only' in sys.argv:
             hierarchies(exe, root, os.environ.get('IMPULSE_HIERARCHY_ONLY'))

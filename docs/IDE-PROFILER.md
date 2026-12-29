@@ -24,12 +24,27 @@ The browser engines use a fresh worker for each recording. The worker compiles t
 
 **Operations** and **Calls** come from one separate interpreter trace. Data functions show expression hits. These counts help locate repeated work. They do not assign measured time to individual functions. The time selection changes the batch summary and leaves that separate trace intact. Truncated traces carry a warning.
 
+### Check a performance budget
+
+Add this line to `Motion.cradle`. Use `ns`, `us` or `ms` for the limit.
+
+```cradle
+budget transfer(-8, 0.95) < 1 us
+```
+
+Choose **New recording → Performance budget** and select the call. Impulse fills in the function and inputs. Editing them switches to **Custom inputs** unless they match another declared call. Repeating a declaration with the same inputs uses the strictest limit.
+
+Choose **Record**. The budget compares the full run’s warmed median wall time per call with the declared limit, including the selected engine’s call overhead. A tie misses the strict `<` target. The count beside the median shows how many batch means reached or exceeded the limit. A run shorter than eight batches is inconclusive. Selecting a faster interval does not change the verdict.
+
+Select **Open budget** to jump to the declaration. A miss is a local warning and never blocks saving. Repeat under comparable load before acting. A JSON export omits the budget and its inputs, so reopening the file does not produce a new verdict.
+
 ### Profile a native Cradle executable on a Mac
 
 1. In **Execution engine**, select **Native executable · Apple Clang**. Choose an export such as `transfer` above. Enter `-8` and `0.95`, then choose **Record**. Eligible exports take up to 64 numbers or booleans and return one number or boolean. Keep the workload deterministic. Impulse rejects service calls, shared state and parallel effects. Simulation and host math are supported.
 2. Confirm **Build and profile** for code you trust. Impulse sends a snapshot of the checked workspace, including unsaved edits, to its local compiler. The temporary executables run with your account’s permissions. Source input is limited to 64 projects and 1 MiB in total. The profiler accepts no executable path from the project.
 3. Compare **Wall time** and **Process CPU time** in the batch chart. Drag across batches to inspect a period. **Peak resident** covers the whole release process, including the measurement loop. The release build time includes compiling the object and linking the executable. Preparation and the separate diagnostic build are excluded.
 4. Under **CPU samples**, inspect individual functions. Choose **Expression sites** to see the exact recorded range when debug information is available. Use **Go to source** to select the expression in the editor. Nested expressions can start at the same column, so check their end positions and the highlighted snippet. A function name without a range means the location resolves only to its declaration.
+5. Switch the batch chart to **Sample timeline**. Select an interval to filter the hotspots, caller paths, flame graph and editor heatmap together. Each bar counts diagnostic samples during 20 ms of elapsed time. The last bar can be shorter. An empty bar means no sample was captured for the current filters. Release timing tiles continue to show all batches. Switching back to wall or CPU time resets the interval.
 
 Impulse uses strict arithmetic and one lane. The release executable warms up, calibrates toward 6 ms batches and times up to 160 batches over a target of 650 ms. Each batch contains the same number of calls. The CPU measurement includes process time from the surrounding clock reads. Very fast functions can spend much of their time crossing the call boundary.
 
@@ -37,7 +52,7 @@ A separate optimized build preserves frame pointers and debug information. It re
 
 The flame graph and tree combine live callers with inline calls reported by Apple's symbol reader. A sample can contain both kinds of calls. Impulse follows up to 32 stack frames per interruption and resolves up to 8,192 distinct instruction positions. It keeps at most 128 frames per combined path and 10,000 additional caller frames across the report. The sampled leaf takes priority when a limit is reached. Watch for incomplete paths. Compiler optimizations, interruptions during a call transition and missing debug information can hide callers even on a short path.
 
-Open the same exported report offline to inspect timing and sample counts without compiling anything. Exports include function names and expression byte ranges. They omit instruction addresses, binaries, arguments, results and source. Check the source revision before following a link from an imported report.
+Open the same exported report offline to inspect timing and sample counts without compiling anything. Exports include function names, expression byte ranges and sample times relative to the start of the diagnostic run. They omit instruction addresses, binaries, arguments, results and source. Older reports with totals only still open without the sample timeline. Check the source revision before following a link from an imported report.
 
 ## Profile a JVM application
 
@@ -71,7 +86,16 @@ With the service running, choose **Heap histogram**, select its PID and confirm 
 
 Sort by **Δ size** or **Δ objects** and choose **Grew in size**, **Shrank in size**, **Added classes** or **Removed classes**. Select a class to inspect its earlier count, shallow size and source declaration when available. **Project only** includes classes and arrays matched to an unambiguous source declaration. Choose **Swap snapshots** to examine the earlier snapshot while keeping the selected class in view.
 
-The JDK histogram counts all objects, including unreachable objects awaiting collection. Each size covers the object itself and excludes its references. The report groups matching binary names across class loaders and omits object contents. Growth alone cannot establish a leak or identify which individual objects survived. On exceptionally large heaps the viewer keeps up to 16,000 of the largest classes, labels incomplete results and disables comparison.
+The JDK histogram counts all objects, including unreachable objects awaiting collection. Each size covers the object itself and excludes its references. The report groups matching binary names across class loaders and omits object contents. Growth alone cannot establish a leak or identify which individual objects survived. On exceptionally large heaps the viewer keeps up to 16,000 of the largest classes, labels incomplete results and disables two-way comparison.
+
+### Separate sustained growth from temporary spikes
+
+1. Capture a snapshot after warmup. Repeat the same workload at least twice, taking a snapshot after each repetition. Use histograms for a first pass or heap dumps for retained objects. Open three to six snapshots of the same kind with matching entry names. Dumps must share the same ID width.
+2. Choose **Investigate growth**. The times show when you opened the reports. Use the position menus or **Reverse order** to restore capture order. Uncheck any run you want to exclude.
+3. Choose the measure, pattern and minimum change. **Every step** requires a strict increase each time. **Rises with plateaus** requires at least two increases and allows no decrease. **Net increase** compares endpoints. **Fell from peak** ranks classes by the drop from their largest observed value to the last capture.
+4. Select a row. Each miniature chart scales to that class's peak. Check the actual values and step changes in the inspector. **Compare endpoints** opens the first and last complete snapshots. **Inspect peak** or a snapshot row opens a single class. For dumps, inspect its surviving objects and root paths. Follow **View allocation sites** if a matching JFR recording is open.
+
+An absent class counts as zero only in a complete class list. The growth view omits ambiguous names and any class missing from a partial report. A complete list can still merge classes loaded by different class loaders. Retained payload totals can overlap between classes. Use repeated measurements after comparable collection cycles to distinguish a growing live population from temporary allocation.
 
 ### Find what keeps an object alive
 
@@ -126,8 +150,8 @@ Impulse assigns the entire operation to its finish time. A read that ends just i
 
 ## Explore a recording
 
-- Drag across the timeline to isolate an interval. Use the arrow keys, Home or End to select a bin, Shift to extend the range and Enter to reset it. **Zoom selection** enlarges the interval. **Earlier** and **Later** move it by half a window. **Full timeline** preserves your selection as it zooms out. A comparison aligns runs by relative progress. Its totals continue to use the full baseline.
-- Sort **Hotspots** by self or inclusive weight. Self counts samples ending at a frame. Inclusive counts each stack containing the method once, including recursion. The change column compares self share in percentage points against the full baseline.
+- Drag across the timeline to isolate an interval. Use the arrow keys, Home or End to select a bin, Shift to extend the range and Enter to reset it. **Zoom selection** enlarges the interval. **Earlier** and **Later** move it by half a window. **Full timeline** preserves your selection as it zooms out. Comparing two recordings aligns runs by relative progress.
+- Sort **Hotspots** by self or inclusive weight. Self counts samples ending at a frame. Inclusive counts each stack containing the method once, including recursion. The change column compares self share in percentage points against the selected baseline.
 - In **Flame graph**, choose a frame to zoom. Width represents inclusive weight. Use the breadcrumbs to go back. Switch **From callers** to **From leaves** to trace a costly leaf back through its callers.
 - **Call tree** preserves each level of recursion. **Branch** covers the whole subtree. **Ends here** counts stacks ending at that node in the chosen direction. Use left and right to collapse or expand, up and down to move. **Expand hottest path** follows the largest child at each level.
 - In the inspector, choose **View callers** or **View callees** to start the tree at that method. JVM matches use the class, method and signature, so overloads stay separate. Each stack contributes once, starting at the innermost matching frame. **Self only** keeps stacks that end there. Hotspots show all frames on matching stacks. **All methods** removes the method filter. Cradle stack filters apply to the separate trace, and the timing chart continues to measure whole calls.
@@ -165,14 +189,35 @@ Record the same entry point with the same inputs and engine twice. Open the late
 - Select **Self** for work ending at a method or **Inclusive** for work anywhere below it. Each side shows the raw amount and its share of that run's total. The bars point left for decreases and right for increases. The default order puts the largest share movements first.
 - Select **Increases** and **≥ 5 pp** to find rises of at least five percentage points. If a method went from 20 of 100 samples to 30 of 120, its share increased from 20% to 25%, a five-point rise. The method could have stayed equally fast while another method got faster. Repeat before drawing a conclusion.
 - **Only current** and **Only baseline** mean the frame appeared in just one recording. Sampling may miss infrequent work. A line comparison needs matching line numbers across revisions. Compare methods when edits shifted code.
-- An interval or thread filter narrows the current run only. The baseline uses the whole run across all threads. Category, class and path filters apply on both sides. If either total is zero, the view explains why there is no comparable share.
+- For two recordings, an interval or thread filter narrows the current run only. The baseline uses the whole run across all threads. Category, class and path filters apply on both sides. If either total is zero, the view explains why there is no comparable share.
 - For warmed Cradle calls, **Review at** sets a separate threshold for the median time change. Impulse flags a possible slowdown or speedup only with at least eight timed batches on each side, a median change meeting the threshold, and disjoint middle halves of the batch means. These are exploratory signals. Recheck with the same workload and system load.
+
+Choose **Flame graph** to see *which callers* account for a change. Each branch compares the same chain of calls in both runs. Two calls to the same method through different callers stay separate, including recursive calls. An up arrow marks an increased share and a down arrow marks a decrease. Select a branch for both raw amounts and the change in percentage points. The method totals below it also include calls from other branches.
+
+**Mean share** gives new and vanished paths room in the same chart by averaging each path’s share of its run. **Current share** or **Baseline share** uses just one side for width, so calls missing on that side disappear. **Current · no diff** shows the ordinary flame graph. If either tree reaches 50,000 branches, narrow the selection to compare paths.
+
+### Compare two periods without restarting
+
+1. In one recording, select a quiet period on the timeline. Choose **Pin interval**. A violet band marks the baseline. Impulse selects an adjacent interval of the same width when possible.
+2. Drag over a slow period. **Changes** compares stacks as shares of their own intervals. Thread, class, event category and call filters apply to both periods. The label above the bars shows the pinned measurement. Use **Swap intervals** to inspect the other period, **Replace interval** to pin the current selection or **Clear interval** to stop. Choosing a recording to compare also replaces the pinned interval.
+3. Check the interval lengths. A longer interval may include more pauses, samples or bytes simply because it spans more time. Overlap is flagged. Release batch timing reviews require disjoint selections.
+
+In JFR, the JVM summary compares process readings from those periods across all threads. For Cradle, the **Sample timeline** compares diagnostic stacks. **Wall time** and **Process CPU time** compare warmed batches, leaving diagnostic and trace counts untouched. Switching between diagnostic and batch charts clears the pin because those measurements came from different processes.
 
 ## Keep or share a report
 
 Impulse keeps the latest six reports in memory until the workspace changes. **Export recording as JSON** writes a bounded summary. **Open JSON** accepts exported reports up to 4 MiB. Reports contain symbol and class names, stack paths, line numbers and aggregate measurements. Treat names as potentially private.
 
 The profiler omits arguments, return values, locals, source, console output and thread names. I/O reports exclude file paths, socket hosts, addresses, ports and payloads. Raw JFR files can include paths and network metadata, including in other recordings running on the same JVM. Impulse uses a private temporary directory and removes its own files after analysis, cancellation or a handled failure. The reader accepts a limited set of event fields and keeps up to 6,000 waits and 6,000 I/O events. Any dropped events or truncated paths reduce coverage.
+
+### Keep a project baseline
+
+1. In a recording toolbar, click the **Project baselines** bookmark. Name the report, then choose **Save baseline**. Saving is optional.
+2. To group results by Git branch, choose **Use current branch** before saving. Impulse looks up the branch only when requested. Check that the label matches the recording. It records the branch at save time and cannot verify the recorded commit, uncommitted changes or inputs.
+3. Record the same workload again. Open **Project baselines**, filter by group and click **Use as baseline** for a compatible target and engine. For unrelated recordings choose **Open**. The bookmark in **New recording** can also reopen saved results. Opening a saved report adds it to the six-recording session.
+4. Remove a saved copy with its trash button and **Delete baseline**. Open recordings stay in memory until evicted or the workspace changes.
+
+Stored reports use the same reduced data as JSON export. Labels and optional branch names are separate local metadata. Use neutral labels without secrets. Impulse groups the reports by a hash of the project ID and does not add the project folder path. Renaming or moving a project can change its ID. Device storage is unencrypted by Impulse and can be cleared or evicted. Keep JSON copies for durable comparisons or when using a browser picker without a stable project ID. Each project supports up to 12 saved reports and 16 MiB total, with a 4 MiB limit per report.
 
 ## Verify locally
 

@@ -49,6 +49,17 @@ const services = (() => {
       }
       return output
     }
+    // Store reference names and source ranges only. Fallback literals can
+    // themselves be credentials, including when the key looks harmless.
+    function placeholders(raw,start) {
+      const keys=[]
+      for(const match of raw.matchAll(/\$\{([A-Za-z_][\w.-]{0,159})([:}])/g)) {
+        if(keys.length>=16){output.partial=true;break}
+        const position=start+match.index+2
+        keys.push({key:match[1],fallback:match[2]===':',path,module,start:position,end:position+match[1].length})
+      }
+      return keys
+    }
     if(/\.(?:properties|ya?ml)$/i.test(path)) {
       const yaml=/\.ya?ml$/i.test(path)
       const parents=[], documents=[[]]
@@ -58,7 +69,9 @@ const services = (() => {
         const start=offset
         offset+=line.length+1
         if(line.length>8192){output.partial=true;continue}
-        if(yaml && /^---\s*(?:#.*)?$/.test(line)) { parents.length=0;documents.push([]);continue }
+        if(yaml?/^---\s*(?:#.*)?$/.test(line):/^[#!]---\s*$/.test(line)) {
+          parents.length=0;documents.push([]);continue
+        }
         if(!line.trim() || /^\s*[#!]/.test(line))continue
         const match=yaml ? /^(\s*)["']?([\w.-]+)["']?\s*:\s*(.*?)\s*$/.exec(line)
           : /^(\s*)([\w.-]+)(?:\s*[=:]\s*|\s+)(.*?)\s*$/.exec(line)
@@ -74,12 +87,15 @@ const services = (() => {
         const literal=safe.test(key)&&/^[\w.,/ -]{1,160}$/.test(value)?value:
           key==='spring.config.activate.on-profile'&&/^[\w.!()&| -]{1,160}$/.test(value)?value:''
         const position=start+line.indexOf(name)
-        documents.at(-1).push({key,literal,path,profile,module,start:position,end:position+name.length})
+        const refs=placeholders(value,start+line.indexOf(value,position-start+name.length))
+        documents.at(-1).push({key,literal,path,profile,module,refs,start:position,end:position+name.length})
         if(documents.at(-1).length>=2500){output.partial=true;break}
       }
       for(const document of documents) {
-        const on=document.find(item=>item.key==='spring.config.activate.on-profile')?.literal||profile
-        for(const property of document)output.properties.push({...property,profile:on})
+        const activation=document.find(item=>item.key==='spring.config.activate.on-profile')
+        if(activation&&!activation.literal){output.partial=true;continue}
+        const on=activation?.literal||profile
+        for(const property of document)output.properties.push({...property,profile:on,sourceProfile:profile})
       }
       return output
     }
@@ -234,10 +250,9 @@ const services = (() => {
     }
     function reference(ann,bean) {
       const item=arg(ann,'value')[0],raw=item?.value||''
-      for(const match of raw.matchAll(/\$\{([\w.-]+)(?::[^}]*)?\}/g)) {
-        const key=match[1],locate=source.indexOf(key,item.start)
-        output.references.push({key,bean:bean?.name||'',path,module,start:locate>=0?locate:item.start,end:locate>=0?locate+key.length:item.end})
-      }
+      if(!raw)return
+      for(const ref of placeholders(source.slice(item.start,item.end),item.start))
+        output.references.push({...ref,bean:bean?.name||''})
     }
     const inject=anns=>find(anns,'Autowired')||find(anns,'Inject')
     function parameter(start,end,bean,extra=[],isField=false) {
@@ -309,6 +324,59 @@ const services = (() => {
           owner:parent.type,handler:method.text,bean:parent.bean?.name||'',parameters,constraints,...loc(method)})
       }
     }
+    function memberRanges(primary,body,member) {
+      if(primary>=0&&pairs.has(primary))for(const [a,b] of split(primary+1,pairs.get(primary),true))member(a,b,true)
+      if(t(body)==='{'&&pairs.has(body)) {
+        const end=pairs.get(body)
+        for(let i=body+1;i<end;) {
+          if(t(i)===';'){i++;continue}
+          const start=i
+          while(i<end&&(t(i)==='@'||preposition(t(i))))i=t(i)==='@'?annotation(i).next:i+1
+          const first=i
+          while(i<end&&!['=',';','{','(','@'].includes(t(i))) {
+            if(kotlin&&i>first&&lines(i-1,i)&&t(i-1)!==':'&&t(i-1)!=='<')break
+            i=next(i)
+          }
+          member(start,i)
+          if(t(i)==='(') {
+            i=next(i)
+            while(i<end&&!['{',';','=','@'].includes(t(i))&&(!kotlin||!lines(i-1,i)))i=next(i)
+          }
+          if(t(i)==='=') {
+            i++
+            while(i<end&&t(i)!==';'&&(!kotlin||!lines(i-1,i)))i=next(i)
+          }
+          if(t(i)==='{'||t(i)===';')i=next(i)
+          if(i<=start)i++
+        }
+      }
+    }
+    function configurationFields(bean,primary,body) {
+      const fields=new Map()
+      const kebab=text=>text.replace(/([A-Z])([A-Z][a-z])/g,'$1-$2').replace(/([a-z0-9])([A-Z])/g,'$1-$2').replace(/_/g,'-').toLowerCase()
+      function member(start,end,constructor=false) {
+        let i=start
+        const annotations=[]
+        while(i<end&&(t(i)==='@'||preposition(t(i)))) {
+          if(t(i)==='@'){const ann=annotation(i);annotations.push(ann);i=ann.next}
+          else if(['static','transient','fun'].includes(t(i)))return
+          else i++
+        }
+        if(!constructor&&t(end)==='('||i>=end||['class','interface','enum','record'].includes(t(i)))return
+        if(find(annotations,'Value')||find(annotations,'Autowired')||find(annotations,'Inject'))return
+        const field=parameter(start,end,null,[],true)
+        if(!field)return
+        const explicit=value(find(annotations,'Name'),'value')
+        if(explicit&&!/^[\w.-]{1,128}$/.test(explicit))return
+        const key=bean.prefix+'.'+(explicit||kebab(field.name))
+        const defaulted=!!find(annotations,'DefaultValue')||t(end)==='='||tokens.slice(i,end).some(token=>token.text==='=')
+        if(fields.size>=128){output.partial=true;return}
+        fields.set(key,{key,name:field.name,type:field.type,defaulted,path,module,start:field.start,end:field.end})
+      }
+      memberRanges(primary,body,member)
+      return [...fields.values()]
+    }
+
     // JPA supports both fields and properties. Use the placement of @Id unless
     // @Access is explicit. Skip mappings whose physical layout needs a provider.
     function entityFor(name,anns,primary,body) {
@@ -369,31 +437,7 @@ const services = (() => {
           unique:isTrue(column,'unique'),generated:!!find(annotations,'GeneratedValue'),relation:association?type:'',
           reference,inferred:!explicit,...loc(tokens[at])}})
       }
-      if(primary>=0&&pairs.has(primary))for(const [a,b] of split(primary+1,pairs.get(primary),true))member(a,b,true)
-      if(t(body)==='{'&&pairs.has(body)) {
-        const end=pairs.get(body)
-        for(let i=body+1;i<end;) {
-          if(t(i)===';'){i++;continue}
-          const start=i
-          while(i<end&&(t(i)==='@'||preposition(t(i))))i=t(i)==='@'?annotation(i).next:i+1
-          const first=i
-          while(i<end&&!['=',';','{','(','@'].includes(t(i))) {
-            if(kotlin&&i>first&&lines(i-1,i)&&t(i-1)!==':'&&t(i-1)!=='<')break
-            i=next(i)
-          }
-          member(start,i)
-          if(t(i)==='(') {
-            i=next(i)
-            while(i<end&&!['{',';','=','@'].includes(t(i))&&(!kotlin||!lines(i-1,i)))i=next(i)
-          }
-          if(t(i)==='=') {
-            i++
-            while(i<end&&t(i)!==';'&&(!kotlin||!lines(i-1,i)))i=next(i)
-          }
-          if(t(i)==='{'||t(i)===';')i=next(i)
-          if(i<=start)i++
-        }
-      }
+      memberRanges(primary,body,member)
       entity.access=access(anns)||candidates.find(c=>c.item.primary)?.kind||'field'
       const selected=candidates.filter(c=>(c.access||entity.access)===c.kind)
       if(selected.length>128){entity.skipped+=selected.length-128;output.partial=true}
@@ -468,6 +512,7 @@ const services = (() => {
           const role=anns.find(item=>['SpringBootApplication','RestController','Controller','Service','Repository','Configuration','Component','Named','ControllerAdvice','RestControllerAdvice','ConfigurationProperties'].includes(item.name))
           const repo=word==='interface'&&types.some(name=>/^(?:Jpa|Crud|ListCrud|ReactiveCrud|PagingAndSorting|ListPagingAndSorting|CoroutineCrud|Mongo|ReactiveMongo)?Repository$/.test(name))
           const bean=role||repo?addBean(name,role?.name||'Spring Data',role,anns,types):null
+          if(bean?.prefix&&/^[\w.-]{1,128}$/.test(bean.prefix))bean.fields=configurationFields(bean,primary,j)
           if(bean&&primary>=0&&(kotlin||word==='record'||constructor)&&!bean.prefix)bean.inputs=params(primary,bean).filter(item=>!item.kind)
           if(primary>=0&&(word==='record'||kotlin&&t(i-1)==='data')) {
             const fields=split(primary+1,pairs.get(primary),true)
@@ -517,7 +562,7 @@ const services = (() => {
         if(word===';'||word==='=') { anns=[];declaration=i+1 }
         i=next(i)
       }
-      if(parent?.bean&&constructors.length) {
+      if(parent?.bean&&!parent.bean.prefix&&constructors.length) {
         const chosen=constructors.find(item=>item.explicit)||(constructors.length===1?constructors[0]:null)
         if(chosen)parent.bean.inputs.push(...chosen.inputs)
       }
@@ -572,6 +617,7 @@ const services = (() => {
 
   function createIndex() {
     return {routes:[],requests:[],beans:[],references:[],properties:[],entities:[],tables:[],
+      byConfig:new Map(),byField:new Map(),byPlaceholder:new Map(),
       byType:new Map(),shapes:new Map(),byBean:new Map(),byPath:new Map(),byKey:new Map(),byInput:new Map(),byReference:new Map(),
       files:0,omitted:0,partial:false,profiles:new Set(),active:'',ready:false}
   }
@@ -587,14 +633,17 @@ const services = (() => {
       if(bean.profile)for(const term of bean.profile.match(/[\w.-]+/g)||[])if(term!=='default')index.profiles.add(term)
       for(const type of bean.types)add(index.byType,type,entry)
       for(const input of bean.inputs)add(index.byInput,input.type,{input,entry})
+      for(const field of bean.fields||[])add(index.byField,propertyID(field.key),{field,entry})
     }
     for(const reference of result.references) {
       index.references.push(reference)
-      add(index.byReference,reference.key,reference)
+      add(index.byReference,propertyID(reference.key),reference)
     }
     for(const property of result.properties) {
       index.properties.push(property)
       add(index.byKey,property.key,property)
+      add(index.byConfig,propertyID(property.key),property)
+      for(const ref of property.refs)add(index.byPlaceholder,propertyID(ref.key),{ref,property})
       if(property.profile) {
         for(const term of property.profile.match(/[\w.-]+/g)||[])if(term!=='default')index.profiles.add(term)
       }
@@ -864,12 +913,23 @@ const services = (() => {
       visible.map((bean,index)=>beanLink(ctx,bean,'Step '+(index+1))),
       loop.length>visible.length?small('Showing 16 of '+loop.length+' steps.'):beanLink(ctx,entry,'Returns here'))
   }
-  function propertyFor(ctx,key,module) {
-    const entries=(ctx.index.byKey.get(key)||[]).filter(item=>item.module===module||!item.module)
-    const active=item=>item.profile&&profileMatch(item.profile,ctx.profile)===true
-    return entries.findLast(item=>item.module===module&&active(item))||
-      entries.findLast(item=>item.module===module&&!item.profile)||
-      entries.findLast(active)||entries.findLast(item=>!item.profile)
+  // Dots preserve navigation levels. Only canonical names participate in
+  // relaxed @Value lookup. Compare equivalent spellings in the inspector.
+  const propertyID=key=>key.replace(/[_-]/g,'').toLowerCase()
+  const canonicalKey=key=>/^[a-z0-9.-]+$/.test(key)
+  const receivesKey=(ref,entry)=>canonicalKey(ref.key)||ref.key===entry.key
+  function propertyFor(ctx,key,module,profile=ctx.profile,relaxed=false) {
+    const candidates=relaxed||canonicalKey(key)?ctx.index.byConfig.get(propertyID(key)):ctx.index.byKey.get(key)
+    let found,rank=-1
+    for(const item of candidates||[]) {
+      if(item.module&&item.module!==module||/(?:^|\/)src\/test\//.test(item.path))continue
+      if(item.sourceProfile&&item.sourceProfile!==(profile||'default'))continue
+      if(item.profile&&profileMatch(item.profile,profile)!==true)continue
+      const weight=(item.module===module?16:0)+(item.sourceProfile?8:0)+
+        (/\.properties$/i.test(item.path)?4:0)+(item.profile?2:0)+(item.key===key?1:0)
+      if(weight>=rank){found=item;rank=weight}
+    }
+    return found
   }
   function settings(ctx,module) {
     const get=key=>propertyFor(ctx,key,module)?.literal||''
@@ -914,6 +974,7 @@ const services = (() => {
       ctx.back.push([ctx.tab,ctx.entry])
       if(ctx.back.length>80)ctx.back.shift()
     }
+    ctx.configCompare=null
     if(ctx.tab!==tab&&item)ctx.filters[tab]=''
     if(tab==='beans'&&item&&!ctx.review?.issues.has(item))ctx.issuesOnly=false
     ctx.tab=tab
@@ -923,6 +984,7 @@ const services = (() => {
   function goBack(ctx) {
     const previous=ctx.back.pop()
     if(!previous)return
+    ctx.configCompare=null
     ;[ctx.tab,ctx.entry]=previous
     render(ctx)
   }
@@ -999,6 +1061,7 @@ const services = (() => {
       ' FROM requests r JOIN services s ON s.id=r.service_id WHERE r.status>=400;'
     ].join('\n')
     let db,c,w,names,id,until,Database,original,committed,pending,sequence=0
+    let initialNames,priorNames,review
     async function attach(data) {
       const module=await WebAssembly.compile(data.wasm)
       const sqlite=await init({instantiateWasm(info,callback){callback(new WebAssembly.Instance(module,info))}})
@@ -1026,12 +1089,16 @@ const services = (() => {
       until=performance.now()+2000
       c.sqlite3_progress_handler(db,1000,()=>performance.now()>until?1:0,0)
     }
-    function catalog(data,sqlite) {
+    function tableCatalog() {
       const tables=db.selectObjects("SELECT name,type FROM sqlite_schema WHERE type IN ('table','view') "+
         "AND substr(name,1,7)<>'sqlite_' AND upper(substr(sql,1,20))<>'CREATE VIRTUAL TABLE' "+
         "ORDER BY type,name COLLATE NOCASE LIMIT 1025").filter(item=>item.name&&item.name.length<=1024)
       if(tables.length>1024)fail('The schema exceeds this explorer’s limit of 1,024 entries.')
-      names=new Set(tables.map(table=>table.name));id=data.id
+      return tables
+    }
+    function catalog(data,sqlite) {
+      const tables=tableCatalog()
+      initialNames=names=new Set(tables.map(table=>table.name));id=data.id
       return {name:data.name||'Relay lab · in memory',tables,id,version:sqlite.version.libVersion}
     }
     function relationships() {
@@ -1050,10 +1117,10 @@ const services = (() => {
       }
       return {links,partial:false}
     }
-    function inspect(table) {
-      if(!names.has(table))fail('Select a table or view in this snapshot.')
+    function inspect(table,connection=db,entries=names) {
+      if(!entries.has(table))fail('Select a table or view in this snapshot.')
       const read=(kind,object=table)=>{
-        const rows=db.selectArrays('PRAGMA main.'+kind+"('"+object.replaceAll("'","''")+"')")
+        const rows=connection.selectArrays('PRAGMA main.'+kind+"('"+object.replaceAll("'","''")+"')")
         if(rows.length>512)fail('The table exceeds this explorer’s limit of 512 entries.')
         return rows.map(row=>row.map(text=>typeof text==='string'&&text.length>1024?'':text))
       }
@@ -1100,7 +1167,7 @@ const services = (() => {
         default:return false
       }
     }
-    function previewDDL(statements) {
+    function previewDDL(statements,retain) {
       if(!Array.isArray(statements)||!statements.length||statements.length>16||
          encoder.encode(statements.join('')).length>65536)
         fail('Select one to sixteen schema statements, up to 64 KiB in total.')
@@ -1130,8 +1197,32 @@ const services = (() => {
         } catch(e) {fail('Statement '+(i+1)+' · '+e.message+' Preview discarded.')}
       })
       if(db.selectValue('PRAGMA main.foreign_key_check')!==undefined)fail('Foreign key check failed. Preview discarded.')
+      const tables=tableCatalog(),entries=new Set(tables.map(item=>item.name))
+      const changes=steps.filter(step=>!step.skipped),diff=[]
+      let bytes=encoder.encode(JSON.stringify(steps)).length
+      for(const table of new Set(changes.map(step=>step.table))) {
+        const before=names.has(table)?inspect(table,committed||original):{}
+        const after=inspect(table,db,entries)
+        const change={table,before,after}
+        bytes+=encoder.encode(JSON.stringify(change)).length
+        if(bytes>524288)fail('Review a smaller schema change. Preview discarded.')
+        diff.push(change)
+      }
+      const report={steps,diff,rolledBack:!retain,changes:changes.length,ms:performance.now()-start}
+      if(retain) {
+        if(!changes.length)fail('This script leaves the schema unchanged.')
+        db.exec('PRAGMA query_only=ON')
+        priorNames=names
+        names=entries
+        pending={...report,kind:'MIGRATION',token:String(++sequence),tables}
+        return pending
+      }
       db.exec('ROLLBACK')
-      return {steps,rolledBack:true,ms:performance.now()-start}
+      if(changes.length) {
+        report.reviewToken=String(++sequence)
+        review={token:report.reviewToken,statements}
+      }
+      return report
     }
     function bind(stmt,values=[]) {
       const count=c.sqlite3_bind_parameter_count(stmt)
@@ -1271,8 +1362,9 @@ const services = (() => {
         })
       } finally {c.sqlite3_set_authorizer(db,null,0)}
     }
-    function stage(sql,statements=null) {
+    function stage(sql,statements=null,retain=false) {
       if(pending)fail('Commit or roll back the pending change first.')
+      review=null
       const limit=32*1024*1024
       const bytes=c.sqlite3_js_db_export(db.pointer)
       if(bytes.length<100||bytes.length>limit)fail('Working copies support databases up to 32 MiB.')
@@ -1289,7 +1381,8 @@ const services = (() => {
         configure()
         db.exec('PRAGMA foreign_keys=ON; PRAGMA max_page_count='+Math.floor(limit/pageSize)+'; PRAGMA query_only=OFF; BEGIN IMMEDIATE')
         if(statements) {
-          const result=previewDDL(statements)
+          const result=previewDDL(statements,retain)
+          if(retain)return result
           db=committed||original
           draft.close()
           return result
@@ -1325,6 +1418,9 @@ const services = (() => {
         }
         case 'stage':return stage(data.sql)
         case 'migration':return stage('',data.statements||[])
+        case 'stageMigration':
+          if(!review||data.reviewToken!==review.token)fail('Run a fresh dry run before staging this migration.')
+          return stage('',review.statements,true)
         case 'commit':
         case 'rollback':
           if(!pending||data.token!==pending.token)fail('This change is no longer staged.')
@@ -1336,7 +1432,9 @@ const services = (() => {
             db.exec('ROLLBACK')
             db.close()
             db=committed||original
+            if(priorNames)names=priorNames
           }
+          priorNames=null
           pending=null
           return {done:true}
         case 'discard':
@@ -1344,6 +1442,8 @@ const services = (() => {
           committed?.close()
           committed=null
           db=original
+          names=initialNames
+          review=null
           return {done:true}
         case 'exportCopy':
           if(!committed||pending)fail('Commit to a working copy before exporting.')
@@ -2387,6 +2487,169 @@ CREATE TABLE requests (
       small('Arrows follow dependency injection from provider to consumer. Source analysis can differ from runtime conditions and auto-configuration.'))
   }
 
+  // Derive source-level hints from one method at a time. Domain and column
+  // names come from the Java/Kotlin entity index, never from database values.
+  const repositoryOperators=[
+    ['PRESENT','IsNotNull NotNull'],['NULL','IsNull Null'],['TRUE','IsTrue True'],['FALSE','IsFalse False'],
+    ['BETWEEN','IsBetween Between'],['<=','IsLessThanEqual LessThanEqual'],['>=','IsGreaterThanEqual GreaterThanEqual'],
+    ['<','IsLessThan LessThan IsBefore Before'],['>','IsGreaterThan GreaterThan IsAfter After'],
+    ['<>','IsNot Not'],['LIKE','IsLike Like'],['=','Is Equals'],
+    ['','IsContaining Containing Contains IsNotContaining NotContaining NotContains IsLikeNot NotLike IsNotLike IsStartingWith StartingWith StartsWith IsEndingWith EndingWith EndsWith IsIn In IsNotIn NotIn IsEmpty Empty IsNotEmpty NotEmpty Exists Regex MatchesRegex Matches Near Within']
+  ].flatMap(([op,suffixes])=>suffixes.split(' ').map(suffix=>({op,suffix}))).sort((a,b)=>b.suffix.length-a.suffix.length)
+  function repositoryLookup(ctx,bean,method) {
+    const model=name=>{
+      const eligible=ctx.index.entities.filter(item=>item.name===name),own=eligible.filter(item=>item.module===bean.module)
+      return own.length===1?own[0]:eligible.length===1?eligible[0]:null
+    }
+    const entity=model(bean.domain), issues=[],links=[],terms=[],order=[],parameters=new Map()
+    const {inputs,query}=method
+    const result={issues,links,terms,parameters,kind:'read',sql:'',hint:'',title:'Lookup'}
+    const blocked=reason=>{if(!result.hint)result.hint=reason}
+    const link=(entity,field)=>{if(!links.some(item=>item.field===field))links.push({entity,field})}
+    const upper=name=>name.replace(/^[a-z]/,x=>x.toUpperCase())
+    const safe=value=>value&&value.length<=120&&!/[\0-\x1f\x7f]/.test(value)&&!inlineSensitive.test(value)
+    if(!entity)blocked('A unique JPA entity is needed to resolve columns.')
+    if(/Mongo/.test(bean.repository))blocked('SQL previews are available for relational mappings.')
+    if(method.modifying)blocked('Modifying queries are available for source review only.')
+    // Resolve a direct property before splitting camel-case relation paths.
+    // Only a single owning foreign key may stand in for its associated ID.
+    function property(path,primary=false) {
+      if(!entity)return null
+      let current=entity,tail=path,owner=null
+      for(let i=0;i<4;i++) {
+        const candidates=current.fields
+        const direct=primary?candidates.filter(field=>field.primary):candidates.filter(field=>upper(field.name)===tail)
+        if(direct.length===1) {
+          const field=direct[0]
+          link(current,field)
+          if(!owner) {
+            if(field.relation)blocked('Entity-valued parameters need a provider.')
+            return field
+          }
+          if(i===1&&(owner.reference?field.column===owner.reference:field.primary&&candidates.filter(item=>item.primary).length===1))return owner
+          blocked('This property path requires a join. Use the database diagram to compose one.')
+          return field
+        }
+        const relation=!primary&&candidates.filter(field=>field.relation&&tail.startsWith(upper(field.name))&&
+          /[A-Z_]/.test(tail[field.name.length]||'')).sort((a,b)=>b.name.length-a.name.length)[0]
+        if(!relation)break
+        link(current,relation)
+        owner=relation
+        current=model(relation.relation)
+        if(!current){blocked('A related entity is missing or ambiguous.');return null}
+        tail=tail.slice(relation.name.length).replace(/^_/,'')
+      }
+      issues.push(primary?'No single identifier mapped on '+entity.name+'.':
+        'No mapped property for '+path+' on '+entity.name+'. Check spelling, inherited fields and custom mappings.')
+      return null
+    }
+    if(query) {
+      result.title=query.type
+      result.kind='declared'
+      if(query.partial) {blocked('Open the declaration to inspect dynamic or complex query text.');return result}
+      for(const name of query.properties)property(upper(name))
+      for(const label of query.labels)if(!inputs.some(item=>(item.binding||item.name)===label))
+        issues.push('No parameter named :'+label+'. Check @Param or the argument name.')
+      for(const pos of query.positions)if(pos<1||pos>inputs.length)issues.push('No argument for ?'+pos+'.')
+      if(query.labels.length||query.positions.length)for(const [i,item] of inputs.entries())
+        if(!query.labels.includes(item.binding||item.name)&&!query.positions.includes(i+1))
+          issues.push('No direct reference to '+item.name+' in the query. Check bindings and projections.')
+      blocked('Inspect the declaration to see the original query. Impulse only indexes its references.')
+      return result
+    }
+    const reserved=/^(?:find(?:All)?|delete(?:All)?|exists)ById$/.test(method.name)
+    const match=/^(find|read|get|query|search|stream|exists|count|delete|remove)(.*?)By(.*)$/.exec(method.name)
+    const [,action,subject,expression]=match||['',method.name,'','']
+    const count=action==='count',exists=action==='exists',deletes=action==='delete'||action==='remove'
+    const cap=subject.match(/(?:First|Top)(\d*)/),limit=cap?Math.min(100,Number(cap[1]||1)):100
+    result.kind=deletes||method.modifying?'write':count?'count':exists?'exists':'read'
+    result.title={write:'Modifying method',count:'Count',exists:'Existence check',read:cap?'First '+limit:'Lookup'}[result.kind]
+    if(result.kind==='write')blocked('Modifying methods are available for source review only.')
+    if(reserved&&subject==='All')blocked('This query needs a collection of identifiers.')
+    if(method.options.length)result.option=method.options.join(', ')+' is supplied at runtime.'
+    const [conditions,sort]=expression.split('OrderBy')
+    if(/(?:All)?Ignor(?:e|ing)Case/.test(expression))blocked('IgnoreCase depends on provider and collation settings.')
+    let offset=0,joiner=''
+    const pieces=conditions.replace(/AllIgnor(?:e|ing)Case/g,'').split(/(And|Or)(?=[A-Z_])/)
+    for(const [i,part] of pieces.entries()) {
+      if(!part)continue
+      if(i%2===1){joiner=part.toUpperCase();continue}
+      const token=part.replace(/Ignor(?:e|ing)Case/g,'')
+      const operator=repositoryOperators.find(item=>token.length>item.suffix.length&&token.endsWith(item.suffix))
+      const op=operator?operator.op:'=',suffix=operator?.suffix||''
+      const path=token.slice(0,token.length-suffix.length)
+      const field=property(path,reserved)
+      const arity=op==='BETWEEN'?2:['NULL','PRESENT','TRUE','FALSE'].includes(op)||/Empty$/.test(suffix)?0:1
+      const args=inputs.slice(offset,offset+arity)
+      offset+=arity
+      if(!op)blocked('The '+suffix+' predicate needs provider-specific handling.')
+      if(!field)continue
+      if(!safe(field.column)||privateField(field.column))blocked('Previews omit sensitive or unusual column names.')
+      const names=args.map(item=>{
+        const name=item.name
+        if(!/^[a-z_][a-z0-9_]{0,47}$/i.test(name)||privateField(name)||parameters.has(name))
+          blocked('Use simple, unique, non-sensitive parameter names for SQL.')
+        if(item.multiple)blocked('Collection values need a provider.')
+        const kind=cr('services.jsonKind',item.type)
+        parameters.set(name,kind==='integer'?'integer':kind==='number'?'decimal':'text')
+        return name
+      })
+      terms.push({joiner,column:field.column,op,first:names[0]||'',second:names[1]||''})
+    }
+    if(offset!==inputs.length)issues.push('Expected '+offset+' query argument'+(offset===1?'':'s')+', found '+inputs.length+'. Check the method name and parameters.')
+    if(sort)for(const token of sort.matchAll(/(.+?)(Asc|Desc)(?=[A-Z_]|$)|(.+)$/g)) {
+      const field=property(token[1]||token[3])
+      if(field) {
+        if(!safe(field.column)||privateField(field.column))blocked('Previews omit sensitive or unusual column names.')
+        order.push({column:field.column,descending:token[2]==='Desc'})
+      }
+    }
+    if(entity&&!safe(entity.table))blocked('Check the entity table name.')
+    if(entity?.schema)blocked('Use the SQL console to choose the explicitly mapped schema.')
+    if(parameters.size>32)blocked('The console accepts up to 32 parameters.')
+    if(result.kind==='count'&&(order.length||subject.includes('Distinct')))blocked('Distinct or sorted counts require provider-specific projection.')
+    if(!result.hint&&!issues.length&&entity)result.sql=cr('services.repositoryQuery',entity.table,result.kind,terms,order,limit,subject.includes('Distinct'))
+    return result
+  }
+
+  function repositoryView(ctx,bean) {
+    const methods=bean.queries
+    const selected=ctx.repositorySelection.get(bean)||0,panel=box('svc-repository-body')
+    const choices=methods.map((item,i)=>[String(i),item.name+'('+item.inputs.map(arg=>arg.type).join(', ')+')'])
+    const selector=dropdown('Repository method',choices,String(selected),value=>show(Number(value)))
+    function show(i) {
+      const method=methods[i]
+      if(!method)return
+      selector.title=method.name
+      ctx.repositorySelection.set(bean,i)
+      const analysis=repositoryLookup(ctx,bean,method)
+      const {sql,issues,links,kind,parameters,hint,title,option}=analysis
+      const preview=sql&&button('Open SQL preview',()=>{
+        if(ctx.busy||ctx.db.pending)return
+        switchDraft(ctx,{id:'',sql})
+        ctx.db.repository={sql:sql.trim(),parameters}
+        visit(ctx,'database',null)
+      },'primary','database')
+      if(preview)preview.disabled=!!ctx.busy||!!ctx.db.pending
+      const fields=links.map(({entity,field})=>sourceButton(ctx,field,entity.name+'.'+field.name+' → '+field.column,'svc-link','code'))
+      const inputs=method.inputs.map(input=>{
+        const label=input.binding&&/^[a-z_][a-z0-9_]{0,47}$/i.test(input.binding)?input.binding:input.name
+        return sourceButton(ctx,input,':'+label+' · '+input.type+(input.multiple?'[]':''),'svc-link','code')
+      })
+      panel.replaceChildren(actions(badge(title,issues.length||kind==='write'?'warn':'info'),
+        option&&small(option),grow(),sourceButton(ctx,method,'Method source')))
+      if(issues.length)panel.append(note(issues.slice(0,5).join(' ')+(issues.length>5?' More hints in the declaration.':''),'warn'))
+      if(fields.length||inputs.length)panel.append(box('svc-repository-links',
+        fields.length?group('Mapped properties',fields):null,inputs.length?group('Arguments',inputs):null))
+      if(hint)panel.append(small(hint))
+      if(sql)panel.append(el('pre','svc-derived',sql),actions(
+        small(ctx.db.pending?'Resolve the staged write first.':(kind==='exists'?'One matching row. ':'')+'Source estimate only. Review and run in SQL console.'),
+        grow(),preview))
+    }
+    show(selected)
+    return group('Repository queries · '+methods.length,box('svc-binding svc-repository',selector,panel))
+  }
+
   function beanView(ctx,entry) {
     const {index}=ctx
     const links=index.routes.filter(route=>route.bean===entry.name&&route.path===entry.path)
@@ -2399,7 +2662,7 @@ CREATE TABLE requests (
     }
     if(ctx.beanGraph)return beanGraph(ctx,entry,consumers)
     const conflicts=nameConflicts(index,entry,ctx.profile)
-    const config=entry.prefix?index.properties.filter(item=>item.key.startsWith(entry.prefix+'.')):[]
+    const config=entry.prefix?index.properties.filter(item=>propertyID(item.key).startsWith(propertyID(entry.prefix)+'.')&&(!item.module||item.module===entry.module)):[]
     const overrides=entry.profile&&!applicable(entry,ctx.profile)
     const bootstrap=entry.role==='SpringBootApplication'
     return box('svc-detail',
@@ -2415,6 +2678,7 @@ CREATE TABLE requests (
       entry.domain&&group('Domain model',index.entities.some(entity=>entity.name===entry.domain)?
         index.entities.filter(entity=>entity.name===entry.domain).slice(0,16).map(entity=>entityButton(ctx,entity)):
         small(entry.domain+' · No matching JPA entity in the project.')),
+      entry.queries?.length?repositoryView(ctx,entry):null,
       entry.aliases.length||entry.qualifiers.length?group('Declared names',actions(entry.aliases.map(name=>badge('Alias · '+name)),
         entry.qualifiers.map(name=>badge('@Qualifier · '+name,'info')))):null,
       entry.conditions.length?group('Runtime conditions',actions(entry.conditions.map(name=>badge('@'+name)))):null,
@@ -2427,7 +2691,14 @@ CREATE TABLE requests (
         .map(([item,input])=>beanLink(ctx,item,input.name+' · '+input.type))):null,
       references.length?group('Configuration values',references.slice(0,64).map(ref=>{
         const property=propertyFor(ctx,ref.key,entry.module)
-        return property?propertyLink(ctx,property):sourceButton(ctx,ref,ref.key+' · Runtime value','svc-link','knobs')
+        return actions(property?propertyLink(ctx,property):sourceButton(ctx,ref,ref.key+' · '+(ref.fallback?'Default available':'Runtime value'),'svc-link','knobs'),
+          property&&ref.fallback&&badge('Has default'),sourceButton(ctx,ref,'@Value'))
+      })):null,
+      entry.fields?.length?group('Bound fields',entry.fields.map(field=>{
+        const item=propertyFor(ctx,field.key,entry.module)
+        return actions(sourceButton(ctx,field,field.name+' · '+field.type,'svc-link','code'),
+          item?propertyLink(ctx,item):small(field.key),
+          !item&&badge(field.defaulted?'Has default':'Check at runtime',field.defaulted?'':'warn'))
       })):null,
       entry.prefix?group('@ConfigurationProperties · '+entry.prefix,
         config.length?config.slice(0,64).map(item=>propertyLink(ctx,item)):small('No matching property declarations in this workspace.')):null,
@@ -2435,18 +2706,103 @@ CREATE TABLE requests (
         .slice(0,48).map(item=>beanLink(ctx,item,item.role))):null,
       note('Connections come from source declarations. Runtime conditions, external libraries and component scans can change the active beans.'))
   }
+  function configurationComparison(ctx,entry) {
+    const state=ctx.configCompare,names=['',...Array.from(ctx.index.profiles).sort()]
+    const label=name=>name||'Default'
+    const select=dropdown('Compare profile',names.filter(name=>name!==ctx.profile).map(name=>[name,label(name)]),
+      state.against,against=>{state.against=against;render(ctx)})
+    const table=el('table','svc-config-table'),body=el('tbody')
+    const toggle=button(state.all?'Only differences':'Include inherited',()=>{
+      state.all=!state.all
+      render(ctx)
+    },'soft')
+    const filter=el('input','')
+    filter.placeholder='Filter keys'
+    filter.value=state.filter||''
+    filter.setAttribute('aria-label','Filter compared keys')
+    const headers=['Key',label(ctx.profile),label(state.against),'Change']
+    table.append(el('thead','',el('tr','',headers.map(name=>el('th','',name)))),body)
+    table.setAttribute('aria-label','Profile differences')
+    const summary=small(),more=button('Show more keys',()=>append(), 'svc-link','down')
+    const rows=[],indexes=new Set()
+    let visited=0,offset=0
+    const modules=new Set(['',entry.module])
+    // Bound the comparison to keep even generated config files responsive.
+    for(const item of ctx.index.properties) {
+      if(!modules.has(item.module))continue
+      const id=propertyID(item.key)
+      if(indexes.has(id))continue
+      indexes.add(id)
+      if(++visited>4096)break
+      const left=propertyFor(ctx,item.key,entry.module,ctx.profile,true)
+      const right=propertyFor(ctx,item.key,entry.module,state.against,true)
+      if(!left&&!right||left===right&&!state.all)continue
+      rows.push({key:(right||left).key,id,left,right})
+    }
+    let matches
+    function cell(item) {
+      if(!item)return el('td','',small('No local key'))
+      const link=button('',()=>visit(ctx,'properties',item),'svc-link')
+      const hidden=privateField(item.key)
+      link.append(span('clip',hidden?'••••':item.literal||'Open declaration'),small(fileName(item.path)))
+      link.title=item.path
+      link.setAttribute('aria-label','Inspect '+item.key+' · '+(item.profile||'Default'))
+      return el('td','',link)
+    }
+    function append() {
+      const slice=matches.slice(offset,offset+60)
+      for(const row of slice) {
+        const {key,left,right}=row
+        const publicValues=!!left?.literal&&!!right?.literal&&!privateField(key)
+        const label=cr('services.profileDifference',!!left,!!right,left===right,publicValues,publicValues&&left.literal===right.literal)
+        const tone=label==='Changed'?'info':label==='Absent'?'warn':label==='Added'?'ok':''
+        body.append(el('tr','',el('th','',code(key)),cell(left),cell(right),el('td','',badge(label,tone))))
+      }
+      offset+=slice.length
+      summary.textContent=matches.length?offset+' of '+matches.length+' keys':'No matching differences'
+      more.hidden=offset>=matches.length
+    }
+    function show() {
+      offset=0
+      state.filter=filter.value
+      const term=propertyID(filter.value.trim())
+      matches=rows.filter(row=>row.id.includes(term))
+      body.replaceChildren()
+      append()
+    }
+    filter.oninput=show
+    show()
+    return box('svc-detail',actions(badge(moduleLabel(entry),'info'),grow(),
+      button('Key details',()=>{ctx.configCompare=null;render(ctx)},'soft','back')),
+      heading('Compare profiles'),
+      actions(small('Preview'),code(label(ctx.profile)),icon('right'),select,toggle),
+      actions(filter,grow(),summary),
+      visited>4096&&note('Showing the first 4,096 keys in this module.','warn'),
+      table,more,
+      small('Only public routing literals appear here. “Different source” identifies a new declaration. Values can still match.'),
+      small('Local preview only. Test resources, imported files, environment variables and launch overrides are outside this comparison.'))
+  }
   function propertyView(ctx,entry) {
-    const related=ctx.index.byKey.get(entry.key)||[]
-    const effective=propertyFor(ctx,entry.key,entry.module)
+    const id=propertyID(entry.key)
+    const related=ctx.index.byConfig.get(id)||[]
+    const effective=propertyFor(ctx,entry.key,entry.module,ctx.profile,true)
     const selected=effective===entry
     const hidden=privateField(entry.key)
-    const uses=ctx.index.byReference.get(entry.key)||[]
-    const classes=ctx.index.beans.filter(bean=>bean.prefix&&entry.key.startsWith(bean.prefix+'.'))
+    const sameModule=item=>!entry.module||item.module===entry.module
+    const uses=(ctx.index.byReference.get(id)||[]).filter(ref=>sameModule(ref)&&receivesKey(ref,entry))
+    const placeholders=(ctx.index.byPlaceholder.get(id)||[]).filter(item=>sameModule(item.property)&&receivesKey(item.ref,entry))
+    const fields=(ctx.index.byField.get(id)||[]).filter(item=>sameModule(item.entry))
+    const classes=ctx.index.beans.filter(bean=>bean.prefix&&sameModule(bean)&&id.startsWith(propertyID(bean.prefix)+'.'))
     const value=item=>hidden?'••••':item.literal||'Open source to view'
-    const routing=/^(?:server\.port|server\.servlet\.context-path|spring\.mvc\.servlet\.path|spring\.webflux\.base-path)$/.test(entry.key)
-    const affected=routing?ctx.index.routes.filter(route=>propertyFor(ctx,entry.key,route.module)===entry):[]
+    const routing=/^(?:server\.port|server\.servlet\.contextpath|spring\.mvc\.servlet\.path|spring\.webflux\.basepath)$/.test(id)
+    const affected=routing?ctx.index.routes.filter(route=>propertyFor(ctx,entry.key,route.module,ctx.profile,true)===entry):[]
+    const compare=ctx.index.profiles.size?button('Compare profiles',()=>{
+      const against=ctx.profile?'':Array.from(ctx.index.profiles).sort()[0]
+      ctx.configCompare={against,from:ctx.profile}
+      render(ctx)
+    },'soft','compare'):null
     return box('svc-detail',
-      actions(badge(entry.profile||'Default','info'),selected&&badge('Preview value','ok'),hidden&&badge('Masked','warn'),grow(),sourceButton(ctx,entry)),
+      actions(badge(entry.profile||'Default','info'),selected&&badge('Preview value','ok'),hidden&&badge('Masked','warn'),grow(),compare,sourceButton(ctx,entry)),
       heading(entry.key),
       box('svc-stats',datum('Source',fileName(entry.path)),datum('Module',moduleLabel(entry)),datum('Declaration',value(entry))),
       group('Profile preview · '+(ctx.profile||'Default'),
@@ -2454,12 +2810,22 @@ CREATE TABLE requests (
         small('Preview uses local declarations. Runtime flags, external files and environment variables can override these values.')),
       group('Declarations',related.slice(0,80).map(item=>actions(
         button((item.profile||'Default')+' · '+item.path,()=>visit(ctx,'properties',item),'svc-link '+(entry===item?'selected':''),'file'),
-        code(value(item)),sourceButton(ctx,item,'Go to')))),
+        item.key!==entry.key&&code(item.key),code(value(item)),sourceButton(ctx,item,'Go to')))),
+      !hidden&&entry.refs.length?group('Placeholder sources',entry.refs.map(ref=>{
+        const source=propertyFor(ctx,ref.key,entry.module)
+        const label=privateField(ref.key)?'Masked reference':ref.key
+        return actions(source&&!privateField(ref.key)?propertyLink(ctx,source):sourceButton(ctx,ref,label,'svc-link','knobs'),
+          ref.fallback&&badge('Has default'),!source&&badge('Runtime value'))
+      })):null,
+      placeholders.length?group('Referenced by',placeholders.slice(0,64).map(item=>actions(
+        propertyLink(ctx,item.property),item.ref.fallback&&badge('Has default'),sourceButton(ctx,item.ref,'Placeholder')))):null,
       uses.length?group('@Value references',uses.slice(0,64).map(ref=>{
         const bean=provider(ctx.index,ref)
-        return actions(sourceButton(ctx,ref,fileName(ref.path)),bean&&beanLink(ctx,bean,bean.role))
+        return actions(sourceButton(ctx,ref,fileName(ref.path)),ref.fallback&&badge('Has default'),bean&&beanLink(ctx,bean,bean.role))
       })):null,
-      classes.length?group('Bound configuration',classes.slice(0,32).map(bean=>beanLink(ctx,bean,bean.prefix))):null,
+      fields.length?group('Bound fields',fields.slice(0,64).map(item=>actions(
+        sourceButton(ctx,item.field,item.field.name+' · '+item.field.type,'svc-link','code'),beanLink(ctx,item.entry,'@ConfigurationProperties')))):null,
+      classes.length&&!fields.length?group('Bound configuration',classes.slice(0,32).map(bean=>beanLink(ctx,bean,bean.prefix))):null,
       affected.length?group('Used in local request previews',affected.slice(0,32).map(route=>routeLink(ctx,route))):null,
       hidden?note('Sensitive configuration stays in the source file. The explorer indexes keys only.'):null)
   }
@@ -2508,7 +2874,16 @@ CREATE TABLE requests (
       }
       return {entries,state:data.status,partial}
     }
-    for(const [key,app] of items(data?.contexts,8)) {
+    const contexts=[...items(data?.contexts,8)]
+    const slots=new Map(contexts.map(([name],i)=>[name,i]))
+    const parents=contexts.map(([,app],i)=>{
+      if(app?.parentId==null)return -1
+      const parent=slots.get(app.parentId)
+      if(parent!==i&&parent!==undefined)return parent
+      partial=true
+      return -1
+    })
+    for(const [key,app] of contexts) {
       const body=app?.[kind]
       if(!body||typeof body!=='object'||Array.isArray(body))continue
       found=true
@@ -2520,7 +2895,7 @@ CREATE TABLE requests (
           if(Array.isArray(values)&&result.length!==values.length)partial=true
           return result
         }
-        add({name,type:bean.type,scope:label(bean.scope)||'unknown',dependencies:refs(bean.dependencies,24),aliases:refs(bean.aliases,8),context})
+        add({name,type:bean.type,scope:label(bean.scope)||'unknown',dependencies:refs(bean.dependencies,24),aliases:refs(bean.aliases,8),context,slot:slots.get(key)})
       }
       else for(const key of ['dispatcherHandlers','dispatcherServlets'])for(const [,handlers] of items(body[key],16)) {
         for(const {details} of list(handlers,2048).filter(Boolean)) {
@@ -2538,7 +2913,7 @@ CREATE TABLE requests (
       }
     }
     if(!found)throw invalid()
-    return {partial,entries}
+    return kind==='beans'?{partial,entries,parents}:{partial,entries}
   }
 
   function runtimeCompare(index,kind,report) {
@@ -2578,6 +2953,119 @@ CREATE TABLE requests (
     return rows.sort((a,b)=>category[a.category]-category[b.category]||a.label.localeCompare(b.label))
   }
 
+  // Names are scoped to an application context. An alias in a child
+  // shadows a same-named bean in its parent, never one in a sibling.
+  function runtimeLinks(snapshot) {
+    if(snapshot.wiring)return snapshot.wiring
+    const records=new Map(),groups=new Map()
+    const parents=snapshot.report.parents||[]
+    for(const row of snapshot.rows)if(row.actual) {
+      const bean=row.actual
+      records.set(row,{needs:[],consumers:[]})
+      if(!groups.has(bean.slot))groups.set(bean.slot,new Map())
+      const group=groups.get(bean.slot)
+      for(const name of new Set([bean.name,...bean.aliases])) {
+        if(!group.has(name))group.set(name,[])
+        group.get(name).push(row)
+      }
+    }
+    for(const [consumer,record] of records) {
+      for(const name of new Set(consumer.actual.dependencies)) {
+        let slot=consumer.actual.slot
+        const visited=new Set()
+        let matches=[]
+        while(Number.isInteger(slot)&&slot>=0&&slot<8&&!visited.has(slot)) {
+          visited.add(slot)
+          matches=groups.get(slot)?.get(name)||[]
+          if(matches.length)break
+          slot=parents[slot]
+        }
+        const provider=matches.length===1?matches[0]:null
+        const edge={provider,consumer,name,ambiguous:matches.length>1,
+          parent:slot!==consumer.actual.slot,candidates:matches.length}
+        record.needs.push(edge)
+        if(provider)records.get(provider).consumers.push(edge)
+      }
+    }
+    snapshot.wiring=records
+    return records
+  }
+  function visitRuntimeSource(ctx,source,tab='beans') {
+    ctx.back.push(['runtime',null])
+    if(ctx.back.length>80)ctx.back.shift()
+    if(tab==='beans')ctx.beanGraph=false
+    visit(ctx,tab,source)
+  }
+  function runtimeGraph(ctx,state,snapshot) {
+    const focus=snapshot.focus
+    const record=runtimeLinks(snapshot).get(focus)
+    const previous=snapshot.history||[]
+    const show=(row,history=[])=>{
+      snapshot.focus=row
+      snapshot.history=history
+      render(ctx)
+    }
+    const find=name=>{
+      state.scope='all';state.filter=name
+      show(null)
+    }
+    function sources(row) {
+      if(!row?.sources.length)return small('No matching declaration in the project.')
+      const list=actions()
+      for(const item of row.sources.slice(0,4)) {
+        list.append(button(item.name,()=>visitRuntimeSource(ctx,item),'svc-link','box'),
+          sourceButton(ctx,item,fileName(item.path),'svc-link'))
+        if(item.profile)list.append(badge('@Profile · '+item.profile))
+      }
+      if(row.sources.length>4)list.append(small('+'+(row.sources.length-4)+' possible declarations'))
+      return list
+    }
+    function trace(edge) {
+      const {provider,consumer}=edge
+      if(!provider?.same||!consumer.same||provider.sources.length!==1||consumer.sources.length!==1)return null
+      const from=provider.sources[0],to=consumer.sources[0]
+      const matches=[]
+      for(const input of to.inputs.slice(0,64)) {
+        if(!from.types.includes(input.type))continue
+        const choice=binding(ctx.index,input,ctx.profile)
+        if(choice.items.includes(from))matches.push(input)
+      }
+      return matches.length?actions(small('Possible injection sites'),matches.slice(0,4).map(input=>
+        sourceButton(ctx,input,to.name+'.'+input.name,'svc-link','code'))):
+        small('No direct source injection matched in the preview profile. This dependency may be configured at runtime.')
+    }
+    function relation(edge,incoming) {
+      const {consumer,provider,name}=edge
+      const node=incoming?consumer:provider
+      const alias=!!provider&&provider.label!==name
+      const evidence=cr('services.runtimeRelationship',edge.candidates,edge.parent,alias)
+      const extra=node?.actual
+      const title=node?.label||name
+      return {title,icon:node?'box':'warning',warning:!node,subtitle:extra?.context||'Unresolved',hint:evidence,
+        detail:()=>box('svc-graph-card',
+          actions(code(provider?.label||name),icon('forward'),code(consumer.label),badge(evidence,node?'info':'warn'),
+            alias&&badge('Alias · '+name)),
+          node?[code(node.detail),sources(node),trace(edge)]:
+            small(edge.ambiguous?'Several beans declare this name in one context. Select the provider explicitly.':
+              'This name was reported as a dependency. No matching provider was found in this context or its recorded parents.'),
+          actions(button('Filter by '+name,()=>find(name),'svc-link','search'),grow(),
+            node&&node!==focus&&button('Focus '+title,()=>show(node,[...previous,focus].slice(-32)),'soft','nodes')))}
+    }
+    const row=focus.actual
+    const center={title:focus.label,subtitle:row.context,hint:row.scope,icon:'box'}
+    const left=record.needs.map(edge=>relation(edge,false))
+    const right=record.consumers.map(edge=>relation(edge,true))
+    return box('svc-detail svc-runtime-graph',
+      actions(button('Bean list',()=>show(null),'svc-link','back'),
+        previous.length>0&&button('Previous focus',()=>show(previous.at(-1),previous.slice(0,-1)),'soft','back'),grow(),
+        badge('Runtime · '+cr('services.runtimeEvidence',true,focus.sources.length,!!focus.same),'info')),
+      actions(el('strong','',focus.label),code(focus.detail),grow(),sources(focus)),
+      row.aliases.length>0&&actions(small('Aliases'),row.aliases.map(name=>badge(name))),
+      relationshipGraph({center,left,right,before:'Needs',after:'Used by',empty:'No direct connections were reported in this snapshot.'}),
+      small('Edges follow Actuator dependency names and aliases, within a context first and then its parents. Source matches are hints.'+
+        (snapshot.report.partial?' Some runtime names or entries were omitted.':'')))
+  }
+
   function runtimeObservation(ctx,kind,entry) {
     const state=ctx.runtime
     const snapshot=state?.reports.get(kind)
@@ -2587,7 +3075,15 @@ CREATE TABLE requests (
     const evidence=cr('services.runtimeEvidence',!!observation.actual,observation.sources.length,!!observation.same)
     return actions(badge('Runtime · '+evidence,evidence==='Both'?'ok':'info'),
       small([snapshot.url?'Loopback':'JSON',snapshot.time,observation.actual?.context].filter(Boolean).join(' · ')),
-      grow(),button('Compare runtime',()=>{
+      grow(),kind==='beans'&&rows.length===1&&observation.actual&&button('Runtime graph',()=>{
+        snapshot.focus=observation
+        snapshot.history=[]
+        state.kind=kind
+        visit(ctx,'runtime',null)
+      },'soft','nodes'),
+      button('Compare runtime',()=>{
+        snapshot.focus=null
+        snapshot.history=[]
         state.filter=observation.label;state.kind=kind;state.scope='all'
         visit(ctx,'runtime',null)
       },'soft','pulse'))
@@ -2716,7 +3212,8 @@ CREATE TABLE requests (
           note('No individual component statuses were reported.'),
         reading.report.partial&&small('Some component names or statuses were omitted.'),
         small('Only status values are displayed. Health details and error messages are excluded.')))
-    } else view.append(runtimeResults(ctx,state,reading))
+    } else if(kind==='beans'&&reading.focus)view.append(runtimeGraph(ctx,state,reading))
+    else view.append(runtimeResults(ctx,state,reading))
     return box('svc-runtime',controls,view)
   }
 
@@ -2730,7 +3227,8 @@ CREATE TABLE requests (
     const scope=dropdown('Runtime comparison',Object.entries({all:'All',linked:'Linked',runtime:'Runtime only',source:'Source only'})
       .map(([key,label])=>[key,label+' · '+counts[key]]),state.scope,value=>{state.scope=value;fill()})
     const count=small(),list=box('svc-runtime-list')
-    function rowView({actual,sources,same,label,detail}) {
+    function rowView(row) {
+      const {actual,sources,same,label,detail}=row
       const evidence=cr('services.runtimeEvidence',!!actual,sources.length,!!same)
       const tone=evidence==='Both'?'ok':evidence==='Runtime only'||evidence==='Source only'?'':'warn'
       const entry=box('svc-runtime-item',
@@ -2738,15 +3236,20 @@ CREATE TABLE requests (
           span('clip',label),grow(),badge(evidence,tone)),
         box('svc-runtime-code',span('clip',detail),grow(),actual&&small([actual.context,actual.scope].filter(Boolean).join(' · '))))
       entry.title=label+'\n'+detail
+      if(!routes&&actual) {
+        const graph=button('Runtime graph',()=>{
+          snapshot.focus=row
+          snapshot.history=[]
+          render(ctx)
+        },'svc-link','nodes')
+        graph.setAttribute('aria-label','Runtime graph · '+label)
+        entry.querySelector('.svc-runtime-title').append(graph)
+      }
       if(sources.length) {
         const links=actions()
         for(const source of sources.slice(0,8)) {
           const title=routes?source.owner+'.'+source.handler:source.name
-          const buttonNode=button(title,()=>{
-            ctx.back.push(['runtime',null])
-            if(ctx.back.length>80)ctx.back.shift()
-            visit(ctx,routes?'routes':'beans',source)
-          },'svc-link',routes?'globe':'box')
+          const buttonNode=button(title,()=>visitRuntimeSource(ctx,source,routes?'routes':'beans'),'svc-link',routes?'globe':'box')
           buttonNode.title=source.path
           links.append(buttonNode,sourceButton(ctx,source,fileName(source.path),'svc-link'))
           if(!routes&&source.profile)links.append(badge('@Profile · '+source.profile))
@@ -2875,7 +3378,7 @@ CREATE TABLE requests (
     const back=ib('Back to previous item','back',()=>goBack(ctx))
     back.disabled=!ctx.back.length
     const sidebar=box('svc-side',box('svc-list-head',actions(back,filter),tab==='beans'?auditActions(ctx):null,count),list)
-    const detail=tab==='requests'?requestFileView(ctx,ctx.entry):tab==='routes'?routeView(ctx,ctx.entry):tab==='beans'?beanView(ctx,ctx.entry):propertyView(ctx,ctx.entry)
+    const detail=tab==='requests'?requestFileView(ctx,ctx.entry):tab==='routes'?routeView(ctx,ctx.entry):tab==='beans'?beanView(ctx,ctx.entry):ctx.configCompare?configurationComparison(ctx,ctx.entry):propertyView(ctx,ctx.entry)
     const split=box('svc-split',sidebar,detail)
     fill()
     requestAnimationFrame(()=>{if(ctx.alive()&&list.isConnected)list.querySelector('.selected')?.scrollIntoView({block:'nearest'})})
@@ -2973,6 +3476,7 @@ CREATE TABLE requests (
     next.query=prev.query
     next.view='console'
     next.draft=prev.draft
+    next.repository=prev.repository
   }
   function offlineCatalog(ctx) {
     const list=new Map()
@@ -3026,20 +3530,96 @@ CREATE TABLE requests (
     if(ctx.busy||!isPostgres(db)||!db.selected)return
     db.page.error=''
     await operation(ctx,'Preparing the PostgreSQL plan…',async()=>{
-      db.page.plan=(await sqlCall(ctx,'pgExplain',pageOptions(db))).plan
+      const result=await sqlCall(ctx,'pgExplain',pageOptions(db))
+      db.page.plan=result.plan
+      db.page.planPartial=result.partial
     },error=>{db.page.error=error})
     renderIfDatabase(ctx)
   }
-  function postgresPlan(ctx,page) {
-    const nodes=page.plan.map(step=>{
-      const line=box('svc-plan-step',actions(badge(step.type,step.type==='Seq Scan'?'warn':'info')),
-        small(Number(step.rows).toLocaleString()+(Number(step.rows)===1?' estimated row · cost ':' estimated rows · cost ')+Number(step.cost).toFixed(2)))
-      line.style.marginInlineStart=Math.min(6,step.depth)*11+'px'
-      return line
+  // The text in SQLite's EXPLAIN QUERY PLAN is for human inspection and
+  // varies across releases. Classify only familiar prefixes and show the raw
+  // step as well. A pinned plan keeps aggregate numbers, never SQL or values.
+  function planOperation(text,pg) {
+    if(pg) {
+      if(text==='Seq Scan')return 'scan'
+      if(/^(?:Index (?:Only )?Scan|Bitmap (?:Index|Heap) Scan)$/.test(text))return 'lookup'
+      if(/^(?:Incremental )?Sort$/.test(text))return 'sort'
+      if(text==='Nested Loop'||/ Join$/.test(text))return 'join'
+      if(text==='Aggregate'||text==='Group')return 'group'
+      if(text==='Materialize'||text==='Memoize')return 'buffer'
+      if(text==='Limit')return 'limit'
+    }else {
+      if(/^SEARCH\b/.test(text))return 'lookup'
+      if(/^SCAN\b/.test(text))return /\bUSING (?:COVERING )?INDEX\b/.test(text)?'index':'scan'
+      if(/^USE TEMP B-TREE\b/.test(text))return 'sort'
+      if(/^MATERIALIZE\b/.test(text))return 'buffer'
+    }
+    return 'other'
+  }
+  function planSteps(plan,pg) {
+    if(pg)return plan.map(item=>({...item,kind:planOperation(item.type,true)}))
+    const depths=new Map(),labels={scan:'Scan',index:'Index scan',lookup:'Lookup',sort:'Temp tree',buffer:'Materialize'}
+    return plan.rows.map(row=>{
+      const [id,parent]=row,detail=cellText(row[3])
+      const depth=parent?(depths.get(parent)??-1)+1:0
+      depths.set(id,depth)
+      const kind=planOperation(detail,false)
+      return {type:labels[kind]||'Step '+id,kind,id,depth,detail}
     })
-    return box('svc-plan-box',actions(badge('PostgreSQL plan','info'),page.planSql&&span('clip',page.planSql),grow(),
-      ib('Close query plan','x',()=>{page.plan=null;renderIfDatabase(ctx)})),
-      box('svc-plan',nodes),small(page.planSql?'Estimates only. The query was planned without execution.':'Estimates for this page and filter. No ANALYZE.'))
+  }
+  function planSummary(steps,pg) {
+    const count=kind=>steps.filter(it=>it.kind===kind).length
+    const numbers=[['Steps',steps.length],['Scans',count('scan')],['Lookups',count('lookup')]]
+    if(pg)numbers.push(['Sorts',count('sort')],['Joins',count('join')],['Est. rows',steps[0]?.rows],['Total cost',steps[0]?.cost])
+    else numbers.push(['Index scans',count('index')],['Temp trees',count('sort')])
+    return numbers.filter(row=>Number.isFinite(row[1]))
+  }
+  function planComparison(previous,current) {
+    const table=el('table','svc-plan-delta',el('thead','',el('tr','',['Metric','Pinned','Current','Change'].map(name=>el('th','',name)))))
+    table.setAttribute('aria-label','Compare query plans')
+    const scores=new Map(previous),body=el('tbody')
+    for(const [label,value] of current) {
+      const before=scores.get(label)
+      if(!Number.isFinite(before))continue
+      const decimals=label==='Total cost'?2:0
+      const show=n=>n.toLocaleString(undefined,{minimumFractionDigits:decimals,maximumFractionDigits:decimals})
+      const delta=value-before
+      const change=delta?(delta>0?'+':'−')+show(Math.abs(delta)):'—'
+      body.append(el('tr',delta?'changed':'',el('th','',label),el('td','',show(before)),el('td','',show(value)),el('td','',change)))
+    }
+    table.append(body)
+    return table
+  }
+  function queryPlan(ctx,page,pg) {
+    const steps=planSteps(page.plan,pg)
+    const partial=pg?page.planPartial:page.plan.truncated||page.plan.clipped
+    const totals=planSummary(steps,pg)
+    const details=box('svc-plan')
+    const toggle=button(ctx.db.baseline?'Unpin plan':'Pin plan',()=>{
+      ctx.db.baseline=ctx.db.baseline?null:totals
+      renderIfDatabase(ctx)
+    },'soft')
+    toggle.disabled=!!partial&&!ctx.db.baseline
+    toggle.title=ctx.db.baseline?'Forget the comparison numbers':'Keep these numbers to compare the next plan on this connection'
+    if(partial)details.append(note('Partial plan. Compare complete plans only.','warn'))
+    else if(ctx.db.baseline)details.append(planComparison(ctx.db.baseline,totals))
+    else details.append(actions(...totals.filter(([name,value])=>value&&name!=='Total cost'&&name!=='Est. rows').map(([name,value])=>badge(name+' '+value))))
+    for(const step of steps) {
+      const line=el('details','svc-plan-step')
+      const title=el('summary','',badge(step.type,step.kind==='sort'?'warn':'info'))
+      if(pg) {
+        if(step.table)title.append(code(step.table))
+        if(step.parallel)title.append(badge('Parallel','info'))
+        title.append(small(Number(step.rows).toLocaleString()+(Number(step.rows)===1?' estimated row · cost ':' estimated rows · cost ')+Number(step.cost).toFixed(2)))
+      }else title.append(code(step.detail))
+      line.append(title,small(cr('services.planHint',step.kind)))
+      if(pg&&Number.isFinite(step.startup))line.append(small('Startup cost '+step.startup.toFixed(2)+' · estimated width '+Number(step.width).toLocaleString()+' bytes per row'))
+      line.style.marginInlineStart=Math.min(6,step.depth)*11+'px'
+      details.append(line)
+    }
+    return box('svc-plan-box',actions(badge(pg?'PostgreSQL plan':'Query plan','info'),page.planSql&&span('clip',page.planSql),grow(),toggle,
+      ib('Close query plan','x',()=>{page.plan=null;renderIfDatabase(ctx)})),details,
+      small(pg?'Estimates only. Costs include child work and use planner units.':'SQLite · '+Number(page.plan.ms).toFixed(2)+' ms to read the plan. Select a step for details.'))
   }
   function renderIfDatabase(ctx) {
     if(ctx.alive()&&ctx.tab==='database')render(ctx)
@@ -3211,7 +3791,7 @@ CREATE TABLE requests (
 
   async function openTable(ctx,selected,view='rows') {
     const db=ctx.db
-    if(ctx.busy||!db.info)return
+    if(ctx.busy||!db.info||db.pending?.migration)return
     if(!db.info.tables.some(item=>item.name===selected)) {
       db.error='Table not found. Refresh the catalog or choose another database.'
       renderIfDatabase(ctx)
@@ -3231,7 +3811,7 @@ CREATE TABLE requests (
   }
   function tableView(ctx,view) {
     const db=ctx.db
-    if(!db.info||ctx.busy)return
+    if(!db.info||ctx.busy||db.pending?.migration)return
     if(view==='console'&&isPostgres(db)&&!db.query&&!db.history.length) {
       const target=db.selected||db.info.tables[0]?.name
       if(target)db.query=cr('services.inspectQuery',target)
@@ -3263,6 +3843,7 @@ CREATE TABLE requests (
     db.view='console'
     db.source=null
     db.originalQuery=db.query
+    db.originalTables=db.info.tables
     if(db.sample&&db.query===illustratedQuery)db.query='UPDATE requests SET status = 200 WHERE status = 503;'
     clearQueryResults(db)
     renderIfDatabase(ctx)
@@ -3306,13 +3887,17 @@ CREATE TABLE requests (
     const db=ctx.db
     if(ctx.busy||!db.work||!db.pending)return
     db.error=''
-    const {token,draft,grid,locked}=db.pending
+    const {token,draft,grid,locked,migration,tables,diff}=db.pending
     if(locked&&action!=='rollback')return
     await operation(ctx,action==='rollback'?'Rolling back…':'Committing to the private copy…',async()=>{
       await sqlCall(ctx,action,{token})
       if(action==='commit') {
         db.commits++
         db.feedback='Committed in memory. Export to keep the copy.'
+        if(migration) {
+          replaceCatalog(ctx,tables,diff)
+          db.feedback='Schema committed to the private copy. Export to keep your changes.'
+        }
       } else {
         db.query=draft
         db.feedback='Rolled back the staged change.'
@@ -3341,6 +3926,8 @@ CREATE TABLE requests (
       db.confirm=db.feedback=db.error=''
       db.work=false
       db.commits=0
+      if(db.originalTables)replaceCatalog(ctx,db.originalTables)
+      db.originalTables=null
       db.query=db.originalQuery
       db.originalQuery=''
       db.source=null
@@ -3389,6 +3976,12 @@ CREATE TABLE requests (
     const detail=box('svc-transaction')
     if(db.pending) {
       const pending=db.pending
+      if(pending.migration) {
+        detail.append(actions(badge('Schema staged','warn'),small('Private transaction · Foreign keys checked'),
+          grow(),button('Roll back',()=>settleCopy(ctx,'rollback'),'soft'),
+          button('Commit to copy',()=>settleCopy(ctx,'commit'),'primary')))
+        return detail
+      }
       const review=el('details','svc-statement',
         el('summary','',pending.kind+' · '+pending.table+' · '+pending.changes+' row'+(pending.changes===1?'':'s')),
         el('pre','svc-preview',pending.statement))
@@ -3487,7 +4080,8 @@ CREATE TABLE requests (
     if(!names.length)db.bindings=null
     else if(db.bindings?.input!==input) {
       db.pin=null
-      db.bindings={input,values:names.map(name=>({name,kind:'text',value:''})),explain,revision:uid(),focus:true}
+      const kinds=db.repository?.sql===input?db.repository.parameters:null
+      db.bindings={input,values:names.map(name=>({name,kind:kinds?.get(name)||'text',value:''})),explain,revision:uid(),focus:true}
       renderIfDatabase(ctx)
       return
     }
@@ -3508,6 +4102,7 @@ CREATE TABLE requests (
         if(!ctx.alive())return
         if(explain) {
           db.plan=pg?result.plan:result
+          db.planPartial=result.partial
           db.planSql=input
           db.planRevision=revision
           if(db.recent!==input||(db.resultRevision||'')!==revision)db.results=null
@@ -3688,6 +4283,112 @@ CREATE TABLE requests (
     if(bad)return {error:'Unsupported statement on line '+bad.line+'. Select only CREATE TABLE, CREATE INDEX or ALTER TABLE ADD COLUMN. No part of the script was run.'}
     return {script}
   }
+  function replaceCatalog(ctx,tables,diff=[]) {
+    const {db}=ctx
+    db.info={...db.info,tables}
+    db.relations=null
+    db.schemas.clear()
+    for(const item of diff)db.schemas.set(item.table,item.after)
+    if(!tables.some(item=>item.name===db.selected))db.selected=''
+    db.trail=[]
+    db.page=freshPage()
+    retainSchemaHints(ctx)
+  }
+  // A dry run carries the only handle accepted by the staging API. The
+  // engine reruns its own copy of the checked script in a fresh transaction.
+  async function stageMigration(ctx,entry) {
+    const {db}=ctx
+    if(ctx.busy||db.pending||db.confirm||db.source!==entry||!entry.result?.reviewToken)return
+    entry.failure=''
+    db.error=''
+    const {reviewToken}=entry.result
+    entry.result.reviewToken=''
+    await operation(ctx,'Staging the reviewed schema…',async()=>{
+      const change=await sqlCall(ctx,'stageMigration',{reviewToken})
+      if(!ctx.alive())return
+      if(!db.work) {
+        db.work=true
+        db.originalQuery=db.query
+        db.originalTables=db.info.tables
+      }
+      db.pending={...change,migration:entry,draft:db.query}
+      db.source=entry
+      db.view='console'
+      db.feedback=''
+      clearQueryResults(db)
+    },error=>{entry.failure=error})
+    renderIfDatabase(ctx)
+  }
+  function schemaFeatures(schema) {
+    const rows=[]
+    for(const column of schema.columns||[]) {
+      const detail=[column.type||'Any',column.primary?'PK '+column.primary:column.required?'Required':'',
+        column.generated?'Generated':''].filter(Boolean).join(' · ')
+      rows.push(['Column',column.name,detail])
+    }
+    for(const index of schema.indexes||[]) {
+      const fields=index.fields.map(field=>(field.expression?'Expression':field.name)+(field.descending?' DESC':''))
+      const detail=[index.unique?'Unique':'',index.partial?'Partial':'',fields.join(', ')].filter(Boolean).join(' · ')
+      rows.push(['Index',index.name,detail])
+    }
+    for(const key of schema.foreignKeys||[]) {
+      const detail=key.table+'.'+(key.target||'primary key')+' · On update '+key.update+' · On delete '+key.delete
+      rows.push(['Foreign key',key.column,detail])
+    }
+    return rows
+  }
+  function visualDiff(result,staged) {
+    const content=box('svc-schema-diff')
+    const unchanged=box('svc-diff-groups')
+    let expanded=false
+    const toggle=button('Include unchanged',()=>{expanded=!expanded;draw()},'soft')
+    const blocks=result.diff.map(({table,before,after})=>{
+      const seen=new Map()
+      for(const item of schemaFeatures(before)) {
+        const key=JSON.stringify(item)
+        seen.set(key,(seen.get(key)||0)+1)
+      }
+      const rows=schemaFeatures(after).map(([kind,name,detail])=>{
+        const key=JSON.stringify([kind,name,detail]),same=seen.get(key)>0
+        if(same)seen.set(key,seen.get(key)-1)
+        return {kind,name,detail,same}
+      })
+      return {table,created:!before.columns,rows,changed:rows.filter(item=>!item.same)}
+    })
+    const total=blocks.reduce((count,table)=>count+table.changed.length,0)
+    const draw=()=>{
+      unchanged.replaceChildren()
+      toggle.textContent=expanded?'Only additions':'Include unchanged'
+      toggle.setAttribute('aria-pressed',String(expanded))
+      for(const block of blocks) {
+        const rows=expanded?block.rows:block.changed
+        const group=box('svc-diff-table',actions(el('strong','',block.table),
+          block.created&&badge('New table','ok'),grow(),small('+'+block.changed.length+' of '+block.rows.length)),
+          box('svc-diff-row svc-diff-title',span('','Before'),span('',staged?'Staged':'After')))
+        let offset=0
+        const more=button('More schema entries',append,'svc-link','down')
+        function append() {
+          const part=document.createDocumentFragment()
+          for(const {kind,name,detail,same} of rows.slice(offset,offset+64)) {
+            const cell=()=>box('svc-diff-cell',small(kind),el('code','',name),small(detail))
+            part.append(box('svc-diff-row'+(same?' unchanged':' added'),same?cell():
+              box('svc-diff-cell blank',small(block.created?'Table absent':'Absent')),cell()))
+          }
+          offset+=64
+          more.before(part)
+          if(offset>=rows.length)more.remove()
+        }
+        group.append(more)
+        append()
+        unchanged.append(group)
+      }
+    }
+    content.append(actions(el('strong','','Schema comparison'),badge('+'+total,'ok'),
+      small(blocks.length+' table'+(blocks.length===1?'':'s')),grow(),
+      blocks.some(item=>item.changed.length!==item.rows.length)&&toggle),unchanged)
+    draw()
+    return content
+  }
   function migrationReview(ctx,sql,source=null) {
     const {db}=ctx
     if(!db.info||ctx.busy||isPostgres(db)||db.pending)return
@@ -3698,7 +4399,7 @@ CREATE TABLE requests (
   function rehearsalView(ctx,entry) {
     const {db}=ctx
     const example=[
-      '-- A disposable rehearsal. This index uses the new column.',
+      '-- The index uses the new column. Review the schema before staging.',
       'ALTER TABLE requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 10;',
       'CREATE INDEX by_priority ON requests(priority DESC, status);',
       'CREATE TABLE alerts(id INTEGER PRIMARY KEY, request_id INTEGER REFERENCES requests(id));'
@@ -3726,12 +4427,18 @@ CREATE TABLE requests (
       renderIfDatabase(ctx)
     },'primary','play')
     run.disabled=!!entry.error||!!db.pending
-    const result=entry.result
+    const staged=!!db.pending?.migration
+    const result=staged?db.pending:entry.result
+    const stage=!staged&&result?.reviewToken&&button('Stage migration',()=>stageMigration(ctx,entry),'primary')
+    if(stage)stage.disabled=!!db.confirm
     const content=box('svc-detail svc-rehearsal',
-      actions(back,badge('SQLite · Preview only','info'),entry.source&&small(fileName(entry.source.path)),grow(),
-        db.sample&&button('Example migration',()=>consoleText(example),'soft','file'),run),
-      heading('Migration preview',result&&badge('Rolled back','ok'),result&&small(Number(result.ms).toFixed(2)+' ms')),
-      note('Dry run tests the statements in order on a fresh in-memory copy, checks foreign keys and rolls back. The snapshot and any committed working copy stay unchanged.'),
+      !staged&&actions(back,badge('SQLite · Private','info'),entry.source&&small(fileName(entry.source.path)),grow(),
+        db.sample&&button('Example migration',()=>consoleText(example),'soft','file'),run,stage),
+      heading(staged?'Review staged schema':'Migration preview',result&&!staged&&badge('Rolled back','ok'),
+        result&&small(Number(result.ms).toFixed(2)+' ms')),
+      note(staged?'Commit keeps this schema in memory. Roll back discards only this migration. The source file remains unchanged.':
+        result?'The dry run rolled back. Staging reruns this exact script on a private working copy. You can review it again before committing.':
+        'Dry run checks the statements in order on a fresh copy, verifies foreign keys and rolls back. The original database stays unchanged.'),
       entry.error&&note(entry.error,'warn'),entry.failure&&note(entry.failure,'bad'))
     if(!entry.script)return content
     const changed=result?.steps.filter(step=>!step.skipped).length
@@ -3750,6 +4457,7 @@ CREATE TABLE requests (
         badge(columnLabel(column.name,column.type)+(column.primary?' · PK':column.required?' · Required':''),'info'))))
       return details
     })
+    if(result?.diff?.length)content.append(visualDiff(result,staged))
     content.append(group(summary,...lines))
     return content
   }
@@ -4231,7 +4939,7 @@ CREATE TABLE requests (
     const grid=page.data&&dataGrid(ctx,{...page.data,rows:page.data.rows.slice(0,100)},sort)
     return box('svc-rows',toolbar,
       page.error&&note(page.error,'bad'),
-      page.plan&&isPostgres(db)?box('svc-output svc-compared',grid,postgresPlan(ctx,page)):grid,
+      page.plan&&isPostgres(db)?box('svc-output svc-compared',grid,queryPlan(ctx,page,true)):grid,
       actions(small('Page '+(page.offset/100+1)),previous,next,grow(),
         db.trail.length?button('Back to '+db.trail.at(-1).table,()=>previousTable(ctx),'soft','left'):
         small(controls.edit?'Select a cell to inspect or edit this copy.':links.size?
@@ -4462,19 +5170,8 @@ CREATE TABLE requests (
       output.classList.add('svc-compared','svc-diff')
       output.append(grid('Before',db.before,db.results),grid('Staged',db.results,db.before))
     } else if(db.results)output.append(box('svc-query-result',actions(badge(db.queryError?'Previous results':'Results',db.queryError?'warn':'ok'),span('clip',db.recent)),dataGrid(ctx,db.results)))
-    if(db.plan&&pg) {
-      output.append(postgresPlan(ctx,db))
-      if(db.results&&db.planSql===db.recent)output.classList.add('svc-compared')
-    } else if(db.plan) {
-      const details=box('svc-plan')
-      for(const row of db.plan.rows) {
-        const text=cellText(row[3]),scan=/^SCAN\b/.test(text)&&!text.includes('USING')
-        details.append(box('svc-plan-step',actions(badge('Step '+row[0],scan?'warn':'info'),row[1]?small('From '+row[1]):null),
-          code(text)))
-      }
-      output.append(box('svc-plan-box',actions(badge('Query plan','info'),span('clip',db.planSql),grow(),
-        ib('Close query plan','x',()=>{db.plan=null;renderIfDatabase(ctx)})),
-        details,small('SQLite plan · '+Number(db.plan.ms).toFixed(2)+' ms to prepare and read')))
+    if(db.plan) {
+      output.append(queryPlan(ctx,db,pg))
       if(db.results&&db.planSql===db.recent)output.classList.add('svc-compared')
     }
     if(!db.info)output.append(box('svc-empty',icon('database'),el('strong','','Write SQL before connecting'),
@@ -4505,7 +5202,9 @@ CREATE TABLE requests (
       connectButton.disabled=db.work||ctx.space.kind!=='native'
       connectButton.title='Connect to 127.0.0.1 from a trusted local folder. Requires libpq 14+.'
     }
-    const filter=box('svc-list-head',actions(choose,sample),connectButton,input)
+    const back=ctx.back.length?ib('Back to previous item','back',()=>goBack(ctx)):null
+    if(back)back.disabled=!!db.pending?.migration
+    const filter=box('svc-list-head',actions(choose,sample),connectButton,actions(back,input))
     const list=box('svc-list')
     const fill=()=>{
       const needle=input.value.toLowerCase().trim()
@@ -4529,6 +5228,7 @@ CREATE TABLE requests (
             const glyph=live?item.type==='view'?'eye':'database':item.entity?'box':'file'
             node.append(icon(glyph),span('clip',item.entity?.name||item.name),small(live?item.type:item.entity?item.name:fileName(item.path)))
             node.title=item.path||item.name
+            node.disabled=!!db.pending?.migration
             node.setAttribute('aria-current',String(!!selected))
             part.append(node)
           }
@@ -4568,7 +5268,7 @@ CREATE TABLE requests (
       const views=[['rows','Data'],['schema','Structure'],['diagram','Diagram'],['console','SQL console']]
       const buttons=actions(...views.map(([id,label])=>{
         const node=button(label,()=>tableView(ctx,id),'svc-switch'+(!db.source&&db.view===id?' selected':''))
-        node.disabled=!db.selected&&id!=='console'
+        node.disabled=!!db.pending?.migration||(!db.selected&&id!=='console')
         return node
       }))
       deck.append(box('svc-db-head',actions(icon('database'),span('clip',db.info.name),badge((pg?'PostgreSQL ':'SQLite ')+db.info.version,'info'),
@@ -4583,7 +5283,8 @@ CREATE TABLE requests (
       button('Connections',()=>{db.source=null;db.view='rows';renderIfDatabase(ctx)},'svc-switch'+(!db.source&&db.view!=='console'?' selected':'')),
       button('SQL console',()=>{db.source=null;db.view='console';renderIfDatabase(ctx)},'svc-switch'+(!db.source&&db.view==='console'?' selected':'')),
       grow(),db.source?span('clip',db.source.path):badge('This project','info'))))
-    if(db.source)deck.append(sourceTableDetail(ctx,db.source))
+    if(db.pending?.migration)deck.append(rehearsalView(ctx,db.pending.migration))
+    else if(db.source)deck.append(sourceTableDetail(ctx,db.source))
     else if(!db.info&&db.view==='console')deck.append(consoleView(ctx))
     else if(!db.info) {
       const size=nativeServices?'128':'64'
@@ -4625,7 +5326,9 @@ CREATE TABLE requests (
     bar.append(grow())
     if(ctx.tab!=='database'&&ctx.tab!=='runtime'&&index.profiles.size) {
       const profile=dropdown('Preview profile',[['','Default profile'],...Array.from(index.profiles).sort().map(name=>[name,'Profile · '+name])],
-        ctx.profile,name=>{ctx.profile=name;ctx.review=ctx.audit=null;ctx.issuesOnly=false;render(ctx)})
+        ctx.profile,name=>{ctx.profile=name;ctx.review=ctx.audit=null;ctx.issuesOnly=false;if(ctx.configCompare?.against===name)ctx.configCompare.against=ctx.configCompare.from
+          if(ctx.configCompare)ctx.configCompare.from=name
+          render(ctx)})
       profile.title='Preview local configuration. The running process is unchanged.'
       bar.append(profile)
     }
@@ -4665,7 +5368,11 @@ CREATE TABLE requests (
       ctx.db.source=migration||(entity?entityEntry(entity):null)
     } else if(ctx.tab==='routes') {
       const route=nearest(index.routes),property=nearest(index.properties),bean=nearest(index.beans)
-      if(route)ctx.entry=route
+      const method=nearest(index.beans.filter(bean=>bean.path===path&&bean.queries).flatMap(bean=>bean.queries))
+      const repository=method&&index.beans.find(item=>item.path===path&&item.queries?.includes(method))
+      if(repository&&method.start<=lineEnd&&(!route||route.start<method.start)&&(!bean||bean.start<method.start)) {
+        ctx.tab='beans';ctx.entry=repository;ctx.repositorySelection.set(repository,repository.queries.indexOf(method))
+      } else if(route)ctx.entry=route
       else if(property){ctx.tab='properties';ctx.entry=property}
       else if(bean&&(bean.role!=='SpringBootApplication'||!index.routes.length)){ctx.tab='beans';ctx.entry=bean}
     }
@@ -4675,7 +5382,7 @@ CREATE TABLE requests (
     const frame=box('svc-frame'),status=small(),stop=button('Cancel',()=>cancel(ctx),'soft','stop')
     const ctx={space,frame,status,stop,session:uid(),index:createIndex(),tab:id==='database'?'database':id==='httpClient'?'requests':'routes',
       draft:{draft:true,verb:'ANY',name:'Scratch request',path:'',start:-1,module:''},
-      entry:null,back:[],filters:{},search:new WeakMap(),requests:new Map(),environments:new Map(),collections:new Map(),profile:'',busy:'',db:emptyDatabase(),
+      entry:null,back:[],filters:{},search:new WeakMap(),repositorySelection:new WeakMap(),requests:new Map(),environments:new Map(),collections:new Map(),profile:'',busy:'',db:emptyDatabase(),
       alive:()=>S.space===space&&dialog.open&&frame.isConnected}
     const path=activePath(),source=current()?.source
     const offset=source&&atEditor?S.active.range().start:0

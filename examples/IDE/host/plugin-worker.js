@@ -19,6 +19,8 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
       Plugin:{api:'number',id:'text',name:'text',version:'text',description:'text',language:'text',actions:'extension.Action[]'},
       Action:{id:'text',title:'text',kind:'text'},
       Finding:{line:'number',message:'text',before:'text',after:'text'},
+      Widget:{id:'text',kind:'text',label:'text',value:'text',tone:'text',line:'number',data:'number[]'},
+      View:{title:'text',state:'text',widgets:'extension.Widget[]'},
       PanelRow:{label:'text',value:'text',line:'number',progress:'number'},
       Template:{label:'text',detail:'text',body:'text'},
       Syntax:{keywords:'text[]',types:'text[]',literals:'text[]',functions:'text[]',classes:'text[]',
@@ -30,7 +32,7 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
       if(!r||r.fields.length!==shape.length||shape.some(([key,kind])=>!r.fields.some(f=>f.name===key&&f.type===kind)))
         throw Error('Expected record '+type+' { '+shape.map(([k,v])=>k+': '+v.replace('extension.','')).join(', ')+' }')
     }
-    const signatures={manifest:[0,'extension.Plugin'],run:[3,'text'],panel:[3,'extension.PanelRow[]'],inspect:[2,'extension.Finding[]'],snippets:[0,'extension.Template[]'],complete:[4,'extension.Template[]'],hover:[2,'text'],syntax:[0,'extension.Syntax']}
+    const signatures={manifest:[0,'extension.Plugin'],run:[3,'text'],panel:[3,'extension.PanelRow[]'],view:[6,'extension.View'],inspect:[2,'extension.Finding[]'],snippets:[0,'extension.Template[]'],complete:[4,'extension.Template[]'],hover:[2,'text'],syntax:[0,'extension.Syntax']}
     const exported=[]
     for(const [name,[count,type]] of Object.entries(signatures)){
       const fn=symbols.find(d=>d.name==='extension.'+name&&d.kind==='pub')
@@ -42,6 +44,7 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
     }
     record('Action');record('Plugin')
     if(exported.includes('inspect'))record('Finding')
+    if(exported.includes('view')){record('View');record('Widget')}
     if(exported.includes('panel'))record('PanelRow')
     if(exported.includes('syntax'))record('Syntax')
     if(exported.includes('snippets')||exported.includes('complete'))record('Template')
@@ -54,7 +57,7 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
     let result
     if(op==='check'){
       result={manifest:invoke('manifest'),snippets:exported.includes('snippets')?invoke('snippets'):[],
-        passed:report.passed,checks:exported.includes('inspect'),runs:exported.includes('run'),panels:exported.includes('panel'),
+        passed:report.passed,checks:exported.includes('inspect'),runs:exported.includes('run'),views:exported.includes('view'),panels:exported.includes('panel'),
         completes:exported.includes('complete'),hovers:exported.includes('hover'),
         syntax:exported.includes('syntax')?invoke('syntax'):null}
     }else if(op==='batch'){
@@ -72,10 +75,11 @@ function runCradlePlugin({module,source,op,args},makeRuntime){
           return {issues}
         }catch(e){return {error:String(e.message||e).slice(0,260)}}
       })
-    }else if(['run','inspect','panel','complete','hover'].includes(op)){
+    }else if(['run','inspect','panel','view','complete','hover'].includes(op)){
       result=invoke(op,args)
       if(op==='complete'&&(!Array.isArray(result)||result.length>16))throw Error('Return at most 16 completions per request.')
       if(op==='hover'&&(typeof result!=='string'||result.length>1600))throw Error('Keep hover help under 1,600 characters.')
+      if(op==='view'&&(!result||!Array.isArray(result.widgets)||result.widgets.length>128))throw Error('Return a view with up to 128 widgets.')
       if(op==='panel'&&(!Array.isArray(result)||result.length>200))throw Error('Return at most 200 panel rows.')
       if(op==='inspect'&&(!Array.isArray(result)||result.length>100))throw Error('Return at most 100 findings per file.')
     }else throw Error('Unknown plugin operation.')

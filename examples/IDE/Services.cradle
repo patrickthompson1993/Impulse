@@ -256,13 +256,45 @@ const runtimeEvidence = (reported: bool, candidates: number, sameHandler: bool) 
         else if candidates > 1 { "Multiple sources" }
         else if sameHandler { "Both" } else { "Check type" }
 }
+// A dependency is reported by name. Resolve the closest context before
+// matching aliases. Never guess a provider when two candidates tie.
+const runtimeRelationship = (candidates: number, parent: bool, alias: bool) -> text -> {
+    return if candidates == 0 { "Outside snapshot" }
+        else if candidates > 1 { "Ambiguous name" }
+        else if parent && alias { "Parent alias" }
+        else if parent { "Parent context" }
+        else if alias { "Local alias" }
+        else { "Same context" }
+}
 const runtimeHint = (status: number) -> text -> {
     return if status == 401 || status == 403 { "Access denied. Use a JSON snapshot from your authorized client." }
         else if status == 404 { "Endpoint unavailable. Check the base path, port and local exposure." }
         else if status >= 300 && status < 400 { "The endpoint redirected. Impulse did not follow it." }
         else { "No compatible runtime report. Check the local application's logs." }
 }
-export { repositoryQuery, joinQuery, compareMapping, migrationStep, responseChecks, runtimeEvidence, runtimeHint, endpoints, pathJoin, bindings, bootTask, sensitive, jsonKind, requestBlock, identifier, page, inspectQuery, summarizeBy, query, review, reviewRow, editRow }
+const planHint = (kind: text) -> text -> {
+    return match kind {
+        "scan" -> "Reads the input in order. This can be efficient on small tables or when most rows match.",
+        "index" -> "Walks an index in order. Check whether this also supplies the requested sort order.",
+        "lookup" -> "Uses a key or range to find candidate rows. Check how many of them survive later filters.",
+        "sort" -> "Reorders rows or builds temporary storage. Test whether a matching index can supply that order.",
+        "join" -> "Combines two inputs. Check the join keys on both sides and the number of rows each side returns.",
+        "group" -> "Combines rows into groups. Check whether selective filters can run before grouping.",
+        "buffer" -> "Stores an intermediate result to read again. Check how many columns this step needs.",
+        "limit" -> "Stops after enough rows. A sorted input can sometimes avoid reading every row.",
+        _ -> "Planner operation. Inspect the surrounding steps to understand its input."
+    }
+}
+const profileDifference = (before: bool, after: bool, sameSource: bool, publicValues: bool, equal: bool) -> text -> {
+    return if !before && !after { "Unavailable" }
+        else if !before { "Added" }
+        else if !after { "Absent" }
+        else if sameSource { "Inherited" }
+        else if !publicValues { "Different source" }
+        else if equal { "Same value" }
+        else { "Changed" }
+}
+export { profileDifference, planHint, repositoryQuery, joinQuery, compareMapping, migrationStep, responseChecks, runtimeEvidence, runtimeHint, runtimeRelationship, endpoints, pathJoin, bindings, bootTask, sensitive, jsonKind, requestBlock, identifier, page, inspectQuery, summarizeBy, query, review, reviewRow, editRow }
 
 test "class and handler mappings compose" {
     let route = endpoints([Mapping { annotation: "GetMapping", verbs: [], base: "/v1/", leaf: "/people/{id}" }])[0]
@@ -354,6 +386,11 @@ test "runtime comparisons qualify incomplete source evidence" {
     runtimeEvidence(true,2,true) == "Multiple sources" && runtimeEvidence(true,1,false) == "Check type" &&
     runtimeEvidence(true,1,true) == "Both"
 }
+test "runtime links distinguish parents and aliases without guessing" {
+    runtimeRelationship(0,false,false) == "Outside snapshot" && runtimeRelationship(2,true,true) == "Ambiguous name" &&
+    runtimeRelationship(1,true,true) == "Parent alias" && runtimeRelationship(1,true,false) == "Parent context" &&
+    runtimeRelationship(1,false,true) == "Local alias" && runtimeRelationship(1,false,false) == "Same context"
+}
 test "runtime errors preserve local authentication boundaries" {
     runtimeHint(403).includes("authorized client") && runtimeHint(302).includes("did not follow")
 }
@@ -387,4 +424,17 @@ test "keep modifying and unknown repository operations out of SQL" {
     repositoryQuery("event", "delete", [], [], 1, false) == "" &&
     repositoryQuery("event", "read", [term], [], 1, false) == "" &&
     repositoryQuery("event", "count", [], [], 1, false) == "SELECT COUNT(*) AS total\nFROM \"event\"\nLIMIT 1;"
+}
+
+test "plan guidance distinguishes scans and lookups without assuming execution time" {
+    planHint("scan").includes("small tables") && planHint("lookup").includes("key or range") &&
+    planHint("sort").includes("matching index") && planHint("extension").includes("Planner operation")
+}
+
+test "only compare a profile value when both routing literals are visible" {
+    profileDifference(true, true, false, false, false) == "Different source" &&
+    profileDifference(true, true, false, true, false) == "Changed" &&
+    profileDifference(true, true, true, false, false) == "Inherited" &&
+    profileDifference(true, false, false, false, false) == "Absent" &&
+    profileDifference(false, true, false, false, false) == "Added"
 }

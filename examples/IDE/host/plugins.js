@@ -46,8 +46,8 @@ const plugins=(()=>{
       if(running<2)launch();else waiting.push(launch)
     })
   }
-  async function validate(source){
-    const info=await workerTask(source,'check')
+  async function validate(source,signal=null){
+    const info=await workerTask(source,'check',[],signal)
     return pluginSDK.checked(source,info,cr,compileTemplate)
   }
   function checkedHelp(op,result,input){
@@ -108,9 +108,9 @@ const plugins=(()=>{
     if(!windows.has(selected))selected=Array.from(windows.keys()).pop()||''
     if(S.layout?.bottom==='pluginView')renderDock(true)
     clearAssist();invalidate()
-    if(languageChanged&&current()){
+    if(current()){
+      if(languageChanged&&S.layout.side==='outline')renderSide(true)
       for(const pane of S.panes)pane.refresh()
-      if(S.layout.side==='outline')renderSide(true)
     }
     if(current())schedule()
   }
@@ -207,18 +207,39 @@ const plugins=(()=>{
   function available(win){
     return S.space?.docs.get(win.path)===win.doc&&win.rev===win.doc.rev&&installed.get(win.item.id)===win.item&&healthy(win.item)
   }
+  function inline(doc){
+    const win=windows.get(selected)
+    return win?.view&&win.doc===doc&&available(win)?win.badges:null
+  }
+  function attachView(win,view){
+    win.view=view
+    win.badges=new Map()
+    for(const w of view?.widgets||[])if(w.kind==='inline'){
+      if(!win.badges.has(w.line))win.badges.set(w.line,[])
+      win.badges.get(w.line).push(w)
+    }
+  }
+  function repaint(){for(const pane of S.panes)pane.refresh()}
+  async function visual(item,command,doc,language,event='',value='',state='',signal=null){
+    const args=[command.id,doc.source,language,event,value,state]
+    const result=await workerTask(item.source,'view',args,signal)
+    return pluginSDK.view(result,doc.starts.length,cr)
+  }
   async function openWindow(item,command,doc,space,rev,version,language){
     const turn=++request
     const id='plugin.'+item.id+'.'+command.id
-    const result=await workerTask(item.source,'panel',[command.id,doc.source,language])
+    const view=command.kind==='view'?await visual(item,command,doc,language):null
+    const result=view?null:await workerTask(item.source,'panel',[command.id,doc.source,language])
     if(turn!==request)return
     ensure(item,doc,space,rev,version)
     gate(!dialog.open,'Finish the open dialog first.')
-    const rows=panelRows(result,doc)
+    const rows=view?[]:panelRows(result,doc)
     windows.delete(id)
     if(windows.size>=8)windows.delete(windows.keys().next().value)
-    windows.set(id,{item,command,doc,path:doc.path,rev,rows,filter:'',top:0})
-    selected=id
+    const windowData={item,command,doc,path:doc.path,rev,rows,filter:'',top:0,language}
+    attachView(windowData,view)
+    windows.set(id,windowData)
+    selected=id;repaint()
     showPanel('bottom','pluginView',true)
   }
   function panel(body){
@@ -233,15 +254,38 @@ const plugins=(()=>{
     const choose=el('select','plSwitch')
     choose.setAttribute('aria-label','Plugin windows')
     for(const [id,v] of windows)choose.add(new Option(v.command.title+' · '+titleOf(v.item),id,false,id===selected))
-    choose.onchange=()=>{selected=choose.value;panel(body)}
+    choose.onchange=()=>{selected=choose.value;repaint();panel(body)}
     const needle=el('input','plFind')
     needle.type='search';needle.placeholder='Filter rows';needle.value=win.filter
     needle.setAttribute('aria-label','Filter plugin rows')
     const file=span('plFile',fileName(win.path));file.title=win.path
-    const list=box('plRows')
+    const list=box(win.view?'plRows pvCanvas':'plRows')
     const count=small('')
     let rows=[]
+    const currentWindow=()=>windows.get(selected)===win&&available(win)&&list.isConnected
+    const jump=line=>{
+      gate(currentWindow(),'The file changed. Run this view again.')
+      return navigate({path:win.path,start:win.doc.starts[line-1],end:win.doc.end(line-1)})
+    }
+    const event=async(id,value)=>{
+      gate(currentWindow(),'The file changed. Run this view again.')
+      if(list.getAttribute('aria-busy')==='true')return
+      const before=win.view
+      list.setAttribute('aria-busy','true')
+      try{
+        const next=await visual(win.item,win.command,win.doc,win.language,id,value,before.state)
+        if(!currentWindow()||win.view!==before)return
+        attachView(win,next);draw();repaint()
+      }catch(error){
+        if(currentWindow()){draw();fault(error)}
+      }finally{list.removeAttribute('aria-busy')}
+    }
     const draw=()=>{
+      if(win.view){
+        pluginViews.draw(list,win.view,{jump,event,disabled:stale})
+        list.scrollTop=win.top
+        return
+      }
       const q=win.filter.trim().toLowerCase()
       rows=q?win.rows.filter(r=>(r.label+' '+r.value).toLowerCase().includes(q)):win.rows
       count.textContent=String(rows.length)
@@ -268,11 +312,13 @@ const plugins=(()=>{
     needle.oninput=()=>{win.filter=needle.value;win.top=0;draw()}
     const run=button('Run on active file',()=>execute(win),'soft','play')
     run.title='Read the active editor file and replace this snapshot'
-    const head=box('plBar',choose,file,stale&&span('plOld','Out of date'),grow(),needle,count,
-      ib('Copy filtered rows','copy',()=>copyText(plain(rows))),run,
+    const head=box('plBar',choose,file,stale&&span('plOld','Out of date'),grow(),!win.view&&needle,!win.view&&count,
+      win.view?ib('Copy view as JSON','copy',()=>copyText(JSON.stringify(win.view,null,2))):
+        ib('Copy filtered rows','copy',()=>copyText(plain(rows))),run,
       ib('Close plugin window','x',()=>{
         windows.delete(selected)
         selected=Array.from(windows.keys()).pop()||''
+        repaint()
         if(selected)panel(body);else showPanel('bottom','')
       }))
     const widget=box('plWindow',head,list)
@@ -284,9 +330,9 @@ const plugins=(()=>{
     gate(doc,'Open an editor first.')
     const language=langOf(doc),rev=doc.rev
     gate(applicable(item,language),titleOf(item)+' targets '+item.manifest.language+'. Open a matching file.')
-    const full=command.kind==='format'||command.kind==='panel'
+    const full=['format','panel','view'].includes(command.kind)
     if(full)gate(enc.encode(doc.source).length<=limit,'Open a file up to 64 KiB for this command.')
-    if(command.kind==='panel')return openWindow(item,command,doc,space,rev,version,language)
+    if(command.kind==='panel'||command.kind==='view')return openWindow(item,command,doc,space,rev,version,language)
     const range=pane.range(),row=doc.row(range.start),selected=doc.source.slice(range.start,range.end)
     const from=full?0:command.kind==='insert'||selected?range.start:doc.starts[row]
     const to=full?doc.source.length:command.kind==='insert'?from:selected?range.end:doc.end(row)
@@ -419,6 +465,7 @@ const plugins=(()=>{
     const add=(symbol,line)=>list.append(row(icon(symbol),span('',line)))
     if(item.access.selection)add('eye','Reads selected text or one line when you run a command')
     if(item.access.file)add('eye','Reads the entire active file up to 64 KiB when you run the formatter or tool window')
+    if(item.views)add('layers','Interactive views receive the same file, their own state and the control you use. Line links stay inside this file.')
     if(item.access.changes)add('diff','Proposes edits in a diff for you to review')
     if(item.checks)add('bulb','Inspects the current file or an explicit set of files on request. Live checks are opt-in for this session.')
     if(item.completes)add('list','With session permission, reads the typed prefix, up to 512 characters before it on this line and the expected type')
@@ -446,16 +493,17 @@ const plugins=(()=>{
   }
   function playground(item){
     const input=el('textarea','plInput')
-    input.value=item.completes?'const impact = (speed: number) -> number -> boun':item.hovers?'latch':item.panels?'// TODO add tests\n// DONE parse input\n':'  Zebra  \nAnchor\n'
+    const visualAction=item.manifest.actions.find(c=>c.kind==='view')
+    input.value=visualAction?pluginViews.sample:item.completes?'const impact = (speed: number) -> number -> boun':item.hovers?'latch':item.panels?'// TODO add tests\n// DONE parse input\n':'  Zebra  \nAnchor\n'
     input.spellcheck=false;input.setAttribute('aria-label','Plugin sample input')
-    const output=el('pre','plResult','Run a command on this sample. Your open file stays private.')
+    const output=el('div','plResult','Run a command on this sample. Your open file stays private.')
     output.setAttribute('aria-live','polite')
     const buttons=box('plButtons')
-    let trial=0
-    async function run(command,op){
+    let trial=0,debounce
+    async function run(command,op,event='',value='',state=''){
       const turn=++trial,lang=item.manifest.language==='*'?'Text':item.manifest.language
       const source=input.value
-      output.textContent='Checking…'
+      if(!event)output.textContent='Checking…'
       try{
         gate(enc.encode(source).length<=limit,'Keep the sample under 64 KiB.')
         if(op){
@@ -465,6 +513,14 @@ const plugins=(()=>{
           const data=checkedHelp(op,await workerTask(item.source,op,args),word)
           if(turn===trial&&output.isConnected)output.textContent=op==='hover'?data[0]||'No help for this word':
             data.map(t=>t.label+' · '+t.detail+'\n'+compileTemplate(t.body).text).join('\n\n')||'No completions'
+          return
+        }
+        if(command?.kind==='view'){
+          const doc=new EditBuffer('sample.txt',source)
+          const view=await visual(item,command,doc,lang,event,value,state)
+          if(turn!==trial||!output.isConnected||input.value!==source)return
+          pluginViews.draw(output,view,{jump:line=>pluginViews.select(input,doc,line),
+            event:(id,value)=>run(command,null,id,value,view.state)})
           return
         }
         const display=command?.kind==='panel'
@@ -493,7 +549,10 @@ const plugins=(()=>{
       show()
     }
     if(!buttons.childElementCount)return box('plGroup',...item.snippets.map(t=>box('plGroup',code(t.label),el('pre','plResult',compileTemplate(t.body).text))))
-    input.oninput=()=>{trial++;if(item.syntax)pluginLanguages.preview(item,input.value.slice(0,8192),output)
+    const preview=()=>{clearTimeout(debounce);debounce=setTimeout(()=>{if(input.isConnected&&dialog.open)run(visualAction)},200)}
+    if(visualAction)preview()
+    input.oninput=()=>{trial++;if(visualAction)preview()
+      else if(item.syntax)pluginLanguages.preview(item,input.value.slice(0,8192),output)
       else output.textContent='Run a command to update the result.'}
     return box('plGroup',small('Sample input'),input,buttons,small('Result'),output)
   }
@@ -635,6 +694,7 @@ const plugins=(()=>{
     else buttons.append(button('Enable',()=>review(item.source,()=>installed.get(id)===item,id),'primary','play'))
     buttons.append(button('Open source',()=>create(item.source,id+'.cradle'),'soft','pencil'),
       button('Export',()=>saveFile(id+'.cradle',item.source),'secondary','download'))
+    if(item.manifest?.actions.some(c=>c.kind==='view'))buttons.append(button('Edit in studio',()=>{check();studio(item.source)},'soft','layers'))
     if(item.previous)buttons.append(button('Roll back',()=>review(item.previous,()=>installed.get(id)===item,id),'secondary','back'))
     buttons.append(button('Uninstall',async()=>{
       if(await confirmDialog('Remove '+titleOf(item)+'?','Removes this installed copy, previous version and actions. Your project files stay intact.','Uninstall')){
@@ -675,6 +735,9 @@ const plugins=(()=>{
     if(item.snippets.length)container.append(small('Templates'),box('plButtons',...item.snippets.map(t=>code(t.label))))
     return container
   }
+  function studio(source){
+    return pluginDesigner.open({source,validate,visual,create,review})
+  }
   function manage(selected=null){
     const menuList=box('plList'),detail=box('plScroll'),buttons=[]
     function link(label,hint,select,pick){
@@ -694,8 +757,9 @@ const plugins=(()=>{
       const title=name==='JvmHints.cradle'?'JVM Hints':name.replace('.cradle','').replace(/([a-z])([A-Z])/g,'$1 $2')
       link(title,'Bundled example',()=>box('plGroup',
         box('plHero',box('plMark',icon('plugin')),box('plName',el('h2','',title),
-          small(name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':name==='MotionHints.cradle'?'Context-aware completion and hover':name.endsWith('Lens.cradle')?'Syntax, navigation and templates':'Cradle templates and insertions'))),
+          small(name==='FlowLens.cradle'?'Diagrams, controls and inline widgets':name==='CodePulse.cradle'?'Interactive charts and source links':name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':name==='MotionHints.cradle'?'Context-aware completion and hover':name.endsWith('Lens.cradle')?'Syntax, navigation and templates':'Cradle templates and insertions'))),
         box('plButtons',button('Review & install',()=>review(source),'primary','check'),
+          ['FlowLens.cradle','CodePulse.cradle'].includes(name)&&button('Edit in studio',()=>studio(source),'soft','layers'),
           button('Open as project',()=>create(source,name),'soft','pencil')),
         small('Plugin source'),box('plSource',highlighted(source,name))),name)
     }
@@ -703,7 +767,7 @@ const plugins=(()=>{
     const currentSource=button('Test from editor',fromEditor,'soft','test')
     currentSource.disabled=!isSource(activePath())
     modal('Manage Cradle plugins',box('plLayout',menuList,detail),
-      box('modalFoot',button('New plugin',()=>create(),'secondary','plus'),currentSource,grow(),
+      box('modalFoot',button('New plugin',()=>create(),'secondary','plus'),button('Visual plugin studio',()=>studio(),'soft','layers'),currentSource,grow(),
         [...installed.values()].some(healthy)&&button('Export pack…',()=>packDialog(),'secondary','download'),
         button('Install from file…',pick,'primary','folder')),'plDialog')
   }
@@ -712,6 +776,7 @@ const plugins=(()=>{
     switch(id){
       case 'plugins':return manage()
       case 'newPlugin':return create()
+      case 'visualStudio':return studio()
       case 'tryPlugin':return fromEditor()
       case 'inspectPlugin':return inspect()
       case 'inspectProject':{
@@ -726,6 +791,6 @@ const plugins=(()=>{
       default:gate(actions.has(id),'Enable the plugin before using this command.');return execute(actions.get(id))
     }
   }
-  function unmount(){discard();clearAssist();invalidate();for(const item of installed.values()){item.auto=null;item.assistSpace=null}}
-  return {start,action,catalog,assist,fix,invalidate,schedule,unmount,panel,get hasPanel(){return windows.size>0}}
+  function unmount(){pluginDesigner.clear();discard();clearAssist();invalidate();for(const item of installed.values()){item.auto=null;item.assistSpace=null}}
+  return {start,action,inline,catalog,assist,fix,invalidate,schedule,unmount,panel,get hasPanel(){return windows.size>0}}
 })()

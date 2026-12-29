@@ -156,9 +156,9 @@ def build(root, dist, cli, compiler=None):
     css = css.replace('__FONT__', b64((web / 'fonts/SpaceGrotesk.ttf').read_bytes()))
     scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'data-editor', 'buffer',
                'editor', 'completion', 'templates', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
-               'local-index', 'text-index', 'search-cache', 'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
+               'local-index', 'text-index', 'search-cache', 'symbol-index', 'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
                'preview', 'site', 'jvm-index', 'jvm-cache', 'jvm', 'terminal-buffer', 'terminal',
-               'services', 'profiler', 'inspections', 'plugin-sdk', 'plugin-languages', 'plugins', 'start']
+               'services', 'profiler', 'inspections', 'plugin-sdk', 'plugin-languages', 'plugin-views', 'plugin-designer', 'plugins', 'start']
     js = '\n;\n'.join(['"use strict";', 'const EMBED=' + pack(data), (web / 'zip.js').read_text(encoding='utf-8'),
                         'const relayEvidence=(()=>{\n' + evidence + '\nreturn {summary,impact,comparison}})()',
                         'const renderKit = (() => {\n' + surfaces +

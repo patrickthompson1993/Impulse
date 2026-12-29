@@ -27,6 +27,9 @@ const grow=()=>span('grow')
 const small=(...body)=>el('small','',...body)
 const code=(...body)=>el('code','',...body)
 const paths = {
+  undo:'M9 5 4 10l5 5M4 10h10a6 6 0 0 1 6 6v3',
+  redo:'M15 5l5 5-5 5m5-5H10a6 6 0 0 0-6 6v3',
+  pause:'M8 4H6v16h2ZM18 4h-2v16h2Z',
   list:'M4 5h.1M4 12h.1M4 19h.1M9 5h12M9 12h12M9 19h12',
   compare:'M3 8h15l-4-4m7 12H6l4 4',
   diff:'M5 2v20h14V8l-6-6ZM13 2v7h6M9 11h5m-2.5-2.5v5M9 17h5',

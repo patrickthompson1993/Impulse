@@ -228,11 +228,11 @@ function breakpoints(){
     for(const [line,attrs] of doc.breakpoints)rows.push({path:doc.path,line,...attrs})
   return rows
 }
-function toggleBreakpoint(path,line,condition,enabled=true) {
+function toggleBreakpoint(path,line,condition,enabled=true,options={}) {
   const doc=S.space.docs.get(path)
   if(!doc)return
   if(condition==null)doc.breakpoints.delete(line)
-  else doc.breakpoints.set(line,{condition,enabled})
+  else doc.breakpoints.set(line,{...doc.breakpoints.get(line),...options,condition,enabled})
   for(const pane of S.panes)pane.refresh()
   S.debugger?.refresh()
   if(isJvm(path))jvm.syncBreakpoints()
@@ -244,8 +244,12 @@ function toggleLine(path=activePath(),line=current()?.row(S.active.range().start
 }
 function pointMenu(e,path,line){
   const p=S.space.docs.get(path).breakpoints.get(line)
+  const jvmPoint=/\.(java|kt)$/.test(path)
   menu(e,[[p?'Remove breakpoint':'Add breakpoint','dot',()=>toggleLine(path,line)],
+  ...(jvmPoint?[[p?.logMessage?'Edit logpoint…':'Log message…','code',()=>jvm.editPoint(path,line,'log')],
+    ['Every N hits…','knobs',()=>jvm.editPoint(path,line,'hits')]]:[]),
   ['Edit condition…','code',async()=>{
+    if(jvmPoint)return jvm.editPoint(path,line,'condition')
     const next=await promptDialog('Conditional breakpoint','Condition',p?.condition||'','Set breakpoint','value > 0')
     if(next!==null)toggleBreakpoint(path,line,next)
   }],...(p?[[p.enabled?'Disable breakpoint':'Enable breakpoint','eye',()=>toggleBreakpoint(path,line,p.condition,!p.enabled)]]:[])])

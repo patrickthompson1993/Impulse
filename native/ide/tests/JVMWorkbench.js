@@ -17,6 +17,112 @@
     await until(()=>window.fixtureWorkbench?.ready,'load',18000)
     const call=window.fixtureWorkbench.dispatch
     const active=find('.ink')
+    if(active?.value.includes('// debug-attach ')){
+      const port=active.value.split('// debug-attach ')[1].trim()
+      const line='button[aria-label="Set breakpoint on line 4"]'
+      await until(()=>find(line),'gutter')
+      find(line).click()
+      await call('jvmAttach')
+      const input=find('dialog [aria-label="Local JDWP port"]')
+      input.value='127.0.0.1:'+port
+      find('dialog .modalFoot .primary').click()
+      if(!find('dialog .danger')?.textContent.includes('65535'))throw Error('Accepted an arbitrary address')
+      input.value=port
+      find('dialog .modalFoot .primary').click()
+      await until(()=>log.includes('attached:')&&sample('offset = 7'),'attached frame',18000)
+      if(find('input[aria-label="Program input"]'))throw Error('Program input exposed')
+      await call('jvmEvaluate')
+      const field=find('.jvmEval input')
+      field.value='offset * 3'
+      field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
+      await until(()=>find('.jvmOnce')?.textContent.includes('int21'),'evaluate attached frame')
+      find('.jvmDetach').click()
+      await until(()=>log.includes('end:0'),'detach')
+      document.title='ATTACH PASS · local port, breakpoint, evaluate and detach'
+      return
+    }
+    if(active?.value.includes('// debug-threads')){
+      const picker=()=>find('select[aria-label="Pause on exceptions"]')
+      const threads=()=>find('select[aria-label="Suspended thread"]')
+      const reason=()=>find('.jvmReason')?.textContent||''
+      await call('configure')
+      await until(()=>picker(),'configuration')
+      picker().value='caught'
+      find('dialog .modalFoot .primary').click()
+      await call('debug')
+      await until(()=>threads()&&reason()==='Breakpoint','main',16000)
+      await call('debug')
+      await until(()=>reason().includes('IllegalStateException · check me')&&find('.jvmCatch'),'exception')
+      find('.jvmCatch').click()
+      await until(()=>active.value.slice(0,active.selectionStart).split('\n').length===20,'catch location')
+      const index=[...threads().options].findIndex(o=>o.textContent.startsWith('my-worker · '))
+      if(index<0)throw Error('No worker thread')
+      threads().selectedIndex=index
+      threads().dispatchEvent(new Event('change'))
+      await until(()=>find('.jvmLocals')?.textContent.includes('Main.work'),'worker frames')
+      const field=find('.jvmEval input')
+      field.value='sample * 2'
+      field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
+      await until(()=>find('.jvmOnce')?.textContent.includes('int42'),'evaluate worker frame')
+      picker().value='off'
+      picker().dispatchEvent(new Event('change'))
+      await until(()=>!picker().disabled,'exception filter')
+      await call('debug')
+      await until(()=>log.join('').includes('[ready]')&&find('.jvmPause'),'resume')
+      find('.jvmPause').click()
+      await until(()=>reason()==='Paused by user'&&threads()?.selectedOptions[0]?.textContent.includes('main · '),'manual pause')
+      const input=find('input[aria-label="Program input"]')
+      input.value='continue'
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
+      await call('debug')
+      await until(()=>log.includes('end:0')&&log.join('').includes('finished'),'exit')
+      if(log.filter(s=>s==='paused:').length!==4)throw Error('Unexpected stop')
+      document.title='THREADS PASS · exception filter, catch jump, worker evaluation, pause and resume'
+      return
+    }
+    if(active?.value.includes('// debug-evaluator')){
+      const point=(line,title,fields)=>{
+        const mark=find('button[aria-label="Set breakpoint on line '+line+'"]')
+        mark.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}))
+        const item=[...document.querySelectorAll('#menus button')].find(b=>b.textContent===title)
+        if(!item)throw Error('Missing '+title)
+        item.click()
+        for(const [name,value] of Object.entries(fields))find('dialog input[aria-label="'+name+'"]').value=value
+        find('dialog .modalFoot .primary').click()
+      }
+      await until(()=>find('button[aria-label="Set breakpoint on line 10"]'),'gutter')
+      point(10,'Log message…',{'Condition':'i >= 2','Log message':'visit {i} gives {i+bias}','Every N hits':'2'})
+      await until(()=>find('.point.set.jvmLogpoint'),'log marker')
+      point(11,'Edit condition…',{'Condition':'i == 2 && next > 0'})
+      await call('debug')
+      await until(()=>find('.jvmLocals')&&sample('bias = 7'),'conditional pause',16000)
+      const input=()=>find('.jvmEval input')
+      const evaluate=(value,pin=false)=>{
+        input().value=value
+        input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:pin,bubbles:true,cancelable:true}))
+      }
+      const watch=()=>find('.jvmWatchList')?.textContent||''
+      await call('jvmEvaluate')
+      if(document.activeElement!==input())throw Error('No evaluation focus')
+      evaluate('next * 2 + values[0]')
+      await until(()=>find('.jvmOnce')?.textContent.includes('int20'),'eval')
+      evaluate('next++')
+      await until(()=>find('.jvmOnce .danger')?.textContent.includes('decrement'),'guard')
+      evaluate('next + 3',true)
+      await until(()=>watch().includes('int12'),'watch')
+      find('.jvmFrames button:nth-child(2)').click()
+      await until(()=>watch().includes('No visible variable'),'different frame')
+      evaluate('offset * 3')
+      await until(()=>find('.jvmOnce')?.textContent.includes('int21'),'caller')
+      find('.jvmFrames button').click()
+      await until(()=>watch().includes('int12'),'frame restore')
+      await call('debug')
+      await until(()=>log.includes('end:0'),'process exit')
+      if(log.filter(s=>s==='paused:').length!==1||!log.join('').includes('visit 2 gives 9')||!log.join('').includes('visit 4 gives 11'))
+        throw Error('Logpoint stopped or missed visits')
+      document.title='DEBUG PASS · conditions, logpoints, counters, expressions, watches, frames and mutation guards'
+      return
+    }
     if(active?.value.includes('// analyze-live')){
       const kotlin=active.value.includes('repeatTitle')
       const member=kotlin?'repeatTitle':'strip'
@@ -123,6 +229,48 @@
       await window.fixtureUndo()
       if([main,core,test].some((p,i)=>window.fixtureRead(p)!==before[i]))throw Error('Maven grouped undo')
       document.title='MAVEN WORKBENCH PASS · POM, modules, phases, package, Surefire, run, JDI, rename and undo'
+      return
+    }
+    if(active?.value.includes('// mixed-types')){
+      const gauge='core/src/main/java/relay/Gauge.java',meter='logic/src/main/kotlin/motion/Meter.kt',app='app/src/main/java/app/App.java'
+      await call('jvmSync')
+      await until(()=>log.includes('end:0')||log.includes('end:1'),'Gradle sync',100000)
+      if(!log.includes('end:0'))throw Error('Gradle failed '+log.join(' ').slice(-1200))
+      const select=async(path,offset)=>{
+        await window.fixtureOpen(path)
+        const editor=find('.ink')
+        editor.focus()
+        editor.setSelectionRange(offset+1,offset+1)
+      }
+      for(const [name,path,use] of [['Gauge',gauge,meter],['Meter',meter,app]]){
+        const positions=p=>[...window.fixtureRead(p).matchAll(new RegExp('(?<!other\\.)\\b'+name+'\\b','g'))].map(m=>m.index)
+        const decl=positions(path),refs=positions(use)
+        const expected=[...decl.map(i=>path+'@'+i),...refs.map(i=>use+'@'+i)].sort()
+        if(refs.length!==4)throw Error('Invalid fixture '+name)
+        for(const [p,i] of [[path,decl[0]],[use,refs[2]]]){
+          await select(p,i)
+          await call('references')
+          const actual=window.fixtureUsages().map(s=>s.path+'@'+s.start).sort()
+          if(actual.join()!==expected.join())throw Error(name+' references at '+i+' '+actual.join()+' expected '+expected.join())
+        }
+        for(const index of refs){
+          await select(use,index)
+          await call('definition')
+          await until(()=>find('.ink').value===window.fixtureRead(path)&&find('.ink').selectionStart===decl[0],name+' declaration from '+index)
+        }
+      }
+      for(const [id,query,path,word] of [['jvmClasses','relay.Gauge',gauge,'Gauge'],
+        ['jvmMethods','motion.Meter#make()',meter,'make'],['jvmMethods','Meter#rA logic',meter,'readAll']]){
+        await call(id)
+        const input=find('dialog.jvmSymbols input')
+        input.value=query
+        input.dispatchEvent(new Event('input'))
+        await until(()=>find('dialog.jvmSymbols .selected')?.textContent.includes(path),query+' search')
+        input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))
+        await until(()=>find('.ink').value===window.fixtureRead(path)&&
+          find('.ink').selectionStart===window.fixtureRead(path).indexOf(word),query+' declaration')
+      }
+      document.title='TYPES PASS · Java → Kotlin → Java, Gradle classes, imports, constructors, generics and symbol search'
       return
     }
     if(active?.value.includes('// hierarchy-')){

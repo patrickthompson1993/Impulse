@@ -133,6 +133,7 @@ final class JVMJob: @unchecked Sendable {
     private var input: FileHandle?
     private var debug = false
     private var points: String
+    private var exceptionMode: String
     private let emit: (Payload) -> Void
     private var sent = 0
     private var outputBuffer = ""
@@ -153,6 +154,12 @@ final class JVMJob: @unchecked Sendable {
               action != "maven" || engine == "maven", action != "gradle" || engine == "gradle" else {
             throw IDEError("This JVM request no longer matches the open project.")
         }
+        if args["attachPort"] != nil {
+            guard action == "debug", !root.isEmpty, let port = args["attachPort"] as? Int,
+                  (1...65535).contains(port), args["springProfile"] == nil else {
+                throw IDEError("Open the local source folder and choose a JDWP port from 1 to 65535.")
+            }
+        }
         if args["springProfile"] != nil {
             guard engine == "gradle", ["run","debug"].contains(action), let task = args["task"] as? String,
                   task == "bootRun" || task.hasSuffix(":bootRun"),
@@ -166,21 +173,36 @@ final class JVMJob: @unchecked Sendable {
         self.probe = probe
         self.emit = notify
         self.points = try Self.pointCommand(args)
+        self.exceptionMode = try Self.exceptionSetting(args["exceptions"] ?? "uncaught")
+    }
+
+    private static func exceptionSetting(_ choice: Any?) throws -> String {
+        guard let mode = choice as? String, ["off","caught","uncaught","all"].contains(mode) else {
+            throw IDEError("Choose caught, uncaught, all or no exceptions.")
+        }
+        return mode
     }
 
     private static func encode(_ value: String) -> String { Data(value.utf8).base64EncodedString() }
     private static func pointCommand(_ info: Payload) throws -> String {
-        var data = ["breakpoints"]
+        var data = ["breakpoints2"]
+        guard info["points"] == nil || info["points"] is [Payload] else { throw IDEError("Check the breakpoint list.") }
         let points = info["points"] as? [Payload] ?? []
         guard points.count <= 1000 else { throw IDEError("Use up to 1,000 JVM breakpoints.") }
         for point in points where point["enabled"] as? Bool != false {
             let path = try point.string("path")
             _ = try Workspace.parts(path)
             let condition = point["condition"] as? String ?? ""
-            guard let line = point["line"] as? Int, (1...10000000).contains(line), condition.utf8.count < 2048 else {
-                throw IDEError("Check the breakpoint’s line number and condition.")
+            let log = point["logMessage"] as? String ?? ""
+            let hits = point["hitCount"] as? Int ?? 0
+            guard let line = point["line"] as? Int, (1...10000000).contains(line), condition.utf8.count < 2048,
+                  log.utf8.count < 2048, (0...1000000000).contains(hits),
+                  point["hitCount"] == nil || point["hitCount"] is Int,
+                  point["condition"] == nil || point["condition"] is String,
+                  point["logMessage"] == nil || point["logMessage"] is String else {
+                throw IDEError("Check the breakpoint line, condition, log message and hit count.")
             }
-            data += [encode(path), String(line), encode(condition)]
+            data += [encode(path), String(line), encode(condition), encode(log), String(hits)]
         }
         return data.joined(separator: "\t") + "\n"
     }
@@ -194,6 +216,11 @@ final class JVMJob: @unchecked Sendable {
         if op == "stop" { cancel(); return }
         lock.lock()
         defer { lock.unlock() }
+        if op == "exceptions", action == "debug", !stopped {
+            exceptionMode = try Self.exceptionSetting(info["mode"])
+            if debug, let input { write("exceptions\t" + exceptionMode + "\n", to: input) }
+            return
+        }
         if op == "breakpoints" {
             points = try Self.pointCommand(info)
             if debug, let input { write(points, to: input) }
@@ -201,9 +228,26 @@ final class JVMJob: @unchecked Sendable {
         }
         guard !stopped, let input else { throw IDEError("Wait for the JVM program to start.") }
         if op == "input" {
+            guard args["attachPort"] == nil else { throw IDEError("An attached JVM keeps its own program input.") }
             let text = try info.string("text")
             guard text.utf8.count <= 65536 else { throw IDEError("Send up to 64 KB of input at a time.") }
             write(debug ? "input\t" + Self.encode(text) + "\n" : text, to: input)
+        } else if debug && op == "thread" {
+            guard let pause = info["pause"] as? Int, (1...2000000000).contains(pause),
+                  let thread = info["thread"] as? Int, (0...127).contains(thread) else {
+                throw IDEError("Choose a thread from the current debugger pause.")
+            }
+            write("thread\t\(pause)\t\(thread)\n", to: input)
+        } else if debug && op == "evaluate" {
+            guard let request = info["request"] as? Int, (1...2000000000).contains(request),
+                  let pause = info["pause"] as? Int, (1...2000000000).contains(pause),
+                  let frame = info["frame"] as? Int, (0...47).contains(frame),
+                  let expressions = info["expressions"] as? [String], (1...32).contains(expressions.count),
+                  expressions.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count < 2048 }) else {
+                throw IDEError("Choose a paused stack frame and up to 32 read-only expressions below 2 KB each.")
+            }
+            let data = [op, String(request), String(pause), String(frame)] + expressions.map(Self.encode)
+            write(data.joined(separator: "\t") + "\n", to: input)
         } else if debug && op == "runToCursor" {
             let path = try info.string("path")
             _ = try Workspace.parts(path)
@@ -212,7 +256,7 @@ final class JVMJob: @unchecked Sendable {
                 throw IDEError("Choose a Java or Kotlin source line.")
             }
             write("runToCursor\t" + Self.encode(path) + "\t" + String(line) + "\n", to: input)
-        } else if debug && ["resume","stepOver","stepInto","stepOut"].contains(op) {
+        } else if debug && ["pause","resume","stepOver","stepInto","stepOut"].contains(op) {
             write(op + "\n", to: input)
         } else { throw IDEError("This process cannot accept that debugger action.") }
     }
@@ -223,6 +267,14 @@ final class JVMJob: @unchecked Sendable {
         if debug, let input { write("stop\n", to: input) }
         lock.unlock()
         guard let running, running.isRunning else { return }
+        if args["attachPort"] != nil {
+            // Give the probe time to dispose the JDI session and resume the
+            // target. An attached JVM belongs to its owner, never this job.
+            DispatchQueue.global().asyncAfter(deadline: .now()+1.5) {
+                if running.isRunning { running.terminate() }
+            }
+            return
+        }
         let pid = running.processIdentifier
         let group = pid > 1 && getpgid(pid) == pid
         if group { kill(-pid, SIGTERM) } else { running.terminate() }
@@ -255,7 +307,7 @@ final class JVMJob: @unchecked Sendable {
     }
     private func debugLine(_ row: Data) {
         if let info = (try? JSONSerialization.jsonObject(with: row)) as? Payload {
-            if let name = info["event"] as? String, ["paused","cursorRunning","cursorRejected"].contains(name) {
+            if let name = info["event"] as? String, ["attached","paused","cursorRunning","cursorRejected","evaluated"].contains(name) {
                 flush(); event(info); return
             }
             if let text = info["text"] as? String { output(text); return }
@@ -286,7 +338,12 @@ final class JVMJob: @unchecked Sendable {
         process = p
         input = stdin?.fileHandleForWriting
         debug = debugger
-        if debugger, let input { write(points, to: input) }
+        if debugger, let input {
+            // Encode exception mode in the first line so even main's first
+            // statement observes it. Subsequent breakpoint changes preserve it.
+            let initial = points.replacingOccurrences(of:"breakpoints2", with:"breakpoints2\t@" + exceptionMode, options:.anchored)
+            write(initial, to: input)
+        }
         let aborted = stopped
         lock.unlock()
         if aborted { cancel() }
@@ -347,13 +404,22 @@ final class JVMJob: @unchecked Sendable {
         do { result = try build() }
         catch { message = error.localizedDescription }
         flush()
-        event(["event":"end","code":Int(cancelled ? 130 : result), "message":cancelled ? "Stopped." : message])
+        let detached = cancelled && args["attachPort"] != nil
+        event(["event":"end","code":detached ? 0 : Int(cancelled ? 130 : result),
+               "message":detached ? "Disconnected from local debugger." : cancelled ? "Stopped." : message])
     }
     private func build() throws -> Int32 {
         let base = fm.temporaryDirectory.appendingPathComponent("Impulse-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: base) }
         let cwd = root.isEmpty ? base.appendingPathComponent("source") : URL(fileURLWithPath: root, isDirectory: true)
+        if let port = args["attachPort"] as? Int {
+            guard let probe, fm.fileExists(atPath: probe.path) else { throw IDEError("The bundled debugger is missing.") }
+            let java = try tools.require("java")
+            output("Connecting to 127.0.0.1:\(port)…\n")
+            return try execute(java, ["--add-modules","jdk.jdi",probe.path,"--attach",String(port)],
+                               base, interactive: true, debugger: true)
+        }
         guard let paths = args["paths"] as? [String], (1...50_000).contains(paths.count),
               Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 50,000 files.") }
         if action == "verify" { return try verify(paths, base) }

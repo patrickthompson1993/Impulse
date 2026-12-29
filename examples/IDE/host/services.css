@@ -274,7 +274,12 @@
   .svc-runtime input[aria-label="Actuator base path"]{width:150px}
 }
 
-.svc-runtime-head .svc-link,.svc-runtime-item .svc-link{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.svc-runtime :is(.svc-runtime-head,.svc-runtime-item,.svc-runtime-graph) .svc-link{flex:0 1 auto;width:auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.svc-runtime-title>.svc-link{font-family:var(--sans);min-height:26px;padding:3px 7px}
+.svc-runtime-graph{gap:10px;padding:15px 18px}
+.svc-runtime-graph>.svc-actions>strong{overflow-wrap:anywhere}
+.svc-runtime-graph>.svc-actions>code{overflow-wrap:anywhere}
+.svc-runtime-graph .svc-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .svc-runtime-title .clip{min-width:0}
 
 
@@ -330,3 +335,53 @@
 .svc-bindings>small{color:var(--gold)}
 .svc-bindings>small:empty{display:none}
 .svc-bindings input,.svc-bindings select{width:100%;min-width:0}
+
+
+/* One repository method stays in focus while inspecting its source links. */
+.svc-repository select{font-family:var(--mono);font-size:12px;max-width:100%;min-width:0;text-overflow:ellipsis}
+.svc-repository-body{display:flex;flex-direction:column;min-width:0;gap:9px}
+.svc-repository-body>.svc-actions>small{flex:1 1 170px}
+.svc-repository-links{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr))}
+.svc-repository-links .svc-link{font-family:var(--mono);font-size:11.5px;line-height:1.4}
+.svc-derived{font:12px/1.6 var(--mono);border:1px solid var(--svc-edge);padding:10px 13px;border-radius:5px;color:var(--ink);margin:0;overflow:auto;max-height:210px;background:var(--panel);tab-size:2}
+
+/* Query plan comparison. Keep every detail inside the plan's scroll area. */
+.svc-plan-step>summary{cursor:pointer;color:var(--muted);overflow-wrap:anywhere;line-height:1.7}
+.svc-plan-step>summary>.svc-badge{margin-right:6px}
+.svc-plan-step>summary code{white-space:pre-wrap;overflow-wrap:anywhere;margin-inline-end:6px}
+.svc-plan-step>summary small{display:inline}
+.svc-plan-step[open]>small{display:block;margin-top:6px;line-height:1.5}
+.svc-plan-delta{border-collapse:collapse;width:100%;font:11.5px var(--mono);font-variant-numeric:tabular-nums;color:var(--muted)}
+.svc-plan-delta th,.svc-plan-delta td{font-weight:400;text-align:right;border-bottom:1px solid var(--svc-edge);padding:5px 3px}
+.svc-plan-delta th:first-child{text-align:left}
+.svc-plan-delta thead th,.svc-plan-delta tr.changed th{color:var(--fg)}
+.svc-plan-delta tr.changed td:last-child{color:var(--accent);font-weight:600}
+.svc-plan-box>.svc-actions>button,.svc-plan-box>.svc-actions>.svc-badge{flex:none;white-space:nowrap}
+.svc-plan-box>.svc-actions>.clip{min-width:0;flex:1}
+.svc-plan-box>.svc-actions>.grow{flex:0}
+.svc-plan-box>.svc-actions>.svc-badge:first-child{margin-inline-end:auto}
+
+.svc-config-table{border-collapse:collapse;width:100%;min-width:400px;table-layout:fixed}
+.svc-config-table th,.svc-config-table td{text-align:left;border-bottom:1px solid var(--svc-edge);padding:6px 4px;vertical-align:top}
+.svc-config-table th{font-weight:500;color:var(--muted);padding-top:9px;overflow-wrap:anywhere}
+.svc-config-table th:last-child{width:115px}
+.svc-config-table .svc-link{display:flex;flex-direction:column;gap:2px;align-items:flex-start;padding:4px;max-width:100%}
+.svc-config-table .svc-link>*{max-width:100%;text-align:left}
+.svc-config-table tbody tr:hover{background:var(--svc-surface)}
+.svc-config-table+button[hidden]{display:none}
+
+/* One row for each schema feature. Keep before and after aligned even
+   when an identifier has to wrap in the narrow database tool window. */
+.svc-schema-diff,.svc-diff-groups,.svc-diff-table{display:flex;flex-direction:column;min-width:0;gap:9px}
+.svc-diff-table{background:var(--svc-surface);border:1px solid var(--svc-edge);border-radius:9px;gap:0;overflow:hidden}
+.svc-diff-table>.svc-actions{padding:10px 12px}
+.svc-diff-table strong{font:600 13px/1.35 var(--mono);overflow-wrap:anywhere}
+.svc-diff-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--svc-edge)}
+.svc-diff-row>*+*{border-left:1px solid var(--svc-edge)}
+.svc-diff-title span{font-size:11px;font-weight:500;color:var(--muted);padding:5px 12px;background:var(--bg)}
+.svc-diff-cell{display:flex;gap:4px 10px;align-items:baseline;flex-wrap:wrap;padding:8px 12px;min-width:0}
+.svc-diff-cell code{font-size:12px;white-space:normal}
+.svc-diff-cell.blank{align-items:center;background:color-mix(in srgb,var(--bg) 45%,transparent)}
+.svc-diff-row.added>.svc-diff-cell:last-child{background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.svc-diff-row.added>.svc-diff-cell:last-child::before{content:'+';color:var(--accent);font:600 12px var(--mono)}
+.svc-diff-table>.svc-link{padding:7px 12px}

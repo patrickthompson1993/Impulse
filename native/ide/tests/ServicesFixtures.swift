@@ -89,19 +89,39 @@ private struct LocalServer {
         try rejects("overflow") { try demo.query("SELECT :n",bindings:[["name":"n","kind":"integer","value":"9223372036854775808"]]) }
         try rejects("credential inputs") { try demo.query("SELECT :token",bindings:[["name":"token","kind":"text","value":"a"]]) }
         try rejects("parameter syntax") { try demo.query("SELECT @n",bindings:[["name":"n","kind":"integer","value":"0"]]) }
-        let migration = try demo.previewMigration([
+        let schemaDDL = [
             "CREATE TABLE alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, request_id INTEGER REFERENCES requests(id));",
             "CREATE TABLE IF NOT EXISTS alerts(id INTEGER);",
             "ALTER TABLE \"requests\" ADD COLUMN priority INTEGER NOT NULL DEFAULT 10;",
             "CREATE INDEX by_priority ON requests(priority DESC, status);",
             "CREATE INDEX IF NOT EXISTS by_priority ON requests(priority);"
-        ])
+        ]
+        let migration = try demo.previewMigration(schemaDDL)
         let steps = migration["steps"] as? [Payload] ?? []
         try expect(migration["rolledBack"] as? Bool == true && steps.count == 5,"migration automatic rollback")
         try expect(steps[0]["table"] as? String == "alerts" && (steps[0]["columns"] as? [Payload])?.count == 3,"new table")
         try expect(steps[1]["skipped"] as? Bool == true && steps[4]["skipped"] as? Bool == true,"existing objects skipped")
         try expect((steps[2]["columns"] as? [Payload])?.first?["name"] as? String == "priority","added column")
         try expect(steps[3]["index"] as? String == "by_priority","added index")
+        let diff = migration["diff"] as? [Payload] ?? []
+        try expect(migration["changes"] as? Int == 3 && diff.count == 2, "schema changes grouped by table")
+        let after = diff[1]["after"] as? Payload
+        try expect((diff[0]["before"] as? Payload)?.isEmpty == true &&
+                   ((after?["indexes"] as? [Payload])?.contains { $0["name"] as? String == "by_priority" }) == true,
+                   "new table and resulting index visible")
+        guard let review = migration["reviewToken"] as? String else { throw IDEError("Missing review token.") }
+        try rejects("wrong review token") { try demo.stageMigration("stale") }
+        let (proposedSchema, proposal) = try demo.stageMigration(review)
+        try expect(proposal["kind"] as? String == "MIGRATION" && proposal["rolledBack"] as? Bool == false,
+                   "stage previously reviewed schema changes")
+        try expect(try rows(proposedSchema,"SELECT priority FROM requests LIMIT 1")[0][0] as? Int64 == 10,
+                   "staged defaults visible")
+        try rejects("token consumed") { try demo.stageMigration(review) }
+        try proposedSchema.finish(accept:false)
+        try rejects("migration rollback discards table") { try proposedSchema.query("SELECT * FROM alerts") }
+        let unchangedSchema = try demo.previewMigration(["CREATE TABLE IF NOT EXISTS requests(id INT)"])
+        try expect(unchangedSchema["reviewToken"] == nil,"unchanged review has no token")
+        let expired = try demo.previewMigration(schemaDDL)
         for sql in ["UPDATE requests SET status=200","CREATE TABLE duplicate AS SELECT * FROM requests",
                     "DROP TABLE services","CREATE TRIGGER fake AFTER INSERT ON requests BEGIN SELECT 1; END",
                     "CREATE TABLE d(id INT); DELETE FROM requests","ALTER TABLE requests DROP COLUMN status",
@@ -110,6 +130,7 @@ private struct LocalServer {
                     "ALTER TABLE requests ADD COLUMN needed TEXT NOT NULL"] {
             try rejects("restricted schema preview") { try demo.previewMigration(["CREATE TABLE first(id INT)",sql]) }
         }
+        try rejects("failed review invalidates previous token") { try demo.stageMigration(expired["reviewToken"] as? String ?? "") }
         try rejects("script cap") { try demo.previewMigration(Array(repeating:"CREATE TABLE tmp(id INT)",count:17)) }
         try rejects("canceled dry run") { try demo.previewMigration(["CREATE TABLE tmp(id INT)"],cancelled:{true}) }
         try rejects("rolled back table") { try demo.query("SELECT id FROM alerts") }
@@ -144,7 +165,19 @@ private struct LocalServer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        let restored = try demo.previewMigration(schemaDDL)
+        let (migrated, _) = try demo.stageMigration(restored["reviewToken"] as? String ?? "")
+        try rejects("uncommitted schema export") { try migrated.export(in:directory) }
+        try migrated.finish(accept:true)
+        let (withAlert, _) = try migrated.stage("INSERT INTO alerts(name,request_id) VALUES('check',2)")
+        try withAlert.finish(accept:true)
+        guard let renamed = try withAlert.export(in:directory)["name"] as? String else { throw IDEError("Missing file") }
+        let restoredFile = try ServicesDatabase.snapshot(directory.appendingPathComponent(renamed))
+        try expect(try rows(restoredFile,"SELECT priority FROM requests JOIN alerts ON request_id=requests.id")[0][0] as? Int64 == 10,
+                   "export retains migration, defaults and subsequent edit")
+        let nextReview = try demo.previewMigration(schemaDDL)
         let (update, summary) = try demo.stage("UPDATE requests SET status=200 WHERE status=503")
+        try rejects("staging a row invalidates migration review") { try demo.stageMigration(nextReview["reviewToken"] as? String ?? "") }
         try expect(summary["table"] as? String == "requests" && summary["changes"] as? Int == 1, "write summary")
         try expect(summary["rowids"] as? [String] == ["4"], "changed row identities")
         try expect(try rows(update,"SELECT count(*) FROM failures")[0][0] as? Int64 == 0, "read staged data")
@@ -261,6 +294,19 @@ private struct LocalServer {
                       "dependencies":["other","tokenProvider"],"resource":"local-file-path","path":String(repeating:"z",count:300000)],
             "password":["type":"lab.Filtered"]
         ]]]]
+        let contextFixture: Payload = ["contexts":[
+            "rootToken":["beans":["loader":["type":"demo.Loader","aliases":["reader"]]]],
+            "childPassword":["beans":["writer":["type":"demo.Writer","dependencies":["reader"]]],"parentId":"rootToken"]
+        ]]
+        let projected = try ServicesActuator.beans.project(JSONSerialization.data(withJSONObject:contextFixture))
+        let links = projected["entries"] as? [Payload] ?? []
+        let parents = projected["parents"] as? [Int] ?? []
+        let reader = links.first { $0["name"] as? String == "loader" }?["slot"] as? Int
+        let writer = links.first { $0["name"] as? String == "writer" }?["slot"] as? Int
+        let sanitized = String(decoding:try JSONSerialization.data(withJSONObject:projected),as:UTF8.self)
+        try expect(parents.count == 2 && writer != nil && reader != nil && reader != writer &&
+                   writer.map { parents[$0] } == reader && !sanitized.contains("rootToken") && !sanitized.contains("childPassword"),
+                   "bean contexts use private ordinals and preserve parent relationships")
         let data = try JSONSerialization.data(withJSONObject:root)
         let beans = try LocalServer(status:200,body:String(decoding:data,as:UTF8.self))
         let body = try await actuatorRequest(["base":"/actuator","kind":"beans","port":beans.port])
@@ -364,6 +410,16 @@ private struct LocalServer {
         try expect((query["rows"] as? [[Any]])?.count == 3, "bridge query")
         let migration = try await call("migration",["id":id,"statements":["CREATE TABLE check_run(x INT)"]])
         try expect(migration["rolledBack"] as? Bool == true,"bridge schema preview")
+        let stagedSchema = try await call("stageMigration",["id":id,"reviewToken":migration["reviewToken"]!,
+                                                               "statements":["CREATE TABLE ignored(x INT)"]])
+        _ = try await call("commit",["id":id,"token":stagedSchema["token"]!])
+        _ = try await call("inspect",["id":id,"table":"check_run"])
+        var changed = false
+        do { _ = try await call("inspect",["id":id,"table":"ignored"]); changed = true } catch {}
+        try expect(!changed,"review bound to exact SQL")
+        _ = try await call("discard", ["id":id])
+        do { _ = try await call("inspect",["id":id,"table":"check_run"]); changed = true } catch {}
+        try expect(!changed,"discard restores original schema")
         let proposed = try await call("stage", ["id":id,"sql":"DELETE FROM requests WHERE status=503"])
         guard let token = proposed["token"] as? String else { throw IDEError("Missing stage token.") }
         let compare: Payload = ["id":id,"sql":"SELECT count(*) FROM failures"]
@@ -371,7 +427,7 @@ private struct LocalServer {
         let before = try await call("sql",compare.merging(["before":true]) { _, value in value })
         let after = try await call("sql",compare)
         try expect(failures(before) == 1 && failures(after) == 0, "preview both versions")
-        for action in ["commit","rollback","migration","stage","discard","exportCopy"] {
+        for action in ["commit","rollback","migration","stageMigration","stage","discard","exportCopy"] {
             var refused = false
             do { _ = try await call(action, ["id":id, "token":"stale", "sql":"DELETE FROM requests"]) } catch { refused = true }
             try expect(refused, "reject invalid transition \(action)")
@@ -571,7 +627,11 @@ private struct LocalServer {
         try expect(job?[3] as? String=="Unsupported · colour","PostgreSQL custom type")
         try expect(job?[4] as? String==ServicesPrivacy.mask,"PostgreSQL value redaction")
         let plan = try db.page(table:"accounts",column:"title",value:"Person",sort:"",descending:false,offset:0,explain:true,cancel:{false})
-        try expect((plan["plan"] as? [Payload])?.isEmpty==false && !String(describing:plan).contains("Person"),"PostgreSQL plan omits predicate")
+        let planNodes = plan["plan"] as? [Payload] ?? []
+        try expect(!planNodes.isEmpty && !String(describing:plan).contains("Person"),"PostgreSQL plan omits predicate")
+        try expect(planNodes.contains { $0["table"] as? String == "accounts" && $0["width"] as? Int != nil &&
+            $0["startup"] as? Double != nil && $0["parallel"] as? Bool != nil } && plan["partial"] as? Bool == false,
+            "PostgreSQL plan exposes only estimated metrics and a known visible table")
         try rejects("hidden PostgreSQL filter") { try page("accounts",filter:"access_token",value:"secret") }
         try rejects("hidden PostgreSQL sort") { try page("accounts",sort:"access_token") }
         try rejects("unsupported PostgreSQL sort") { try page("jobs",sort:"label") }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Session-only reports. The compiler worker and JFR reader strip arguments,
-// output, local variables and source before crossing into this viewer.
+// Reports stay in memory unless the user saves a baseline or exports JSON.
+// The worker and JFR reader omit arguments, locals, output and source.
 const profiler=(()=>{
   const CRADLE='impulse.cradle.1',JFR='impulse.jfr.1',HEAP='impulse.heap.1',HPROF='impulse.hprof.1'
+  const sampleUnit=20000000 // nanoseconds per diagnostic display bin
   const waitNames=['Monitor entry','Monitor wait','Park','Sleep']
   const waitTints=['var(--gold)','var(--violet)','var(--blue)','var(--muted)']
   const ioNames=['File read','File write','Socket read','Socket write']
@@ -19,7 +20,7 @@ const profiler=(()=>{
   ]
   const history=[]
   let next=1,pending=null,showing=null,duration=10,mode='auto',lastTarget=''
-  let pinned=null,nextPin=1
+  let pinned=null,nextPin=1,investigation=null
   const events=n=>count(n)+(n===1?' event':' events')
   const decimal=(n,d=1)=>Number(n.toFixed(d)).toLocaleString(undefined,{maximumFractionDigits:d})
   const pct=n=>n<0?'—':n>0&&n<.05?'<0.1%':n>99.95&&n<100?'>99.9%':decimal(n)+'%'
@@ -124,11 +125,55 @@ const profiler=(()=>{
   function unmount(){
     if(dialog.open&&dialog.classList.contains('prDialog'))closeDialog()
     pending?.dispose()
-    pinned=null;pending=null;showing=null;history.length=0;lastTarget='';next=1
+    pinned=null;investigation=null;pending=null;showing=null;history.length=0;lastTarget='';next=1
   }
   function open(){
     if(history.length)return view(history.find(item=>item.id===showing)||history[0])
     return setup()
+  }
+  const scalar=value=>Object.is(value,-0)?'-0':String(value)
+  const callName=(name,args)=>name+'('+args.map(scalar).join(', ')+')'
+  function limitText(ns){
+    const [factor,unit]=ns>=1e6?[1e6,'ms']:ns>=1e3?[1e3,'μs']:[1,'ns']
+    return Number((ns/factor).toPrecision(12))+' '+unit
+  }
+  function budgetIndex(){
+    const result=new Map(),targets=new Set(S.targets)
+    for(const item of S.checked?.budgets||[]){
+      if(!targets.has(item.symbol)||!Number.isFinite(item.nanoseconds)||item.nanoseconds<=0)continue
+      const call=callName(item.symbol,item.args),old=result.get(call)
+      // Every declaration must hold. Keep only the strictest limit for
+      // identical inputs, including its own declaration for the source jump.
+      if(!old||item.nanoseconds<old.nanoseconds)result.set(call,{...item,call,key:old?.key??String(result.size)})
+    }
+    return result
+  }
+  function matchedBudget(index,entry,args){
+    if(!index?.size||!args.every(value=>typeof value==='boolean'||Number.isFinite(value)))return null
+    const found=index.get(callName(entry.name,args))
+    if(!found)return null
+    // Link to the checked declaration outside the portable report. Neither
+    // hand-entered values nor literals from the source travel with the JSON.
+    return {ns:found.nanoseconds,span:found.span,path:entry.path,rev:S.space.docs.get(entry.path)?.rev}
+  }
+  function budgetRow(report,stats){
+    const target=report.budget
+    if(!target)return null
+    const {outcome,misses,batches}=cr('profiler.checkBudget',report.raw.series,target.ns)
+    const row=box('prReview prBudget',
+      el('strong',outcome==='within'?'prWithin':'prUp',
+        {within:'Within budget',missed:'Budget missed',short:'Too few batches'}[outcome]),
+      span('','Full median '+ms(stats.median)+' · target < '+limitText(target.ns)),
+      el('small','',outcome==='short'?'Record at least 8 batches':count(misses)+' of '+count(batches)+' batches at or above the limit'))
+    row.title='Median of all warmed wall-time batches in this engine. An overrun is a warning and never blocks a save.'
+    if(!stale(report)){
+      const doc=S.space.docs.get(target.path)
+      if(doc&&doc.rev===target.rev&&target.span)row.append(grow(),button('Open budget',()=>{
+        const range=charRange(doc.source,target.span)
+        return goTo(report,{doc,rev:target.rev,path:target.path,...range,line:doc.row(range.start)+1})
+      },'textBtn'))
+    }
+    return row
   }
   async function setup(){
     const space=S.space
@@ -148,14 +193,14 @@ const profiler=(()=>{
     start.disabled=!able||java&&jvm.running
     const error=box('prError')
     error.hidden=true
-    const foot=box('modalFoot',importButton(),grow(),back,start)
+    const foot=box('modalFoot',importButton(),baselinesButton(),grow(),back,start)
     const hero=box('prHero',icon('pulse'),box('',
       el('strong','',java?'Profile the running application':'Measure a Cradle function'),
       msg(java?'Record stacks, allocations, waits, slow I/O, CPU load and memory in the launched JVM.':
         nativeTarget?'Time warmed batches in a worker or sample a compiled Mac executable.':
         'Time warmed batches in an isolated worker, then inspect a separate trace of one call.')))
     body.append(hero)
-    let entry,inputs=[]
+    let entry,budgets,inputs=[]
     if(java){
       if(!able)body.append(msg('JFR recording requires the desktop app. Open an exported recording to explore it here.','warning'))
       else if(jvm.running)body.append(msg(external?'A JVM is already running. Use Attach to JVM below to sample it in place.':'Stop the current JVM process first, then reopen the profiler.','warning'))
@@ -175,6 +220,37 @@ const profiler=(()=>{
       ],mode,value=>{mode=value;updateEngine()})
       const args=box('prArguments')
       const hint=msg('','prHint')
+      budgets=budgetIndex()
+      let preset
+      function syncBudget(){
+        if(!preset)return
+        let match
+        // Limit live parsing to scalar entries that could match a budget.
+        // A megabyte-scale JSON list should never be parsed on each edit.
+        if(inputs.every((field,i)=>field.value.length<=128&&entry.params[i].type!=='text')){
+          try{
+            const values=inputs.map(field=>JSON.parse(field.value))
+            if(values.every(value=>typeof value==='boolean'||Number.isFinite(value)))match=budgets.get(callName(entry.name,values))
+          }catch{}
+        }
+        preset.value=match?.key??'custom'
+      }
+      if(budgets.size){
+        const choices=[...budgets.values()]
+        preset=reportPicker('Performance budget',[['custom','Custom inputs'],
+          ...choices.map(item=>[item.key,item.call+' < '+limitText(item.nanoseconds)])],'custom',key=>{
+          if(key==='custom'){
+            inputs[0]?.focus()
+            inputs[0]?.select()
+            syncBudget()
+            return
+          }
+          const item=choices[Number(key)]
+          target.value=item.symbol
+          setTarget(item.symbol,item.args)
+        })
+        args.addEventListener('input',syncBudget)
+      }
       function updateEngine(){
         let problem=''
         if(mode==='native'){
@@ -190,19 +266,21 @@ const profiler=(()=>{
         inputError(error,problem)
         start.disabled=!!problem
       }
-      function setTarget(name){
+      function setTarget(name,values){
         entry=symbolNamed(name)
         inputs=entry.params.map((p,i)=>{
           const value=S.runArgs[name]?.[i]??defaultValue(p)
-          const input=field(p.name,p.type==='text'?value:JSON.stringify(value),p.type==='text'?'Text':'JSON')
+          const input=field(p.name,values?scalar(values[i]):p.type==='text'?value:JSON.stringify(value),p.type==='text'?'Text':'JSON')
           input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();start.click()}}
           return input
         })
         args.replaceChildren(highlighted(entry.signature),...inputs.map((input,i)=>
           control(entry.params[i].name+' · '+entry.params[i].type,input)))
+        syncBudget()
         updateEngine()
       }
       setTarget(chosen)
+      if(preset)body.append(control('Performance budget',preset))
       body.append(control('Function',target),args,control('Execution engine',engine),hint)
     }else body.append(msg('Open a checked Cradle function or a Java or Kotlin project to record. You can also open an existing report.','warning'))
     const generation=S.generation
@@ -217,7 +295,7 @@ const profiler=(()=>{
     }
     body.append(error)
     modal('New recording',body,foot,'prDialog prSetupDialog')
-    async function collect(action,params={}){
+    async function collect(action,params={},budget=null){
       const session=crypto.randomUUID?.()||String(Date.now())
       const native=action==='native'
       const busy=box('prBusy',icon('pulse'),el('strong','',native?'Profile '+params.entry:action==='heap'?'Analyze a heap dump':action==='open'?'Open a JFR file':action==='attach'?'Attach to JVM':'Heap histogram'),
@@ -250,7 +328,7 @@ const profiler=(()=>{
         }
         const raw=parseReport(JSON.stringify(data))
         finishDialog=null
-        receive(raw,generation,0,action==='open'||action==='heap')
+        receive(raw,generation,0,action==='open'||action==='heap',budget)
         pending=null
       }catch(err){
         if(pending!==task||space!==S.space)return
@@ -274,13 +352,14 @@ const profiler=(()=>{
         })
       }catch(err){return inputError(error,errorText(err))}
       inputError(error,'')
+      const budget=matchedBudget(budgets,entry,args)
       if(mode==='native'){
         const invalid=args.findIndex((value,i)=>entry.params[i].type==='bool'?typeof value!=='boolean':!Number.isFinite(value))
         if(invalid>=0){
           inputs[invalid].focus()
           return inputError(error,'Enter '+(entry.params[invalid].type==='bool'?'true or false':'a finite number')+' for '+entry.params[invalid].name+'.')
         }
-        return collect('native',{files:S.context.files,entry:entry.name,arguments:args})
+        return collect('native',{files:S.context.files,entry:entry.name,arguments:args},budget)
       }
       const worker=pending=new Compiler(wasmEngine)
       const cancel=button('Cancel recording',closeDialog,'secondary','stop')
@@ -293,7 +372,7 @@ const profiler=(()=>{
         const raw=await worker.call({method:'profile',files:S.context.files,name:entry.name,args,mode})
         if(pending!==worker||space!==S.space)return
         lastTarget=entry.name
-        receive(raw,generation,0)
+        receive(raw,generation,0,false,budget)
       }catch(err){
         if(pending!==worker||space!==S.space)return
         modal('Recording stopped',box('modalBody',msg(errorText(err),'warning')),
@@ -422,6 +501,20 @@ const profiler=(()=>{
       check(list(report.work,2048,item=>integer(item?.count,1,2048)&&list(item.path,128,identifier)&&item.path.length&&
         list(item.spans,128,location)&&item.path.length===item.spans.length))
       check(report.work.reduce((sum,item)=>sum+item.count,report.runnerSamples+report.unknownSamples+report.systemSamples)===report.samples)
+      if('sampleMarks' in raw||'sampleSpanNs' in raw){
+        const {sampleMarks:marks,sampleSpanNs:span}=raw
+        check(integer(span,1,15e9)&&Array.isArray(marks)&&marks.length===report.samples)
+        const totals=[report.unknownSamples,report.systemSamples,report.runnerSamples,...report.work.map(item=>item.count)]
+        let last=0
+        for(const point of marks){
+          check(tuple(point,2)&&integer(point[0],last,span)&&integer(point[1],-3,report.work.length-1))
+          last=point[0]
+          check(--totals[point[1]+3]>=0)
+        }
+        check(totals.every(n=>n===0))
+        report.sampleMarks=marks
+        report.sampleSpanNs=span
+      }
       if(['stackSamples','inlineSamples','partialStacks'].some(key=>key in raw)){
         const mapped=report.samples-report.runnerSamples-report.unknownSamples-report.systemSamples
         const linked=report.work.reduce((sum,item)=>sum+(item.path.length>1?item.count:0),0)
@@ -474,11 +567,18 @@ const profiler=(()=>{
       file.click()
     },'textBtn','folder')
   }
-  function receive(raw,generation,exit,imported=false){
+  function remember(raw,generation,exit,imported=false,budget=null,preserve=null){
     if(!raw||![JFR,CRADLE,HEAP,HPROF].includes(raw.format))throw Error('The profiler did not return a supported recording.')
-    const report={raw,generation,exit,imported,id:String(next++),time:new Date().toLocaleTimeString()}
+    const report={raw,generation,exit,imported,budget,id:String(next++),time:new Date().toLocaleTimeString()}
     history.unshift(report)
-    if(history.length>6&&history.pop()===pinned?.report)clearHeat()
+    if(history.length>6){
+      const index=history.length-(history.at(-1)===preserve?2:1)
+      if(history.splice(index,1)[0]===pinned?.report)clearHeat()
+    }
+    return report
+  }
+  function receive(raw,generation,exit,imported=false,budget=null){
+    const report=remember(raw,generation,exit,imported,budget)
     if(!dialog.open||dialog.classList.contains('prDialog')){
       view(report)
     }else{
@@ -655,13 +755,21 @@ const profiler=(()=>{
       if(raw.route==='native'){
         const work=raw.work.map(item=>({count:item.count,frames:item.path.map(name=>at(name)),
           sites:item.path.map((name,i)=>at(name,item.spans[i]))}))
-        for(const [name,n] of [['System libraries',raw.systemSamples],['Measurement loop',raw.runnerSamples],
-          ['Unresolved instructions',raw.unknownSamples]]){
+        const external=new Map()
+        for(const [id,name,n] of [[-2,'System libraries',raw.systemSamples],[-1,'Measurement loop',raw.runnerSamples],
+          [-3,'Unresolved instructions',raw.unknownSamples]]){
           if(!n)continue
           const frames=[{name,key:'external:'+name,external:true}]
+          external.set(id,work.length)
           work.push({count:n,frames,sites:frames})
         }
-        return {raw,java,work,timing:timingOf(raw.series),cpu:cpuOf(raw.cpuSeries)}
+        const sampleBins=raw.sampleSpanNs?Math.ceil(raw.sampleSpanNs/sampleUnit):0
+        if(sampleBins){
+          for(const row of work)row.ticks=[]
+          for(const [time,id] of raw.sampleMarks)
+            work[id<0?external.get(id):id].ticks.push(Math.min(Math.floor(time/sampleUnit),sampleBins-1))
+        }
+        return {raw,java,work,sampleBins,timing:timingOf(raw.series),cpu:cpuOf(raw.cpuSeries)}
       }
       return {raw,java,timing:timingOf(raw.series),
         work:raw.work.map(item=>({...item,frames:raw.data?[at(item.symbol,item.span)]:item.path.map(name=>at(name))}))}
@@ -958,6 +1066,18 @@ const profiler=(()=>{
         }
         accept(path,item.weight,item.events)
       }
+    }else if(state.clock==='samples'&&source.sampleBins){
+      shape.series=new Array(source.sampleBins).fill(0)
+      for(const item of source.work){
+        const path=metric==='sites'?item.sites:item.frames
+        if(pivot(path)<0)continue
+        let weight=0
+        for(const tick of item.ticks){
+          shape.series[tick]++
+          if(tick>=start&&tick<=end)weight++
+        }
+        if(weight)accept(path,weight,weight)
+      }
     }else{
       for(const item of source.work)accept(metric==='sites'?item.sites:item.frames,
         metric==='ops'?item.operations:item.count,item.count)
@@ -1024,6 +1144,224 @@ const profiler=(()=>{
     }
     if(linked)drawer.append(section,msg('Names can match across JVMs and class loaders. Confirm the workload. Individual objects cannot be matched.'))
   }
+  function growthAction(report){
+    const {format,entry,idBytes}=report.raw
+    const peers=history.filter(item=>item.raw.format===format&&item.raw.entry===entry&&
+      (format!==HPROF||item.raw.idBytes===idBytes)).reverse()
+    const action=button('Investigate growth',()=>growthView(report,peers),'textBtn','compare')
+    action.disabled=peers.length<3
+    action.title=action.disabled?'Open three or more '+(format===HPROF?'heap dumps with matching ID widths':'histograms for this entry')+' to find growth over time.':
+      'Compare '+peers.length+' snapshots by class. Check the order of captures before interpreting changes.'
+    return action
+  }
+  // An investigation holds only class names and controls. Each new set of
+  // reports invalidates the old selection and releases the previous index.
+  function growthView(report,peers){
+    const dump=report.raw.format===HPROF
+    const labels=dump?{retained:'Retained payload',live:'Reachable',covered:'Covered objects',objects:'Instances',payload:'Own payload'}:
+      {shallow:'Shallow size',total:'Objects'}
+    const ids=peers.map(item=>item.id),signature=ids.join(',')
+    if(investigation?.signature!==signature)investigation={
+      signature,order:ids.slice(),disabled:new Set(),metric:Object.keys(labels)[0],pattern:'steady',minimum:0,query:'',selected:''
+    }
+    const state=investigation
+    const index=new Map(peers.map(item=>[item.id,item]))
+    const toolbar=box('prToolbar',button('Back to #'+report.id,()=>view(report),'secondary','back'),
+      tag(dump?'Heap dominators':'Heap histograms'),grow(),
+      button('Reverse order',()=>{state.order.reverse();order()},'soft','compare'),
+      button('Reset order',()=>{state.order=ids.slice();state.disabled.clear();order()},'soft'))
+    const notices=box('prNotices',msg('Initially ordered by opening time. Set the capture order and exclude unrelated workloads. Growth alone does not establish a leak.'))
+    const sequence=box('prSequence')
+    const metric=dropdown('Growth measure',Object.entries(labels),state.metric,value=>{
+      state.metric=value;state.minimum=0;minimum.replaceChildren(...limits());compute()
+    })
+    const pattern=dropdown('Growth pattern',[['steady','Every step'],['repeat','Rises with plateaus'],['net','Net increase'],['recovery','Fell from peak']],state.pattern,value=>{
+      state.pattern=value;compute()
+    })
+    const isBytes=()=>['payload','retained','shallow'].includes(state.metric)
+    const limits=()=>[new Option('Any amount','0'),...(isBytes()?[1024,65536,1048576,16777216]:[10,100,1000,10000])
+      .map(n=>new Option('≥ '+(isBytes()?bytes(n):count(n)),n))]
+    const minimum=dropdown('Minimum change',[],0,value=>{state.minimum=Number(value);compute()})
+    minimum.append(...limits());minimum.value=String(state.minimum)
+    const search=field('Filter growth classes',state.query,'Filter classes','search')
+    search.className='prQuery';search.maxLength=400
+    let queryTask,epoch=0
+    search.oninput=()=>{
+      state.query=search.value
+      clearTimeout(queryTask);queryTask=setTimeout(compute,90)
+    }
+    search.onkeydown=e=>{
+      if(e.key==='Escape'&&search.value){e.preventDefault();e.stopPropagation();state.query=search.value='';compute()}
+      if(e.key==='Enter')compute()
+    }
+    const filters=box('prViewBar',metric,pattern,minimum,grow(),search)
+    const table=box('prResults prGrowth'),drawer=box('prInspect'),context=box('prContext')
+    const main=box('prMain',box('prCenter',filters,table),drawer)
+    modal('Profiler  ·  Investigate heap growth',box('prContent',toolbar,notices,sequence,main,context),null,'prDialog prReport')
+    finishDialog=()=>{epoch++;clearTimeout(queryTask)}
+    order()
+    function order(){
+      sequence.replaceChildren()
+      for(const [i,id] of state.order.entries()){
+        const item=index.get(id)
+        const include=field('Include recording #'+id,'','','checkbox')
+        include.checked=!state.disabled.has(id)
+        const position=dropdown('Position of #'+id,ids.map((_,i)=>[i+1,String(i+1)]),i+1,value=>{
+          state.order.splice(i,1)
+          state.order.splice(Number(value)-1,0,id)
+          order()
+          sequence.querySelector('[aria-label="Position of #'+id+'"]')?.focus()
+        })
+        const step=box('prStep',position,el('label','prCheck',include,'#'+id),small(item.time))
+        step.title='#'+id+' · '+item.raw.entry+' · opened '+item.time
+        include.onchange=()=>{
+          if(include.checked)state.disabled.delete(id)
+          else state.disabled.add(id)
+          step.classList.toggle('prOmit',!include.checked)
+          compute()
+        }
+        step.classList.toggle('prOmit',!include.checked)
+        sequence.append(step)
+      }
+      compute()
+    }
+    async function compute(){
+      const job=++epoch
+      clearTimeout(queryTask)
+      const records=state.order.filter(id=>!state.disabled.has(id)).map(id=>index.get(id))
+      drawer.replaceChildren();context.replaceChildren()
+      if(records.length<3){
+        table.replaceChildren(blank('Choose at least three snapshots','Include additional recordings to measure repeated changes.'))
+        return
+      }
+      const {metric,pattern,minimum}=state
+      const unit=isBytes()?bytes:count
+      const amount=n=>(n>0?'+':n<0?'−':'')+unit(Math.abs(n))
+      const color=n=>n>0?'prUp':n<0?'prDown':''
+      const recovery=pattern==='recovery'
+      const first=records[0],last=records.at(-1)
+      const query=state.query.toLowerCase().trim()
+      const snapshots=records.map(item=>classIndex(item.raw))
+      const complete=records.map(({raw})=>raw.classes.length===(dump?raw.typeCount:raw.classCount))
+      const names=new Set(),ambiguous=new Set()
+      for(const [i,snapshot] of snapshots.entries()){
+        for(const name of snapshot.keys())names.add(name)
+        if(snapshot.size!==records[i].raw.classes.length){
+          const seen=new Set()
+          for(const [value] of records[i].raw.classes){
+            const name=dump?records[i].raw.labels[value]:objectName(value)
+            if(seen.has(name))ambiguous.add(name)
+            seen.add(name)
+          }
+        }
+      }
+      const rows=[],ranked=[]
+      let omitted=0,since=performance.now(),chunk=[]
+      table.replaceChildren(blank('Comparing '+count(names.size)+' class names'))
+      function score(){
+        for(const value of cr('profiler.growth',chunk,pattern,minimum))ranked.push(value)
+        chunk=[]
+      }
+      for(const name of names){
+        if(!name.toLowerCase().includes(query))continue
+        // A missing row in a capped report says nothing about its size.
+        // Mixing such rows into a growth series creates false positives.
+        if(ambiguous.has(name)||snapshots.some((map,i)=>!complete[i]&&!map.has(name))){omitted++;continue}
+        const values=snapshots.map(map=>map.get(name)?.[metric]??0)
+        chunk.push({id:rows.length,values})
+        rows.push({name,values})
+        if(chunk.length<256)continue
+        score()
+        if(performance.now()-since>12){
+          await new Promise(resolve=>setTimeout(resolve,0))
+          if(epoch!==job)return
+          since=performance.now()
+        }
+      }
+      if(chunk.length)score()
+      ranked.sort((a,b)=>b.amount-a.amount||a.id-b.id)
+      const columns=box('prColumns',span('','Class · '+count(ranked.length)),span('','Trend'),
+        span('',recovery?'Peak':'First'),span('','Last'),span('',recovery?'From peak':'Change'))
+      const list=box('prList prScroll')
+      table.replaceChildren(columns,list)
+      context.replaceChildren(msg(labels[metric]+' · '+count(records.length)+' snapshots · '+count(rows.length)+(rows.length===1?' class':' classes')+' checked'),
+        msg(({steady:'Increased at every step.',repeat:'Increased at least twice with no decreases.',net:'Ended above the first snapshot.',recovery:'Ended below the peak.'})[pattern]))
+      if(omitted||complete.includes(false))context.append(msg('Partial or ambiguous data · '+count(omitted)+' matching '+(omitted===1?'name':'names')+' omitted. Missing values in partial reports are unknown.','warning'))
+      if(!ranked.length){
+        list.append(blank('No matching pattern','Try another measure, reduce the minimum change or review the capture order.'))
+        return
+      }
+      const lookup=sourceLookup(last)
+      const current=ranked.find(r=>rows[r.id].name===state.selected)||ranked[0]
+      function select(rank){
+        const {name,values}=rows[rank.id]
+        state.selected=name
+        for(const node of list.querySelectorAll('.prItem'))node.setAttribute('aria-pressed',String(Number(node.dataset.index)===rank.id))
+        const peak=values.indexOf(rank.peak)
+        const bars=cr('profiler.snapshotBars',values,values[0])
+        const trend=box('prGrowthTrend')
+        for(const [i,item] of records.entries()){
+          const delta=values[i]-values[Math.max(0,i-1)]
+          const meter=span('prMeter');meter.style.width=bars[i].width+'%'
+          const line=button('',()=>view(item,name),'prGrowthStep')
+          line.disabled=!snapshots[i].has(name)
+          line.setAttribute('aria-label','Inspect class in #'+item.id)
+          line.title='#'+item.id+' · '+count(values[i])+(unit===bytes?' B':'')+(line.disabled?' · Absent':' · Inspect class')
+          line.append(small('#'+item.id),span('prSnapshotBar',meter),span('',unit(values[i])),span(color(delta),i?amount(delta):'—'))
+          trend.append(line)
+        }
+        const facts=box('prFacts',box('prFact',small('Net change'),el('strong',color(rank.net),amount(rank.net))),
+          box('prFact',small('Peak · #'+records[peak].id),el('strong','',unit(rank.peak))))
+        const flat=rank.steps-rank.rises-rank.falls
+        drawer.replaceChildren(box('prIdentity',small(labels[metric]),code(name)),facts,trend,
+          msg(rank.rises+(rank.rises===1?' rise':' rises')+' · '+rank.falls+(rank.falls===1?' fall':' falls')+
+            ' · '+flat+(flat===1?' flat step':' flat steps')))
+        if(compatible(last,first)&&(snapshots[0].has(name)||snapshots.at(-1).has(name)))
+          drawer.append(button('Compare endpoints',()=>view(last,name,first),'primary','compare'))
+        if(snapshots[peak].has(name))drawer.append(button('Inspect peak #'+records[peak].id,()=>view(records[peak],name),'soft','forward'))
+        drawer.append(msg(dump?'Inspect individual objects and their paths to roots. Class totals for retained payload can overlap.':
+          'Histograms count unreachable objects too. Check a heap dump for surviving objects and their paths to roots.'))
+        const loc=lookup(name.replace(/^class /,'').replace(/(?:\[\])+$/,''),'type')
+        if(loc)drawer.append(box('prSource',box('row',small('Declaration'),grow(),
+          button('Go to source',()=>goTo(last,loc),'textBtn','target')),sourceExcerpt(loc.doc,loc.start,loc.end,2)))
+        relatedClasses(drawer,last,name)
+        drawer.scrollTop=0
+      }
+      function append(offset){
+        const page=ranked.slice(offset,offset+100)
+        const fragment=document.createDocumentFragment()
+        for(const rank of page){
+          const {name,values}=rows[rank.id]
+          const node=button('',()=>select(rank),'prItem')
+          node.dataset.index=String(rank.id)
+          node.setAttribute('aria-pressed',String(state.selected===name))
+          node.title=name+' · '+values.map(unit).join(' → ')
+          const spark=span('prGrowthSpark')
+          spark.setAttribute('aria-hidden','true')
+          for(const [i,n] of values.entries()){
+            const bar=span(color(n-values[Math.max(0,i-1)]))
+            bar.style.height=share(n,rank.peak)+'%'
+            spark.append(bar)
+          }
+          const delta=recovery?-rank.amount:rank.net
+          node.append(span('prName',span('clip',name)),spark,span('',unit(recovery?rank.peak:values[0])),span('',unit(values.at(-1))),span(color(delta),amount(delta)))
+          node.onkeydown=e=>{
+            if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return
+            e.preventDefault()
+            const other=e.key==='ArrowDown'?node.nextElementSibling:node.previousElementSibling
+            if(other?.matches('.prItem')){other.click();other.focus()}
+          }
+          fragment.append(node)
+        }
+        if(offset+page.length<ranked.length){
+          const more=button('Show more classes',()=>{more.remove();append(offset+page.length);list.children[offset+page.length]?.focus()},'soft')
+          fragment.append(more)
+        }
+        list.append(fragment)
+      }
+      select(current);append(0)
+    }
+  }
   function snapshotHistory(list,report,baseline,name,initial,onCompare){
     const peers=history.filter(item=>item===report||compatible(report,item)).reverse()
     if(peers.length<2)return
@@ -1080,6 +1418,29 @@ const profiler=(()=>{
     }
     for(const row of entries)row.overloaded=overloads.has(row.name)
     return entries
+  }
+  // Align siblings only, not methods globally. Recursive occurrences and
+  // the same leaf reached through different callers are distinct branches.
+  // Averaging normalized shares gives added and removed paths visible widths
+  // and keeps the sum of the children no wider than their parent.
+  function differentialTree(current,baseline,width){
+    function pair(now,then,parent){
+      const after=now?.total||0,before=then?.total||0
+      const afterPct=share(after,current.total),beforePct=share(before,baseline.total)
+      const total=width==='current'?afterPct:width==='baseline'?beforePct:(afterPct+beforePct)/2
+      let children
+      return {
+        frame:(now||then).frame,parent,total,before,after,beforePct,afterPct,shift:afterPct-beforePct,
+        get children(){
+          if(children)return children
+          children=new Map()
+          if(now)for(const [key,child] of now.children)children.set(key,pair(child,then?.children.get(key),this))
+          if(then)for(const [key,child] of then.children)if(!children.has(key))children.set(key,pair(null,child,this))
+          return children
+        }
+      }
+    }
+    return pair(current,baseline,null)
   }
   async function goTo(report,loc){
     if(stale(report)||loc.doc.rev!==loc.rev||S.space.docs.get(loc.path)!==loc.doc){
@@ -1139,7 +1500,7 @@ const profiler=(()=>{
     }
     const {raw,java}=source,attributed=state.view==='project'
     const {start,end,metric,thread,waitKind,ioKind,ioMeasure,object,scope,leaf,byLine}=state
-    const range={start,end,metric,thread,waitKind,ioKind,ioMeasure,object,scope,leaf,
+    const range={start,end,metric,thread,waitKind,ioKind,ioMeasure,object,scope,leaf,clock:state.clock,
       byLine:byLine||java&&!scope,view:attributed?'project':'hot',sort:raw.data||attributed?'own':'total'}
     const label={
       java:'Java samples',native:'Native samples',alloc:'Estimated allocation',wait:'Thread wait',
@@ -1182,10 +1543,225 @@ const profiler=(()=>{
     refreshHeat()
     return goTo(report,loc)
   }
+  // Persist only the bounded JSON export and user-visible baseline labels,
+  // in separate stores so the picker never has to load every stack trace.
+  // Each write checks the project cap inside its IndexedDB transaction.
+  const savedLimit=16*1024*1024,savedCount=12
+  async function baselineDatabase(space){
+    if(!['native','local'].includes(space.kind)||!space.id)
+      throw Error('This browser file or folder has no stable project ID. Use JSON export or save a local project.')
+    if(!window.indexedDB||!crypto.subtle)
+      throw Error('Local baseline storage is unavailable here. Use JSON export.')
+    const digest=await crypto.subtle.digest('SHA-256',enc.encode('impulse-profiles-v1:'+space.id))
+    const key=[...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,'0')).join('')
+    const db=await new Promise((resolve,reject)=>{
+      let blocked=false
+      const opening=indexedDB.open('impulse-profiles',1)
+      opening.onupgradeneeded=()=>{
+        opening.result.createObjectStore('labels')
+        opening.result.createObjectStore('reports')
+      }
+      opening.onblocked=()=>{blocked=true;reject(Error('Close other Impulse windows and try again.'))}
+      opening.onerror=()=>reject(opening.error)
+      opening.onsuccess=()=>blocked?opening.result.close():resolve(opening.result)
+    })
+    db.onversionchange=()=>db.close()
+    const range=IDBKeyRange.bound([key,''],[key,'\uffff'])
+    const transact=(write,run)=>new Promise((resolve,reject)=>{
+      const tx=db.transaction(['labels','reports'],write?'readwrite':'readonly')
+      let result,problem
+      tx.oncomplete=()=>resolve(result)
+      tx.onabort=()=>reject(problem||tx.error||Error('Could not update local baselines.'))
+      const done=value=>{result=value}
+      const abort=error=>{problem=error;tx.abort()}
+      run(tx.objectStore('labels'),tx.objectStore('reports'),done,abort)
+    })
+    function list(){
+      return transact(false,(labels,_,done)=>{
+        const req=labels.getAll(range,savedCount)
+        req.onsuccess=()=>done(req.result.sort((a,b)=>b.at-a.at))
+      })
+    }
+    function add(meta,text){
+      return transact(true,(labels,reports,done,abort)=>{
+        const req=labels.getAll(range,savedCount)
+        req.onsuccess=()=>{
+          const entries=req.result
+          if(entries.some(item=>item.branch===meta.branch&&item.name===meta.name))
+            return abort(Error('That name already exists in this group. Pick another name or delete the old baseline.'))
+          if(entries.length>=savedCount||entries.reduce((s,item)=>s+item.size,meta.size)>savedLimit)
+            return abort(Error('This project is at its baseline limit. Delete an older baseline to make room.'))
+          labels.add(meta,[key,meta.id])
+          reports.add(text,[key,meta.id])
+          done(meta)
+        }
+      })
+    }
+    function get(id){
+      return transact(false,(_,reports,done)=>{
+        const req=reports.get([key,id])
+        req.onsuccess=()=>done(req.result)
+      })
+    }
+    function remove(id){
+      return transact(true,(labels,reports)=>{
+        labels.delete([key,id]);reports.delete([key,id])
+      })
+    }
+    return {list,add,get,remove,close:()=>db.close()}
+  }
+  function baselinesButton(report=null){
+    return ib('Project baselines','bookmark',()=>baselineLibrary(report))
+  }
+  const baselineLabel=meta=>meta.name+(meta.branch?' · '+meta.branch:'')
+  const importNote=report=>report.fromStorage?'Saved baseline. ':report.imported?'Opened from file. ':''
+  function linkBaseline(report,meta){
+    if(!report.labels)report.labels=new Map()
+    report.labels.set(meta.id,meta)
+    report.saved=meta
+  }
+  function baselineLibrary(report){
+    const space=S.space,git=space.kind==='native'&&supportsHost('git')
+    const back=()=>report?view(report):setup()
+    const heading=box('prHero',icon('bookmark'),box('',el('strong','',space.name),
+      msg('Keep a report on this device. Labels, symbol paths, line numbers and metrics are stored locally. Input values, source and project folder paths are excluded.')))
+    const form=box('prBaselineForm'),results=box('prBaselineResults')
+    const error=box('prError');error.hidden=true
+    const status=msg('Checking local storage…')
+    status.setAttribute('role','status')
+    const footer=box('modalFoot',status,grow(),button(report?'Back to #'+report.id:'New recording',back,'secondary','back'))
+    const body=box('modalBody prLibrary',heading,form,error,results)
+    modal('Project baselines',body,footer,'prDialog prLibraryDialog')
+    let db,busy=false,entries=[],filter='*',branch='',alive=true
+    const active=()=>alive&&space===S.space&&body.isConnected
+    finishDialog=()=>{alive=false;db?.close()}
+    async function action(run){
+      if(!active()||busy)return
+      busy=true;inputError(error,'')
+      form.inert=results.inert=true
+      try{await run()}
+      catch(err){
+        if(active()){
+          if(!db)status.textContent='Local storage unavailable'
+          inputError(error,errorText(err))
+        }
+      }finally{busy=false;form.inert=results.inert=false}
+    }
+    const name=field('Baseline name','','Example · before cache change')
+    name.maxLength=64
+    const group=dropdown('Save under',[['','Whole project']],'',()=>{})
+    const detect=button('Use current branch',()=>action(async()=>{
+      const result=await nativeRequest(space,'gitStatus')
+      if(!active())return
+      const value=result?.branch
+      if(!value||value.length>255||/[\u0000-\u0020\u007f]/.test(value)||value==='HEAD')
+        throw Error('No active branch. Save under the whole project or check out a named branch first.')
+      branch=value
+      group.replaceChildren(new Option('Whole project',''),new Option(value,value))
+      group.value=value
+      filter=branch
+      render()
+    }),'soft','branch')
+    const save=button('Save baseline',()=>action(async()=>{
+      const title=name.value.trim()
+      if(!title||title.length>64||/[\u0000-\u001f\u007f]/.test(title))throw Error('Choose a name of 1 to 64 characters.')
+      const raw=parseReport(JSON.stringify(report.raw)),text=JSON.stringify(raw)
+      const size=enc.encode(text).length
+      if(size>4194304)throw Error('A local baseline must be 4 MiB or smaller.')
+      const id=crypto.randomUUID?.()||crypto.getRandomValues(new Uint32Array(4)).join('-')
+      const meta={id,name:title,branch:group.value,at:Date.now(),size,
+        entry:raw.entry,format:raw.format,route:raw.route,data:raw.data,idBytes:raw.idBytes,
+        partial:raw.format===HEAP?raw.classCount!==raw.classes.length:raw.format===HPROF&&raw.typeCount!==raw.classes.length}
+      await db.add(meta,text)
+      if(!active())return
+      linkBaseline(report,meta)
+      name.value=''
+      filter=meta.branch||'*'
+      await refresh()
+      if(active())status.textContent='Saved '+title+' locally'
+    }),'primary','bookmark')
+    name.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();save.click()}}
+    async function refresh(){
+      entries=await db.list()
+      if(active())render()
+    }
+    function compatibleMeta(meta){
+      if(!report||report.labels?.has(meta.id)||meta.partial)return false
+      const raw=report.raw
+      return raw.entry===meta.entry&&raw.format===meta.format&&raw.route===meta.route&&raw.data===meta.data&&
+        (raw.format!==HEAP||raw.classCount===raw.classes.length)&&
+        (raw.format!==HPROF||raw.idBytes===meta.idBytes&&raw.typeCount===raw.classes.length)
+    }
+    function load(meta,compare){
+      return action(async()=>{
+        const text=await db.get(meta.id)
+        if(!active())return
+        if(typeof text!=='string')throw Error('This baseline no longer exists. Reopen Project baselines.')
+        if(text.length>4194304||enc.encode(text).length!==meta.size)throw Error('This baseline is damaged. Remove it and save another recording.')
+        const raw=parseReport(text)
+        if(compare&&!compatible(report,{raw}))throw Error('The recording no longer matches. Open the baseline separately.')
+        const open=history.find(item=>item.labels?.has(meta.id))
+        const item=open||remember(raw,null,null,true,null,compare?report:null)
+        if(!open)item.fromStorage=true
+        linkBaseline(item,meta)
+        if(compare)view(report,'',item)
+        else view(item)
+      })
+    }
+    function render(){
+      const branches=[...new Set(entries.map(meta=>meta.branch).filter(Boolean))]
+      if(branch&&!branches.includes(branch))branches.push(branch)
+      if(filter!=='*'&&filter&&!branches.includes(filter))filter='*'
+      const picker=dropdown('Baseline group',[['*','All groups'],['','Whole project'],...branches.sort().map(value=>[value,value])],
+        filter,value=>{filter=value;render()})
+      const records=entries.filter(meta=>filter==='*'||filter===meta.branch)
+      status.textContent=entries.length+' of '+savedCount+' · '+bytes(entries.reduce((s,item)=>s+item.size,0))+' of '+bytes(savedLimit)
+      const title=box('row',el('strong','','Saved on this device'),grow(),picker)
+      results.replaceChildren(title)
+      if(!records.length)results.append(msg(entries.length?'No baselines in this group. Choose another group.':
+        'No saved baselines. Open or record a run, then choose the bookmark in its toolbar.'))
+      for(const meta of records){
+        const details=box('prBaselineLabel',el('strong','',meta.name),small(meta.branch||'Whole project'),
+          code(meta.entry),msg(route(meta)+' · '+new Date(meta.at).toLocaleString()+' · '+bytes(meta.size)))
+        const compare=button('Use as baseline',()=>load(meta,true),'soft','compare')
+        compare.disabled=!compatibleMeta(meta)
+        compare.title=compare.disabled?'Choose another recording of the same target and engine with complete class lists.':
+          'Compare #'+report.id+' with '+baselineLabel(meta)
+        const controls=box('row',button('Open',()=>load(meta,false),'soft','folder'),report&&compare)
+        const row=box('prBaseline',details,controls)
+        controls.append(ib('Delete '+meta.name,'trash',()=>{
+          const remove=button('Delete baseline',()=>action(async()=>{
+            await db.remove(meta.id)
+            if(!active())return
+            for(const item of history)if(item.labels?.delete(meta.id)&&item.saved?.id===meta.id)
+              item.saved=[...item.labels.values()].at(-1)
+            await refresh()
+          }),'secondary')
+          const prompt=box('prBaselineDelete',msg('Delete this local copy? Open recordings stay in memory.'),
+            box('row',button('Cancel',render,'soft'),remove))
+          row.replaceChildren(details,prompt)
+          prompt.querySelector('button').focus()
+        }))
+        results.append(row)
+      }
+    }
+    action(async()=>{
+      db=await baselineDatabase(space)
+      if(!active()){db.close();return}
+      if(report)form.append(box('row',tag('#'+report.id),code(report.raw.entry),small(route(report.raw))),
+        box('row',control('Name',name),git&&control('Group',group),save),
+        git?box('row',detect,msg('A branch is a label at save time. Check that it matches the recorded code.')):
+          msg('Pick a private label. Avoid account names, tokens and input values.'))
+      else if(git)form.append(detect)
+      form.append(msg('Compare the same engine and workload. Impulse cannot verify the inputs or the code revision.'))
+      await refresh()
+    })
+  }
   function recordingToolbar(report,onCompare,priorReport){
     const {raw}=report
     const peers=history.filter(item=>compatible(report,item))
-    const pretty=item=>'#'+item.id+' · '+item.raw.entry+' · '+route(item.raw)+' · '+item.time+(item.imported?' · file':'')
+    const pretty=item=>'#'+item.id+' · '+(item.saved?baselineLabel(item.saved)+' · ':'')+
+      item.raw.entry+' · '+route(item.raw)+' · '+item.time+(item.imported&&!item.saved?' · file':'')
     const selected=dropdown('Recording',history.map(item=>[item.id,pretty(item)]),report.id,
       key=>view(history.find(item=>item.id===key)))
     const compare=dropdown('Compare recording',[['','No comparison'],...peers.map(item=>[item.id,pretty(item)])],priorReport?.id||'',key=>{
@@ -1205,7 +1781,7 @@ const profiler=(()=>{
     })
     const clear=ib('Remove editor heatmap','pulse',()=>{clearHeat();clear.remove()},'prClearHeat')
     if(pinned)clear.title='Remove editor heatmap · #'+pinned.report.id+' · '+pinned.label
-    return box('prToolbar',selected,icon('compare'),compare,grow(),pinned&&clear,importButton(),download,remove,button('New recording',setup,'primary','play'))
+    return box('prToolbar',selected,icon('compare'),compare,grow(),pinned&&clear,importButton(),baselinesButton(report),download,remove,button('New recording',setup,'primary','play'))
   }
 
   function swapSnapshots(current,baseline,name){
@@ -1248,14 +1824,14 @@ const profiler=(()=>{
       switchMode(true)
     }
     if(comparison)comparison.title=complete?'Compare class retention in two complete dumps with the same ID width.':'Comparison needs every class from both dumps.'
-    const notices=box('prNotices',tag('HPROF'),msg('Retained payload includes dominated objects. JVM headers, alignment and compressed references can change actual sizes.'))
+    const notices=box('prNotices',tag('HPROF'),msg(importNote(report)+'Retained payload includes dominated objects. JVM headers, alignment and compressed references can change actual sizes.'))
     const metadata=el('details','prDumpBounds',el('summary','','Graph details'),
       msg(count(raw.edges)+' resolved links · '+count(raw.roots)+' root references · '+raw.idBytes+'-byte IDs · '+
         count(raw.skipped)+' Reference.referent fields excluded · '+count(raw.unresolved)+' unresolved references ignored.'),
       msg('Counts use the recorded graph plus runtime class and loader links. Unrecorded links can change ownership. Unreachable objects contribute only to class counts and own payload.'),
       msg('Showing the '+count(raw.ranked.length)+' largest reachable objects and '+count(raw.classes.length)+' of '+count(raw.typeCount)+
         ' class names. The inspector contains '+count(raw.nodes.length)+' linked rows. '+count(raw.trimmedPaths)+' parent links are outside the report.'))
-    notices.append(metadata)
+    notices.append(metadata,growthAction(report))
     if(!complete)notices.append(msg('Only the largest classes fit. Class comparison is unavailable.','warning'))
     if(raw.trimmedPaths)notices.append(msg('Some object paths are truncated.','warning'))
     const stats=box('prStats')
@@ -1596,10 +2172,11 @@ const profiler=(()=>{
       order=baseline?'sizeDelta':'size';descending=true
       rebuild()
     }
-    const notices=box('prNotices',tag('All objects'),msg((report.imported?'Opened from file. ':'')+
+    const notices=box('prNotices',tag('All objects'),msg(importNote(report)+
       'Includes unreachable objects awaiting collection. Shallow size excludes referenced objects.'))
     if(!complete)notices.append(msg('Only the '+count(raw.classes.length)+' largest classes are shown. Comparison is unavailable.','warning'))
     if(stale(report))notices.append(msg('Source changed. Take a new histogram to jump to code.','warning'))
+    notices.append(growthAction(report))
     const summary=box('prStats')
     const group=dropdown('Class change',[['all','All changes'],['larger','Grew in size'],['smaller','Shrank in size'],
       ['new','Added classes'],['removed','Removed classes']],'all',render)
@@ -1790,7 +2367,7 @@ const profiler=(()=>{
       waitKind:'-1',waitThread:null,waitOrder:'total',object:'',scope:null,leaf:false,window:null,
       ioKind:'-1',ioMeasure:'duration',ioOrder:'duration',ioSelected:null,
       byLine:false,signal:raw.samples?0:raw.nativeSamples?1:raw.allocationEvents?2:raw.waits?.length?3:0,
-      basis:'own',group:'all',minShift:0,orderBy:'magnitude',orderDesc:true,alertAt:10,
+      basis:'own',group:'all',minShift:0,orderBy:'magnitude',orderDesc:true,alertAt:10,flameWidth:'blend',
       activityThread:null,returnThread:null,
       memoryChart:source.memory?.resident>=0?'resident':'cpu',
       start:0,end:java?source.bins.length-1:raw.series.length-1,limit:150,selected:null
@@ -1799,24 +2376,75 @@ const profiler=(()=>{
     if(state.metric==='wait')state.view='threads'
     if(state.metric==='io')state.view='events'
     if(focus)Object.assign(state,focus)
-    let baseline=null,model,prior,entries,zoom,memory,timing,queryTask
+    let baseline=priorReport?prepare(priorReport):null,reference=null,model,prior,entries,zoom,flameRoot,memory,timing,queryTask
     const toolbar=recordingToolbar(report,peer=>{
+      clearReference()
       baseline=peer?prepare(peer):null
       if(!baseline&&state.sort==='change')state.sort='own'
       resetRange();rebuild()
-    })
+    },priorReport)
+    const compare=toolbar.querySelector('[aria-label="Compare recording"]')
+    const comparisonHint=compare.title
+    const referenceChoice=new Option('Pinned interval','interval')
+    function clearReference(){
+      if(!reference)return
+      reference=null
+      referenceCache=null
+      if(compare.value==='interval')compare.value=''
+      referenceChoice.remove()
+      compare.disabled=compare.options.length<2
+      compare.title=comparisonHint
+      if(state.sort==='change')state.sort='own'
+    }
+    function pinReference(swap=false){
+      const {start,end}=state
+      const next=swap?{first:reference.start,last:reference.end}:cr('profiler.adjacent',start,end,steps())
+      baseline=null
+      reference={start,end}
+      if(!referenceChoice.parentNode)compare.append(referenceChoice)
+      compare.disabled=false
+      compare.value='interval'
+      compare.title='Comparing two intervals of this recording. Choose another recording to replace the pinned interval.'
+      Object.assign(state,{start:next.first,end:next.last,window:null,backwards:false})
+      if(!java&&!sampleChart()&&state.sort==='change')state.sort='own'
+      rebuild()
+    }
+    const overlaps=()=>reference&&reference.start<=state.end&&reference.end>=state.start
+    // Brushing the current interval should not process the same reference
+    // stacks again. Only the filters that actually change attribution, and
+    // a change of source mapping, invalidate the previous aggregation.
+    let referenceCache=null
+    function referenceModel(tree){
+      const key=JSON.stringify([reference.start,reference.end,state.metric,state.thread,state.waitKind,
+        state.ioKind,state.ioMeasure,state.object,state.scope?.key,state.leaf,state.byLine,state.view==='project',tree,tree&&state.reverse])
+      if(referenceCache?.source!==source||referenceCache.key!==key)
+        referenceCache={source,key,model:aggregate(source,{...state,...reference},tree)}
+      return referenceCache.model
+    }
     const notices=box('prNotices')
     const summary=box('prStats')
     const review=box('prReview')
     const metrics=box('prTabs')
     const filters=box('prFilters')
     const graph=box('prPlot')
-    const clock=native?dropdown('Batch chart',[['wall','Wall time'],['cpu','Process CPU time']],
-      state.clock,value=>{state.clock=value;rebuild()}):null
+    const sampleChart=()=>native&&state.clock==='samples'
+    const steps=()=>java?source.bins.length:sampleChart()?source.sampleBins:raw.series.length
+    const clock=native?dropdown('Batch chart',[['wall','Wall time'],['cpu','Process CPU time'],
+      ...(source.sampleBins?[['samples','Sample timeline']]:[])],state.clock,value=>{
+      const previous=sampleChart()
+      state.clock=value
+      // A sample is never assigned to a release batch. The two executables
+      // run separately, and their wall clocks have no common origin.
+      if(previous!==sampleChart()){
+        clearReference()
+        Object.assign(state,{start:0,end:steps()-1,window:null,backwards:false})
+      }
+      rebuild()
+    }):null
     const selection=box('prMethodScope')
     const main=box('prMain')
     const message=box('prContext')
-    const container=box('prContent',toolbar,notices,summary,review,box('prMetricRow',metrics,filters),graph,selection,main,message)
+    const container=box('prContent',toolbar,notices,summary,budgetRow(report,source.timing),review,box('prMetricRow',metrics,filters),graph,selection,main,message)
     const thread=java?reportPicker('Sample thread',[['all','All threads'],...source.threads.map(id=>[id,prettyThread(id)])],
       state.thread,value=>{state.thread=value;rebuild()}):null
     const waitFilter=java?dropdown('Wait category',[['-1','All waits'],...waitNames.map((name,i)=>[i,name])],
@@ -1864,7 +2492,7 @@ const profiler=(()=>{
       metrics.append(tab)
     }
     function resetRange(){
-      state.start=0;state.end=(java?source.bins.length:raw.series.length)-1
+      state.start=0;state.end=steps()-1
       state.window=null
       state.backwards=false
       state.scope=null
@@ -1921,11 +2549,17 @@ const profiler=(()=>{
         button(state.byLine?'All lines':'All methods',()=>pathsThrough(null),'textBtn','back'))
     }
     function reviewTiming(){
-      if(java||!baseline){review.replaceChildren();return}
-      const series=raw.series.slice(state.start,state.end+1)
-      const result=cr('profiler.review',baseline.raw.series,series,state.alertAt)
+      if(java||!baseline&&(!reference||sampleChart())){review.replaceChildren();return}
+      if(overlaps()){
+        review.replaceChildren(msg('Select disjoint batches for a timing review.'))
+        review.title=''
+        return
+      }
+      const series=sampleChart()?raw.series:raw.series.slice(state.start,state.end+1)
+      const earlier=reference?raw.series.slice(reference.start,reference.end+1):baseline.raw.series
+      const result=cr('profiler.review',earlier,series,state.alertAt)
       const {outcome,beforeLow,beforeHigh,afterLow,afterHigh,shift}=result
-      const title={slower:'Possible slowdown',faster:'Possible speedup',short:'Need 8 batches per run',
+      const title={slower:'Possible slowdown',faster:'Possible speedup',short:reference?'Need 8 batches per interval':'Need 8 batches per run',
         overlap:'Timing ranges overlap',stable:'Within review threshold'}[outcome]
       const detail=outcome==='short'?'':ms(beforeLow)+'–'+ms(beforeHigh)+' → '+ms(afterLow)+'–'+ms(afterHigh)
       const label=el('strong',outcome==='slower'?'prUp':outcome==='faster'?'prDown':'',title)
@@ -1933,31 +2567,32 @@ const profiler=(()=>{
         state.alertAt,n=>{state.alertAt=Number(n);reviewTiming()})
       review.replaceChildren(label,span('','Median '+signed(shift)+'%'),
         ...(detail?[small('Middle 50% · '+detail)]:[]),grow(),small('Review at'),threshold)
-      review.title='Baseline → current selection. A lead requires at least 8 warmed batches per run, a median change at or above the threshold, and non-overlapping middle halves. Repeat with matching inputs to confirm.'
+      review.title='Baseline → current selection. A lead requires at least 8 warmed batches on each side, a median change at or above the threshold, and non-overlapping middle halves. Repeat with matching inputs to confirm.'
     }
     function rebuild(){
       clearTimeout(queryTask)
       scopeControl()
       for(const tab of metrics.children)tab.setAttribute('aria-pressed',String(tab.dataset.metric===state.metric))
       const mem=state.metric==='memory',wait=state.metric==='wait',activity=state.metric==='activity'
-      const partial=state.start>0||state.end<(java?source.bins.length:raw.series.length)-1
+      const partial=state.start>0||state.end<steps()-1
+      const batches=partial&&!sampleChart()
       const narrowed=partial||state.thread!=='all'&&!mem
       const alloc=state.metric==='alloc',io=state.metric==='io'
       if(java){
         memory=partial?memoryOf(source.bins.slice(state.start,state.end+1)):source.memory
-      }else timing=partial?timingOf(raw.series.slice(state.start,state.end+1)):source.timing
+      }else timing=batches?timingOf(raw.series.slice(state.start,state.end+1)):source.timing
       reviewTiming()
       const value=java?ms(raw.wallMs)+(raw.origin?' · observed span':raw.limited?' · limit reached':report.exit?' · exit '+report.exit:' · app runtime'):
         count(raw.iterations*raw.series.length)+' timed calls'
       const tags=[tag(value)]
       if(native){
         const mapped=raw.samples-raw.runnerSamples-raw.systemSamples-raw.unknownSamples
-        tags.push(tag(count(mapped)+' of '+count(raw.samples)+' CPU samples mapped',
+        tags.push(tag(count(mapped)+' of '+count(raw.samples)+' CPU samples mapped'+(sampleChart()?' · full run':''),
           count(raw.runnerSamples)+' measurement loop · '+count(raw.systemSamples)+' system libraries · '+count(raw.unknownSamples)+' unresolved'))
         if(raw.partialStacks)tags.push(msg(count(raw.partialStacks)+(raw.partialStacks===1?' incomplete stack path':' incomplete stack paths'),'warning'))
       }
       if(raw.origin==='attached'&&!report.imported)tags.push(msg('Attached JVM. Check that source matches.'))
-      if(report.imported)tags.push(msg('Opened from file. Check that source matches.','warning'))
+      if(report.imported)tags.push(msg(importNote(report)+'Check that source matches.','warning'))
       if(stale(report))tags.push(msg('Source changed. Record again to jump to code.','warning'))
       if(raw.dropped||raw.trimmed||raw.truncated)tags.push(msg(
         java?count(raw.dropped)+' events omitted · '+count(raw.trimmed)+' truncated stacks':'Trace truncated. Counts show the captured portion.','warning'))
@@ -1968,6 +2603,13 @@ const profiler=(()=>{
         tags.push(msg('Compared with '+(narrowed?'the full baseline':'a full run')+'. Check that inputs match.'))
         const b=baseline.raw
         if(b.dropped||b.droppedIO||b.droppedWaits||b.trimmed||b.truncated)tags.push(msg('Baseline includes omissions.','warning'))
+      }
+      if(reference){
+        tags.push(msg(java?mem?'Comparing process metrics for two intervals.':'Both intervals use the same filters.':
+          sampleChart()?'Comparing diagnostic stacks. Release timings are unchanged.':'Comparing warmed batches. The stack trace is unchanged.'))
+        if(overlaps())tags.push(msg('Intervals overlap.','warning'))
+        const duration=({start,end})=>sampleChart()?Math.min((end+1)*sampleUnit,raw.sampleSpanNs)-start*sampleUnit:end-start+1
+        if(duration(reference)!==duration(state))tags.push(msg('Unequal interval lengths.','warning'))
       }
       notices.replaceChildren(...tags)
       offerSources(notices,report,source.matches,()=>{
@@ -1988,7 +2630,7 @@ const profiler=(()=>{
         return node
       }
       if(java){
-        const before=baseline?.memory
+        const before=reference?memoryOf(source.bins.slice(reference.start,reference.end+1)):baseline?.memory
         summary.replaceChildren(
           tile('JVM CPU',memory.cpu,before?.cpu,pct,'Mean JVM user + system load across all processors and all threads'),
           tile('Peak resident',memory.resident,before?.resident,bytes,'Highest recorded process resident set'),
@@ -1996,12 +2638,14 @@ const profiler=(()=>{
           tile('Last after GC',memory.after,before?.after,bytes,'Last used heap observed after garbage collection'),
           tile('GC pauses',memory.pause,before?.pause,n=>ms(n/1e6),'Sum of recorded garbage collection pause times'))
       }else{
-        const before=baseline?.timing
+        const compareBatches=reference&&!sampleChart()
+        const before=compareBatches?timingOf(raw.series.slice(reference.start,reference.end+1)):baseline?.timing
+        const beforeCPU=native&&compareBatches?cpuOf(raw.cpuSeries.slice(reference.start,reference.end+1)):baseline?.cpu
         summary.replaceChildren(
           tile('Median per call',timing.median,before?.median,ms,'Median of warmed batch means, including the call boundary'),
           tile('P95 per call',timing.p95,before?.p95,ms,'95th percentile of batch means, not individual call times'),
           tile('Mean throughput',1000/timing.mean,before?1000/before.mean:null,n=>count(n)+'/s','Calls per second over all measured batches'),
-          native?tile('Mean CPU per call',partial?cpuOf(raw.cpuSeries.slice(state.start,state.end+1)):source.cpu,baseline?.cpu,ms,
+          native?tile('Mean CPU per call',batches?cpuOf(raw.cpuSeries.slice(state.start,state.end+1)):source.cpu,beforeCPU,ms,
             'Process CPU time in each measured batch divided by its call count'):
             tile('Compile & test',raw.compileMs,baseline?.raw.compileMs,ms,'Initial project compile and test request in the isolated worker'),
           native?tile('Peak resident',raw.peakRSS,baseline?.raw.peakRSS,bytes,'Maximum resident size of the entire release process, including the measurement loop'):
@@ -2028,14 +2672,17 @@ const profiler=(()=>{
         return
       }
       model=aggregate(source,state,state.view==='flame'||state.view==='tree')
-      prior=baseline&&(!wait||baseline.raw.waits)&&(!io||baseline.raw.io)?
-        aggregate(baseline,{...state,thread:'all',start:0,end:Infinity}):null
+      const comparePaths=state.view==='flame'&&state.flameWidth!=='plain'
+      prior=reference&&(java||sampleChart())?referenceModel(comparePaths):baseline&&(!wait||baseline.raw.waits)&&(!io||baseline.raw.io)?
+        aggregate(baseline,{...state,thread:'all',start:0,end:Infinity},comparePaths):null
       if(!prior&&state.view==='changes')state.view='hot'
       entries=comparison(model,prior)
-      zoom=model.root
+      zoom=flameRoot=comparePaths&&canCompare()&&!prior.reduced&&!model.reduced?
+        differentialTree(model.root,prior.root,state.flameWidth):model.root
       const metricLabel={java:'Java samples',native:'Native samples',alloc:'Estimated allocation',types:'Estimated allocation',
         wait:'Total thread wait',io:ioTitles[state.ioMeasure]}
-      graph.replaceChildren(native&&state.clock==='cpu'?
+      graph.replaceChildren(sampleChart()?
+        timeline(model.series,count,'CPU samples',baseline?.sampleBins?prior?.series:null):native&&state.clock==='cpu'?
         timeline(raw.cpuSeries,ms,'Mean CPU per call',baseline?.raw.cpuSeries):
         timeline(model.series,java?format():ms,java?metricLabel[state.metric]:'Batch mean per call',prior?.series))
       if(!entries.some(row=>row.key===state.selected))state.selected=null
@@ -2049,18 +2696,20 @@ const profiler=(()=>{
           'JFR sample weights estimate allocated bytes. They do not measure retained objects.':
           state.metric==='native'?'Samples at native method boundaries can include waiting. These are JVM stacks, not native CPU time.':
           'Self counts leaf samples. Inclusive counts each sampled stack containing the '+(state.byLine?'line':'method')+' once.':
+        sampleChart()?'Select a diagnostic interval to filter CPU samples. Release timings above cover every batch.':
         native?'Batch selection changes timings only. CPU samples come from a separate optimized run. '+
           (raw.stackSamples==null?'Paths show inlined calls only.':'Paths include captured callers and inlined calls.'):
         raw.data?'Recorded expression evaluations from one separate trace. Batch timing covers the whole call.':
         'Interpreter operations and calls come from one separate trace. They are not per-function timings.'
       message.replaceChildren(msg(description))
+      if(sampleChart()&&baseline&&!baseline.sampleBins)message.append(msg('The baseline has no sample timeline. Totals use the full run.'))
       if(state.scope)message.append(msg('Each matching stack counts once. Paths start at the innermost match.'))
-      if(state.byLine&&prior)message.append(msg('Line numbers must match across versions.'))
-      if(state.metric==='sites'&&prior)message.append(msg('Sites match by function and byte range. Editing source can move them.'))
+      if(state.byLine&&baseline&&prior)message.append(msg('Line numbers must match across versions.'))
+      if(state.metric==='sites'&&baseline&&prior)message.append(msg('Sites match by function and byte range. Editing source can move them.'))
       if(prior&&state.view==='hot')message.append(msg('Δ pp = change in self share, in percentage points.'))
       if(prior&&project())message.append(msg(canCompare()?
-        'Δ pp compares the share attributed to matching source lines. Check both source revisions.':
-        'Both recordings need matching project source to compare line shares.'))
+        'Δ pp compares the share attributed to matching source lines.'+(reference?'':' Check both source revisions.'):
+        'Both selections need matching project samples to compare line shares.'))
       if(prior&&state.view==='changes')message.append(msg('Δ pp measures share in percentage points. An increase can come from less work elsewhere.'))
       if(wait&&baseline&&!prior)message.append(msg('The baseline has no wait recording.','warning'))
       if(io&&baseline&&!prior)message.append(msg('The baseline has no I/O recording.','warning'))
@@ -2068,6 +2717,9 @@ const profiler=(()=>{
     }
 
     function timeline(values,format,title,baseline){
+      // A reference interval lives on this timeline, with its own marker.
+      // Drawing the full series again behind itself would suggest a second run.
+      if(reference)baseline=null
       const first=state.start,last=state.end
       const [left,right]=state.window||[0,values.length-1],width=right-left+1
       const visible=values.slice(left,right+1)
@@ -2076,11 +2728,13 @@ const profiler=(()=>{
       const ghost=baseline?.slice(Math.floor(from),Math.ceil(until))
       const range=values.slice(first,last+1)
       const peak=Math.max(0,...visible,...(ghost||[]))
-      const label=i=>java?ms(i*raw.bucketMs):'Batch '+(i+1)
-      const edge=i=>label(java?i+1:i)
+      const samples=sampleChart()
+      const label=i=>java?ms(i*raw.bucketMs):samples?nanos(Math.min(i*sampleUnit,raw.sampleSpanNs)):'Batch '+(i+1)
+      const edge=i=>label(java||samples?i+1:i)
       const scale=box('prScale',span('',label(left)),grow())
       const zoomed=!!state.window
-      if(zoomed||first>left||last<right){
+      const partial=first>0||last<values.length-1
+      if(zoomed||partial||reference){
         function action(label,run,disabled=false){
           const control=button(label,run,'textBtn')
           control.disabled=disabled
@@ -2095,16 +2749,27 @@ const profiler=(()=>{
           state.window=[first,last]
           rebuild()
         }))
+        if(partial){
+          const pin=action(reference?'Replace interval':'Pin interval',()=>pinReference())
+          pin.title='Use this selection as the baseline and compare an adjacent interval. This replaces any recording comparison.'
+          scale.append(pin)
+        }
+        if(reference)scale.append(action('Swap intervals',()=>pinReference(true)),
+          action('Clear interval',()=>{clearReference();rebuild()}))
         if(zoomed)scale.append(action('Earlier',()=>pan(-1),left===0),
           action('Later',()=>pan(1),right===values.length-1),
           action('Full timeline',()=>{state.window=null;rebuild()}))
         scale.append(grow())
       }
       scale.append(span('',edge(right)))
-      const total=java?state.metric==='memory'?Math.max(-1,...range):range.reduce((a,b)=>a+b,0):native&&state.clock==='cpu'?cpuOf(range):timing.mean
+      const measure=part=>java||samples?state.metric==='memory'?Math.max(-1,...part):part.reduce((a,b)=>a+b,0):
+        native&&state.clock==='cpu'?cpuOf(part):timingOf(part).mean
+      const total=!java&&!samples&&state.clock==='wall'?timing.mean:measure(range)
       const subtitle=java?(state.metric==='memory'?'peak':events(model.events))+' · '+raw.bucketMs+' ms bins':
-        count(range.length)+' × '+count(raw.iterations)+' calls'
+        samples?'Diagnostic · '+nanos(sampleUnit)+' bins':count(range.length)+' × '+count(raw.iterations)+' calls'
       const detail=box('prReadout',span('prChartLabel',title),el('strong','',format(total)),small(subtitle))
+      const interval=reference&&span('prRefLabel','Baseline · '+label(reference.start)+' – '+edge(reference.end)+
+        ' · '+format(measure(values.slice(reference.start,reference.end+1))))
       const caption=small('')
       function summary(){
         caption.textContent=first||last!==values.length-1?
@@ -2154,6 +2819,12 @@ const profiler=(()=>{
         canvas.append(layer)
       }
       canvas.append(bars(visible,'prSamples'),selection)
+      if(reference&&reference.start<=right&&reference.end>=left){
+        const marker=box('prReference')
+        marker.style.left=(100*(Math.max(left,reference.start)-left)/width)+'%'
+        marker.style.right=(100*(right-Math.min(right,reference.end))/width)+'%'
+        canvas.append(marker)
+      }
       select(first,last)
       let anchor=null
       canvas.onpointerdown=e=>{
@@ -2167,7 +2838,7 @@ const profiler=(()=>{
         if(anchor!=null){
           select(Math.min(index,anchor),Math.max(index,anchor))
           caption.textContent=label(Math.min(index,anchor))+' – '+edge(Math.max(index,anchor))
-        }else caption.textContent=label(index)+' · '+format(value)
+        }else caption.textContent=label(index)+' · '+format(value)+(samples?(value===1?' sample':' samples'):'')
       }
       canvas.onpointerup=e=>{
         if(anchor==null)return
@@ -2191,7 +2862,7 @@ const profiler=(()=>{
         else update(to,to)
         graph.querySelector('.prBars')?.focus()
       }
-      const legend=box('prLegend',baseline&&span('','Baseline · normalized width'),grow(),caption)
+      const legend=box('prLegend',interval,baseline&&span('','Baseline · normalized width'),grow(),caption)
       return box('prTimeline',detail,box('prChart',legend,canvas,scale))
     }
     function memoryView(){
@@ -2234,6 +2905,7 @@ const profiler=(()=>{
           java?state.metric==='native'?'No native method stack was sampled. Select Java stacks or try a workload that calls native methods.':
           state.metric==='java'?'Try a longer CPU-bound run. Very short programs may exit before the first sample.':
           'No sampled allocations in this window. Try a longer run or choose another thread.':
+          sampleChart()&&raw.samples?'Choose another diagnostic interval or reset filters to see all sampled stacks.':
           native?'The diagnostic pass yielded no instruction samples. Release timing is available above.':
           'Timing is available above. This call did not yield traceable operations.'
         main.replaceChildren(blank(io?'No I/O in this selection':waits?'No waits in this selection':'No samples in this selection',note,
@@ -2295,6 +2967,12 @@ const profiler=(()=>{
           [['forward','From callers'],['reverse','From leaves']],
           state.reverse?'reverse':'forward',key=>{state.reverse=key==='reverse';rebuild()})
         controls.append(direction)
+        if(state.view==='flame'&&canCompare()){
+          const width=dropdown('Flame graph width',[['blend','Mean share'],['current','Current share'],
+            ['baseline','Baseline share'],['plain','Current · no diff']],state.flameWidth,key=>{state.flameWidth=key;rebuild()})
+          width.title='Width of each branch. Mean share makes both added and removed paths visible.'
+          controls.append(width)
+        }
       }
       main.replaceChildren(content,drawer)
       content.replaceChildren(controls,table)
@@ -2322,7 +3000,8 @@ const profiler=(()=>{
         ['added','Only current'],['removed','Only baseline']],'group'),
         select('Minimum share change',[['0','Any Δ'],['0.5','≥ 0.5 pp'],['1','≥ 1 pp'],['5','≥ 5 pp'],['10','≥ 10 pp']],'minShift'),
         grow(),small('Baseline '+format()(prior.root.total)+' → '+format()(model.root.total)))
-      filters.title='Each side uses its own total. Compare the same workload and settings. The baseline spans all threads and the entire run.'
+      filters.title=reference?'Each side uses its own total. Both intervals share thread, category and call filters.':
+        'Each side uses its own total. Compare the same workload and settings. The baseline spans all threads and the entire run.'
       return filters
     }
     function changeCells(node,row,rank,scale){
@@ -2394,7 +3073,7 @@ const profiler=(()=>{
       if(changes){
         cols.classList.add('prChangeColumns')
         header('magnitude',title,'Sort by absolute share change. Bars extend left for decreases and right for increases.')
-        header('earlier','Baseline','Sort by share in the previous run')
+        header('earlier','Baseline','Sort by share in the baseline')
         header('current','Current','Sort by share in this run')
         header('shift','Δ pp','Sort by signed difference in percentage points')
       }else if(project()){
@@ -3005,19 +3684,39 @@ const profiler=(()=>{
     function flame(){
       const head=box('prBreadcrumb')
       const trail=[]
+      const diff=flameRoot!==model.root
+      const fmt=format()
+      const pathText=node=>fmt(node.before)+' ('+pct(node.beforePct)+') → '+fmt(node.after)+' ('+pct(node.afterPct)+')'
+      const deltaText=node=>Math.abs(node.shift)<.05&&node.shift!==0?(node.shift<0?'−':'+')+'<0.1 pp':signed(node.shift)+' pp'
+      function showBranch(node){
+        const key=node.frame.key
+        const row=model.rows.get(key)
+        if(!diff){inspect(row);return}
+        const priorRow=prior.rows.get(key)
+        // A path present only in the pinned interval can still jump to its
+        // source. A previous recording can come from a different revision.
+        const missing=!row&&entries.find(item=>item.key===key)
+        inspect(row||(reference&&priorRow?{...missing,loc:priorRow.loc,sites:priorRow.sites}:missing))
+        const panel=box('prPathDelta',
+          box('row',small('Selected path'),grow(),span(node.shift>0?'prUp':node.shift<0?'prDown':'',deltaText(node))),
+          code(pathText(node)),small('Baseline → current · share of all stacks'))
+        panel.title='The comparison follows this exact call path. The method totals below combine every path.'
+        const label=small('All paths through this frame')
+        drawer.querySelector('.prIdentity')?.after(panel,label)
+      }
       for(let node=zoom;node?.frame;node=node.parent)trail.unshift(node)
       function focusNode(node){
         zoom=node
         if(node.frame)state.selected=node.frame.key
         flame()
       }
-      head.append(button('All stacks',()=>focusNode(model.root),'textBtn','back'))
+      head.append(button('All stacks',()=>focusNode(flameRoot),'textBtn','back'))
       for(const node of trail.slice(-3)){
         const crumb=button(shortName(node.frame.name),()=>focusNode(node),'prCrumb')
         crumb.title=node.frame.name
         head.append(icon('forward'),crumb)
       }
-      head.append(grow(),small(format()(zoom.total)+' · '+pct(share(zoom.total,model.root.total))))
+      head.append(grow(),small(diff?pct(zoom.beforePct)+' → '+pct(zoom.afterPct):fmt(zoom.total)+' · '+pct(share(zoom.total,model.root.total))))
       const scroll=box('prScroll prFlame')
       const canvas=box('prFrames')
       scroll.append(canvas)
@@ -3039,15 +3738,24 @@ const profiler=(()=>{
       }
       function drawFrame(node,x,depth){
         const f=node.frame
-        const btn=button(shortName(f.name),()=>focusNode(node),'prFrame')
+        const branch=diff&&node.shift!==0
+        const up=branch&&node.shift>0
+        const btn=button((branch?up?'↑ ':'↓ ':'')+shortName(f.name),()=>focusNode(node),'prFrame')
         btn.style.left=x+'%'
         btn.style.width=(node.total*width)+'%'
         btn.style.top=(depth*30)+'px'
-        btn.style.setProperty('--pr-tint',f.type?'var(--gold)':f.loc?'var(--accent)':'var(--blue)')
-        btn.style.setProperty('--pr-intensity',(24+Math.round(35*node.total/zoom.total))+'%')
-        btn.title=f.name+' · '+format()(node.total)+' · '+pct(share(node.total,model.root.total))
+        if(diff){
+          btn.style.setProperty('--pr-tint',branch?up?'var(--gold)':'var(--blue)':'var(--muted)')
+          btn.style.setProperty('--pr-intensity',(branch?Math.min(53,18+Math.sqrt(Math.abs(node.shift))*6):13)+'%')
+          btn.dataset.shift=branch?up?'up':'down':'equal'
+          btn.title=f.name+(f.descriptor||'')+' · '+pathText(node)+' · '+deltaText(node)
+        }else{
+          btn.style.setProperty('--pr-tint',f.type?'var(--gold)':f.loc?'var(--accent)':'var(--blue)')
+          btn.style.setProperty('--pr-intensity',(24+Math.round(35*node.total/zoom.total))+'%')
+          btn.title=f.name+' · '+fmt(node.total)+' · '+pct(share(node.total,model.root.total))
+        }
         btn.setAttribute('aria-label','Focus '+btn.title)
-        btn.onfocus=()=>inspect(model.rows.get(f.key))
+        btn.onfocus=()=>showBranch(node)
         canvas.append(btn)
         deepest=Math.max(depth,deepest)
         nodes++
@@ -3056,10 +3764,21 @@ const profiler=(()=>{
       if(zoom.frame)drawFrame(zoom,0,0)
       else draw(zoom,0,0)
       canvas.style.height=((deepest+1)*30)+'px'
-      scroll.append(msg('Width shows inclusive cost. Select a frame to zoom.'+(hidden?' Zoom in to reveal narrow branches.':'')))
+      if(diff){
+        const meaning={blend:'Mean of both shares',current:'Current shares only',baseline:'Baseline shares only'}[state.flameWidth]
+        scroll.append(box('prFlameLegend',span('prUp','↑ Increased share'),span('prDown','↓ Decreased share'),
+          small('Width · '+meaning)))
+      }else if(prior&&state.flameWidth!=='plain')scroll.append(msg(canCompare()?
+        'One tree reached the branch limit. Narrow the selection to compare paths.':
+        'Both sides need samples for a path comparison.','warning'))
+      scroll.append(msg((diff?'Each path is compared with its own baseline share. ':'Width shows inclusive cost. ')+
+        'Select a frame to zoom.'+(hidden?' Zoom in to reveal narrow branches.':'')))
       if(model.reduced)scroll.append(msg('This graph reached 50,000 branches. Narrow the selection to see omitted branches. Hotspots includes every captured sample.','warning'))
-      const selected=zoom.frame||model.rows.get(state.selected)||[...model.rows.values()].sort((a,b)=>b.own-a.own)[0]
-      if(selected)inspect(model.rows.get(selected.key))
+      if(zoom.frame)showBranch(zoom)
+      else{
+        const selected=model.rows.get(state.selected)||[...model.rows.values()].sort((a,b)=>b.own-a.own)[0]
+        if(selected)inspect(selected)
+      }
     }
 
     const jump=loc=>goTo(report,loc)
@@ -3098,7 +3817,7 @@ const profiler=(()=>{
         const branch=state.view==='changes'&&state.basis==='total'
         const shift=branch?inclusive-share(before?.total||0,prior.root.total):delta
         const baselineCost=branch?before?.total:before?.own
-        const text=row.removed?'Only in the baseline':!before?'Only in this run':canCompare()?
+        const text=row.removed?'Only in the baseline':!before?reference?'Only in this interval':'Only in this run':canCompare()?
           signed(shift)+' pp · '+format()(baselineCost)+' baseline '+(project()?'attributed':branch?'inclusive':'self'):'No samples to compare'
         drawer.append(msg(text,'prComparison'))
         if(state.view==='changes'&&java&&canCompare()){
@@ -3214,7 +3933,7 @@ const profiler=(()=>{
       links('Callees',row.callees)
       if(native)drawer.append(box('prRuntime',small('Native recording'),
         ...(raw.stackSamples==null?[]:[
-          msg(count(raw.stackSamples)+' samples show physical callers. '+count(raw.inlineSamples)+' show inlined calls. A sample can include both.')
+          msg('Full run · '+count(raw.stackSamples)+' samples show physical callers. '+count(raw.inlineSamples)+' show inlined calls. A sample can include both.')
         ]),
         msg('Release build and link '+ms(raw.compileMs)+' · executable '+bytes(raw.moduleBytes)),
         msg('Wall time '+ms(timing.minimum)+' to '+ms(timing.maximum)+' per call across selected batch means.'),

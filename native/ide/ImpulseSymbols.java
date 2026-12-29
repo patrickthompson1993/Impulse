@@ -89,6 +89,7 @@ public final class ImpulseSymbols {
     private SourcePositions positions;
     private final StringJoiner foreign = new StringJoiner(",", "[", "]");
     private final StringJoiner foreignParents = new StringJoiner(",", "[", "]");
+    private final StringJoiner foreignTypes = new StringJoiner(",", "[", "]");
     private final Set<List<Integer>> hierarchy = new LinkedHashSet<>(), overrides = new LinkedHashSet<>();
     private final List<List<Integer>> contracts = new ArrayList<>();
     private final Set<Symbol> incompleteFamilies = new HashSet<>();
@@ -124,6 +125,16 @@ public final class ImpulseSymbols {
     private void linkKotlin() {
         for (var entry : symbols.entrySet()) {
             var m = entry.getValue();
+            // Java imports, constructor names, generics and class literals
+            // all resolve to the same Kotlin binary type. Keep those separate
+            // from overloaded method calls. The IDE matches only project FQNs.
+            if (m.declaration == null && entry.getKey() instanceof TypeElement type &&
+                    type.getNestingKind() == NestingKind.TOP_LEVEL && !m.uses.isEmpty() && kotlin(type)) {
+                var sites = new StringJoiner(",", "[", "]");
+                for (Site s : m.uses) sites.add(s.json(false));
+                foreignTypes.add("[\"" + binaryKey(type) + "\"," + sites + "]");
+                continue;
+            }
             if (m.declaration != null || !(entry.getKey() instanceof ExecutableElement method) ||
                     !(method.getEnclosingElement() instanceof TypeElement owner) ||
                     !kotlin(owner))
@@ -644,7 +655,8 @@ public final class ImpulseSymbols {
                 if (plan != null) signatures.add(plan);
             }
         }
-        String interop = mixed ? ",\"interop\":{\"version\":1,\"foreign\":" + foreign + ",\"parents\":" + foreignParents + "}" : "";
+        String interop = mixed ? ",\"interop\":{\"version\":1,\"foreign\":" + foreign +
+                ",\"parents\":" + foreignParents + ",\"types\":" + foreignTypes + "}" : "";
         String locals=",\"constants\":" + constants + ",\"hierarchy\":" + hierarchy +
                 ",\"overrides\":" + overrides + ",\"contracts\":" + contracts;
         Files.writeString(output, "{\"methods\":" + rows + selectedTypes() + locals + ",\"bodies\":" + bodies + ",\"signatures\":" +

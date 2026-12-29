@@ -74,6 +74,116 @@ function makeDatabase() {
   return readFileSync(file)
 }
 
+async function repositoryQueries() {
+  const {p,d,start,call,at,button,label,text,tab,item,show,grid,query}=await harness()
+  try {
+    await start('#java')
+    const ink=p.locator('.ink').first()
+    const source=[
+      'package lab;',
+      '@Entity @Table(name="requests") class Request {',
+      '  @Id @Column(name="id") long pk;',
+      '  int status;',
+      '  @Column(name="duration_ms") BigDecimal latency;',
+      '  String route;',
+      '  @ManyToOne @JoinColumn(name="service_id") Service unit;',
+      '}',
+      '@Entity class Service { @Id long id; String name; }',
+      'interface Requests extends JpaRepository<Request, Long> {',
+      '  List<Request> findTop3ByStatusAndLatencyBetweenOrderByLatencyDesc(int status, BigDecimal lo, BigDecimal hi);',
+      '  Optional<Request> findById(Long id);',
+      '  List<Request> findByUnit_Id(Long owner, Pageable pageable);',
+      '  Long countByUnitNameOrRoute(String name, String path);',
+      '  @Query("from Request r where r.route = :path and r.status = ?2 and 1 = 1 and r.route <> \'never-show-this\'")',
+      '  List<Request> lookup(@Param("path") String key, int state);',
+      '  @Query("select r from Request r where r.throttled = :missing") List<Request> unresolved(String value);',
+      '  @NativeQuery("select * from requests where id = ?4") Request wrongPosition(int id);',
+      '  void deleteByRoute(String route);',
+      '  boolean existsByRouteIsNotNullAndStatusGreaterThanEqual(int status);',
+      '  List<Request> findDistinctByStatusOrderByRouteAscLatencyDesc(int status);',
+      '  long countByLatencyLessThan(BigDecimal duration);',
+      '  List<Request> findByLatencyBetween(BigDecimal start);',
+      '  @Query("select r from Request r where r.status = :#{#derived}") List<Request> expression(String item);',
+      '  default List<Request> findByNotAnOperation() { return List.of(); }',
+      '}'
+    ].join('\n')
+    await ink.fill(source)
+    const focus=source.indexOf('findTop3')
+    await ink.evaluate((node,pos)=>node.setSelectionRange(pos,pos),focus)
+    await call('services')
+    const selector=label('Repository method')
+    await selector.waitFor()
+    assert.equal(await selector.inputValue(),'0')
+    assert.equal(await selector.locator('option').count(),13)
+    const select=i=>selector.selectOption(String(i))
+    const derived=()=>d.locator('.svc-derived').innerText()
+    const sql='SELECT *\nFROM "requests"\nWHERE "status" = :status AND "duration_ms" BETWEEN :lo AND :hi\nORDER BY "duration_ms" DESC\nLIMIT 3;'
+    assert.equal(await derived(),sql)
+    await show('repository')
+    await button('Open SQL preview').click()
+    assert.equal(await label('Project SQL').inputValue(),sql)
+    await button('Try sample').click()
+    await query.waitFor()
+    assert.equal(await query.inputValue(),sql)
+    assert.equal(await grid.count(),0)
+    await button('Run query').click()
+    assert.equal(await label('Type for :status').inputValue(),'integer')
+    assert.equal(await label('Type for :lo').inputValue(),'decimal')
+    await label('Value for :status').fill('200')
+    await label('Value for :lo').fill('19')
+    await label('Value for :hi').fill('45')
+    await button('Run with values').click()
+    await at('.svc-grid','41.2').waitFor()
+    assert.equal(await grid.locator('tbody tr').count(),2)
+    assert.deepEqual(await grid.locator('tbody tr td:last-child').allInnerTexts(),['41.2','19'])
+    await button('Back to previous item').click()
+    await select(1)
+    assert.match(await derived(),/WHERE "id" = :id/)
+    assert.match(await text(),/Request\.pk → id/)
+    await select(2)
+    assert.match(await derived(),/WHERE "service_id" = :owner/)
+    assert.match(await text(),/Pageable is supplied at runtime/)
+    await select(3)
+    assert.match(await text(),/Service\.name/)
+    assert.match(await text(),/requires a join/)
+    await select(4)
+    assert.match(await text(),/JPQL/)
+    assert.match(await text(),/:path · String/)
+    assert.doesNotMatch(await text(),/never-show-this|No parameter|No argument/)
+    assert.equal(await button('Open SQL preview').count(),0)
+    await select(5)
+    assert.match(await text(),/No parameter named :missing/)
+    assert.match(await text(),/No mapped property for Throttled/)
+    await select(6)
+    assert.match(await text(),/No argument for \?4/)
+    await select(7)
+    assert.match(await text(),/Modifying method/)
+    assert.equal(await button('Open SQL preview').count(),0)
+    await select(8)
+    assert.match(await derived(),/"route" IS NOT NULL AND "status" >= :status\nLIMIT 1;/)
+    await select(9)
+    assert.match(await derived(),/SELECT DISTINCT \*[\s\S]*ORDER BY "route" ASC, "duration_ms" DESC/)
+    await select(10)
+    assert.match(await derived(),/COUNT\(\*\) AS total[\s\S]*"duration_ms" < :duration/)
+    await select(11)
+    assert.match(await text(),/Expected 2 query arguments, found 1/)
+    await select(12)
+    assert.match(await text(),/dynamic or complex query text/)
+    await button('Method source').click()
+    await d.waitFor({state:'hidden'})
+    assert.equal(await ink.evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)),'expression')
+    await call('services')
+    await selector.waitFor()
+    assert.equal(await selector.inputValue(),'12')
+    await label('Filter beans').fill('findByLatencyBetween')
+    await item('requests')
+    await select(2)
+    await button('Service.id → id').click()
+    await d.waitFor({state:'hidden'})
+    assert.equal(await ink.evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)),'id')
+  } finally {await p.close()}
+}
+
 async function browserLab() {
   const {p,d,start,call,at,click,button,label,text,tab,item,mode,show,grid,query,execute,open}=await harness()
   try {
@@ -150,6 +260,19 @@ async function browserLab() {
     assert.match(await text(),/@Value references/i)
     assert.match(await text(),/application-dev.properties/)
     await show('property')
+    await at('.svc-detail','Has default').waitFor()
+    await button('Compare profiles').click()
+    await at('.svc-config-table tr','server.port').waitFor()
+    assert.match(await at('.svc-config-table tr','server.port').textContent(),/8181.*8080.*Changed/)
+    assert.match(await at('.svc-config-table tr','relay.threshold').textContent(),/Different source/)
+    await button('Include inherited').click()
+    await label('Filter compared keys').fill('application')
+    await at('.svc-config-table tr','Inherited').waitFor()
+    assert.equal(await d.locator('.svc-config-table tbody tr').count(),1)
+    await button('Only differences').click()
+    await label('Filter compared keys').fill('')
+    await show('profiles')
+    await button('Key details').click()
     await button('Back to previous item').click()
     assert.match(await text(),/Injected into/i)
     await tab('Database')
@@ -210,6 +333,16 @@ async function browserLab() {
     await d.locator('.svc-plan-step').first().waitFor()
     assert.match(await text(),/INTEGER PRIMARY KEY/)
     await show('plan')
+    await button('Pin plan').click()
+    await at('.svc-plan-delta','Lookups').waitFor()
+    await query.fill('SELECT * FROM requests ORDER BY status')
+    await query.press('Control+Shift+Enter')
+    await at('.svc-plan-delta tr.changed','Lookups').waitFor()
+    await at('.svc-plan-step summary','Temp tree').first().click()
+    await at('.svc-plan-step[open] small','matching index').waitFor()
+    await show('plan-delta')
+    await button('Unpin plan').click()
+    assert.equal(await d.locator('.svc-plan-delta').count(),0)
     const migration=async()=>button('Review migration').click()
     await migration()
     await at('.svc-rehearsal','Unsupported statement').waitFor()
@@ -224,8 +357,45 @@ async function browserLab() {
     await at('.svc-rehearsal','Index requests with by_priority').waitFor()
     await at('.svc-rehearsal','Create table alerts').waitFor()
     await at('.svc-rehearsal','Rolled back').waitFor()
+    await at('.svc-diff-row.added','priority').first().waitFor()
+    await at('.svc-diff-row.added','requests.id').waitFor()
+    await at('.svc-diff-table','New table').waitFor()
+    assert.equal(await d.locator('.svc-diff-row.unchanged').count(),0)
+    await button('Include unchanged').click()
+    await at('.svc-diff-row.unchanged','status').waitFor()
+    await button('Only additions').click()
     await show('migration')
-    await button('Back to SQL').click()
+    await button('Stage migration').click()
+    await at('.svc-transaction','Schema staged').waitFor()
+    assert.equal(await button('Export copy').count(),0)
+    assert.equal(await at('.svc-db-item','alerts').count(),0)
+    await button('Roll back').click()
+    await at('.svc-transaction','Rolled back').waitFor()
+    await migration()
+    assert.equal(await button('Stage migration').count(),0)
+    await button('Dry run').click()
+    await button('Stage migration').click()
+    await at('.svc-transaction','Schema staged').waitFor()
+    await button('Commit to copy').click()
+    await at('.svc-transaction','Schema committed').waitFor()
+    await at('.svc-db-item','alerts').waitFor()
+    await query.fill('SELECT priority FROM requests')
+    await button('Run query').click()
+    await at('.svc-grid','10').waitFor()
+    await button('Export copy').click()
+    const savedSchema=p.waitForEvent('download')
+    await button('Export new file').click()
+    const migrated=new DatabaseSync(await (await savedSchema).path(),{readOnly:true})
+    try {
+      assert.equal(migrated.prepare('PRAGMA integrity_check').get().integrity_check,'ok')
+      assert.equal(migrated.prepare('PRAGMA foreign_key_check').all().length,0)
+      assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name IN ('by_priority','alerts')").get().n,2)
+      assert.equal(migrated.prepare('SELECT SUM(priority) AS total FROM requests').get().total,60)
+    } finally {migrated.close()}
+    await button('Discard copy').click()
+    await button('Discard changes').click()
+    await at('.svc-db-head','Read only').waitFor()
+    assert.equal(await at('.svc-db-item','alerts').count(),0)
     await query.fill('CREATE TABLE ok(id INT); CREATE UNIQUE INDEX by_status ON requests(status);')
     await migration()
     await button('Dry run').click()
@@ -253,14 +423,14 @@ async function browserLab() {
     await query.press('Tab')
     assert.equal(await query.inputValue(),'SELECT r.duration_ms FROM requests r')
     await query.press('Control+Enter')
-    await label('Query history').locator('option').nth(2).waitFor({state:'attached'})
-    assert.equal(await label('Query history').locator('option').count(),3)
+    await label('Query history').locator('option').nth(4).waitFor({state:'attached'})
+    assert.equal(await label('Query history').locator('option').count(),5)
     await grid.locator('td').first().click()
     await button('SQL · schema.sql').waitFor()
     await button('Structure · requests.duration_ms').click()
     await at('.svc-schema-row:focus','duration_ms').waitFor()
     await mode('SQL console')
-    await label('Query history').selectOption('1')
+    await label('Query history').selectOption('3')
     assert.match(await query.inputValue(),/JOIN services/)
     await button('Clear query history').click()
     assert(await label('Query history').isDisabled())
@@ -612,7 +782,14 @@ async function desktopFixture({stress=0}={}) {
       '    val reporterName: String, @Transient val hidden: String) {',
       '    @OneToMany val related: List<Event>',
       '}',
-      'interface Events : JpaRepository<Event, Long>'
+      'interface Events : JpaRepository<Event, Long> {',
+      '  fun findByStatusAndAccount_Id(status: String, accountId: Long): List<Event>',
+      '  fun countByTotalCostBetween(low: BigDecimal, high: BigDecimal): Long',
+      '  @Query("select e from Event e where e.status = :state")',
+      '  fun byStatus(@Param("state") value: String): List<Event>',
+      '  fun findByReporterNameIgnoreCase(name: String): List<Event>',
+      '  fun findByMissing(): List<Event> = emptyList()',
+      '}'
     ].join('\n'),
     'catalog/src/main/kotlin/demo/Input.kt':[
       'package demo',
@@ -671,6 +848,24 @@ async function desktopFixture({stress=0}={}) {
       '  public String other() { return "GET /ignored"; }',
       '}'
     ].join('\n'),
+    'catalog/src/main/java/demo/QueueLimits.java':[
+      'package demo;',
+      '@ConfigurationProperties(prefix="relay.queue") record QueueLimits(int retryLimit, @DefaultValue("never-show-this") String userLabel) {}',
+      '@ConfigurationProperties("storage") class StorageOptions { private String baseName; private static String ignoreThis; }',
+      '@Component class QueuePump { @Value("${relay.queue.retry-limit:never-show-this}") int count; }',
+    ].join('\n'),
+    'catalog/src/main/kotlin/demo/ProxySettings.kt':[
+      'package demo',
+      '@ConfigurationProperties("proxy") data class ProxySettings(val retryDelay: Int, val debugPort: Int = 1000)'
+    ].join('\n'),
+    'catalog/src/main/resources/application.properties':[
+      'storage.baseName=never-show-this',
+      'relay.queue.retryLimit=10',
+      'relay.priority=${relay.queue.retry-limit:never-show-this}',
+      'proxy.retry_delay=1', '#---', 'spring.config.activate.on-profile=dev',
+      'relay.queue.retry-limit=8', 'relay.priority=${RELAY_PRIORITY:never-show-this}'
+    ].join('\n'),
+    'catalog/src/test/resources/application-dev.properties':'server.port=9988',
     'catalog/src/main/resources/application.yml':[
       'spring:', '  application:','    name: relay-queue','  profiles:','    active: dev',
       'server:', '  port: 9000', '  servlet:', '    context-path: /gateway',
@@ -741,7 +936,7 @@ async function desktopFixture({stress=0}={}) {
             if(!args.sql.startsWith('SELECT'))throw Error('Start with SELECT. PostgreSQL connections are read-only.')
             return {columns:['status','total'],origins:[{table:'requests',column:'status'},{}],rows:[['201','48'],['503','14']],ms:0.22}
           }
-          if(args.action==='pgExplain'||args.action==='pgSQLPlan')return {plan:[{type:'Limit',rows:1,cost:1.02,depth:0},{type:'Seq Scan',rows:2,cost:2.02,depth:1}]}
+          if(args.action==='pgExplain'||args.action==='pgSQLPlan')return {plan:[{type:'Limit',rows:1,cost:1.02,depth:0},{type:'Seq Scan',rows:2,cost:2.02,depth:1,startup:0.05,width:24,parallel:true}]}
           if(args.action==='attach')return {cancelled:true}
           if(args.action==='close'||args.action==='cancel')return {}
           throw Error('Unexpected service bridge operation')
@@ -905,6 +1100,16 @@ async function desktopFixture({stress=0}={}) {
     assert.match(await text(),/@Qualifier/)
     await item('events')
     assert.match(await text(),/Spring Data/)
+    assert.equal(await label('Repository method').locator('option').count(),4)
+    assert.match(await d.locator('.svc-derived').innerText(),/"status" = :status AND "account_id" = :accountId/)
+    await label('Repository method').selectOption('1')
+    assert.match(await d.locator('.svc-derived').innerText(),/COUNT\(\*\) AS total[\s\S]*"cost" BETWEEN :low AND :high/)
+    await label('Repository method').selectOption('2')
+    assert.match(await text(),/:state · String/)
+    assert.doesNotMatch(await text(),/No parameter/)
+    await label('Repository method').selectOption('3')
+    assert.match(await text(),/IgnoreCase depends/)
+    assert.equal(await button('Open SQL preview').count(),0)
     await button('@Entity · Event').click()
     await at('.svc-detail','Persistent fields · 5').waitFor()
     assert.match(await text(),/Type differs/)
@@ -937,6 +1142,40 @@ async function desktopFixture({stress=0}={}) {
     await item('database.password')
     assert.match(await text(),/Masked/)
     assert.doesNotMatch(await text(),/never-show-this/)
+    await item('relay.queue.retryLimit')
+    await at('.svc-detail','@Value references').waitFor()
+    await at('.svc-detail','Referenced by').waitFor()
+    await at('.svc-detail','Bound fields').waitFor()
+    await at('.svc-detail','retryLimit · int').waitFor()
+    assert.doesNotMatch(await text(),/never-show-this/)
+    await click('.svc-detail .svc-link','queueLimits')
+    await at('.svc-detail','userLabel · String').waitFor()
+    await at('.svc-detail','Has default').waitFor()
+    assert.doesNotMatch(await text(),/never-show-this/)
+    await item('proxySettings')
+    await at('.svc-detail','debugPort · Int').waitFor()
+    await click('.svc-detail .svc-link','proxy.retry_delay')
+    await at('.svc-detail','retryDelay · Int').waitFor()
+    await item('storage.baseName')
+    await click('.svc-detail .svc-link','storageOptions')
+    await at('.svc-detail','baseName · String').waitFor()
+    assert.doesNotMatch(await text(),/ignoreThis/)
+    await tab('Configuration')
+    await label('Preview profile').selectOption('dev')
+    await item('relay.priority')
+    await at('.svc-detail','Placeholder sources').waitFor()
+    await at('.svc-detail','Has default').waitFor()
+    await button('Compare profiles').click()
+    await at('.svc-config-table tr','server.port').waitFor()
+    assert.match(await at('.svc-config-table tr','server.port').textContent(),/9191.*9000.*Changed/)
+    assert.doesNotMatch(await text(),/never-show-this|9988/)
+    await label('Compare profile').selectOption('test')
+    await button('Include inherited').click()
+    await at('.svc-config-table tr','database.password').waitFor()
+    assert.match(await at('.svc-config-table tr','database.password').textContent(),/••••/)
+    assert.doesNotMatch(await text(),/never-show-this|9988/)
+    await button('Key details').click()
+    await label('Preview profile').selectOption('')
     await tab('Database')
     await click('.svc-list button','Event')
     assert.match(await text(),/@Entity · Event/)
@@ -1001,7 +1240,11 @@ async function desktopFixture({stress=0}={}) {
     await at('.svc-grid',"an'_example%").waitFor()
     await button('Explain page').click()
     await at('.svc-plan-step','Seq Scan').waitFor()
+    await at('.svc-plan-step summary','Seq Scan').click()
+    await at('.svc-plan-step[open] small','24 bytes per row').waitFor()
     await show('postgres')
+    await button('Pin plan').click()
+    await at('.svc-plan-delta','Total cost').waitFor()
     await click('.svc-list button','Event')
     await button('Compare live schema').click()
     await label('Compare mapping with').waitFor()
@@ -1036,6 +1279,8 @@ async function desktopFixture({stress=0}={}) {
     await at('.svc-grid','503').waitFor()
     await button('Explain').click()
     await at('.svc-output.svc-compared','Seq Scan').waitFor()
+    await at('.svc-plan-delta tr','Est. rows').waitFor()
+    await button('Unpin plan').click()
     await at('.svc-grid td','503').click()
     await button('Event.status').waitFor()
     await button('SQL · V1__setup.sql').waitFor()
@@ -1138,6 +1383,20 @@ async function runtimeSnapshots() {
     }}}})
     assert.doesNotMatch(await text(),/do-not-display|tokenService|passwordStore|sensitive.Hidden/)
     assert.equal(await d.locator('.svc-runtime-item .svc-badge.ok').count(),2)
+    await button('Runtime graph · relayController').click()
+    await at('.svc-graph-node.focus','relayController').waitFor()
+    await at('.svc-graph-node.left','relayService').waitFor()
+    assert.match(await text(),/Possible injection sites/)
+    assert.doesNotMatch(await text(),/do-not-display|tokenService|passwordStore|sensitive.Hidden/)
+    await show('runtime-beans')
+    await button('Focus relayService').click()
+    await at('.svc-graph-node.right','relayController').waitFor()
+    await button('Previous focus').click()
+    await at('.svc-graph-node.focus','relayController').waitFor()
+    await d.locator('.svc-runtime-graph').getByRole('button',{name:'relayController',exact:true}).click()
+    await button('Runtime graph').click()
+    await at('.svc-graph-node.left','relayService').waitFor()
+    await button('Bean list').click()
     await click('.svc-runtime-item .svc-link','relayService')
     assert.equal(await label('Filter runtime entries').inputValue(),'relayService')
     await label('Filter runtime entries').fill('sample')
@@ -1146,6 +1405,30 @@ async function runtimeSnapshots() {
     await p.setViewportSize({width:580,height:740})
     await show('runtime-compact')
     assert(await d.locator('.svc-runtime').evaluate(node=>node.scrollWidth<=node.clientWidth+1),'narrow runtime')
+    await button('Clear snapshot').click()
+    await choose({contexts:{
+      appSecret:{beans:{rootProvider:{type:'demo.Provider',aliases:['reader','ambiguous']},shadow:{type:'demo.Wrong'}}},
+      webCredential:{parentId:'appSecret',beans:{
+        render:{type:'demo.Render',dependencies:['reader','shadow','missing','ambiguous','reader']},
+        child:{type:'demo.Second',aliases:['shadow','ambiguous']},
+        other:{type:'demo.Other',aliases:['ambiguous']}
+      }},
+      sibling:{beans:{siblingProvider:{type:'demo.Provider',aliases:['missing','reader']}}}
+    }})
+    await button('Runtime graph · render').click()
+    assert.equal(await d.locator('.svc-graph-node.left').count(),4)
+    await at('.svc-graph-node.left','rootProvider').waitFor()
+    assert.match(await text(),/Parent alias/)
+    assert.doesNotMatch(await text(),/appSecret|webCredential|siblingProvider|demo.Wrong/)
+    assert(await d.locator('.svc-runtime').evaluate(node=>node.scrollWidth<=node.clientWidth+1),'narrow graph')
+    await click('.svc-graph-node.left','child')
+    assert.match(await text(),/Alias · shadow/)
+    await click('.svc-graph-node.left','missing')
+    assert.match(await text(),/No matching provider/)
+    await click('.svc-graph-node.left','ambiguous')
+    assert.match(await text(),/Several beans/)
+    await button('Filter by ambiguous').click()
+    assert.equal(await label('Filter runtime entries').inputValue(),'ambiguous')
     await label('Actuator base path').fill('//other')
     assert(await button('Copy URL').isDisabled())
     assert.equal(await d.locator('.svc-runtime-item').count(),0)
@@ -1247,6 +1530,12 @@ async function relayBoot(fixture) {
     await h.label('Runtime comparison').selectOption('linked')
     assert.equal(await h.d.locator('.svc-runtime-item .svc-badge.ok').count(),3)
     assert.deepEqual(inspected,['health','mappings','beans'])
+    await h.button('Runtime graph · relayController').click()
+    await h.at('.svc-graph-node.left','relayService').waitFor()
+    await h.button('Focus relayService').click()
+    await h.at('.svc-graph-node.right','relayController').waitFor()
+    await h.show('live-graph')
+    await h.button('Bean list').click()
     await h.click('.svc-runtime-item button','relayController')
     await h.button('Check wiring').waitFor()
     assert.match(await h.text(),/Runtime · Both/)
@@ -1266,6 +1555,7 @@ async function relayBoot(fixture) {
 try {
   if(process.env.IMPULSE_RELAY_FIXTURE)await relayBoot(process.env.IMPULSE_RELAY_FIXTURE)
   if(process.env.IMPULSE_SERVICE_STRESS)await desktopFixture({stress:10000})
+  await repositoryQueries()
   await runtimeSnapshots()
   await desktopFixture()
   await browserLab()

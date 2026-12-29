@@ -4,6 +4,82 @@ Open **Tools → Manage Cradle plugins** or press Shift twice and type `plugin`.
 
 Select **Overview** to review the tests and access. Choose **Install plugin**. Select two lines in any file, press Shift twice, and run **Count nonempty lines**. Try **Trim line endings** to see a diff. Choose **Apply changes** to update the buffer. Undo works before you save.
 
+## Build a visual plugin
+
+Choose **Tools → Visual Plugin Studio** or press Shift twice and search for `visual plugin`. The designer opens a working dashboard. Your active file stays separate. The preview runs on the sample at the bottom.
+
+![A Cradle plugin with three connected nodes, a chart and a toggle](IDE-VISUAL-PLUGINS.png)
+
+1. Click **Slider** or drag it into **Layout**. Set the label to `Limit`, its ID to `limit`, and its range to `0, 100, 30`. Move the slider and watch the event below the preview.
+2. Select **Relay** in the layout. Drag its node in the preview. Add **Connector** and choose the two endpoints in Properties. Renaming a node updates its connectors.
+3. Change the sample. Choose a bar to select its line. Try switching on **Trim spaces** and clicking **Output**. The line note shows the most recent event.
+4. Choose **Source** to edit the Cradle directly. The starter's `bind` function resolves values such as `$lines` and `$widths`. Add your own calculations there. The design editor only changes the literal list between the two layout comments. Custom expressions inside that list keep working in Source mode. A failing edit pauses the last good preview.
+5. Select **Capture test** to append and run a regression test for the sample and up to 16 interactions. It checks the final title, state, count, IDs and values for the first 12 widgets and last control, plus the length and endpoints of their data. Use **Download replay** for a full final-view comparison.
+6. **Download** saves a normal `.cradle` file. **Open as project** takes it into the main editor. The studio draft lives in this session. Save the file before closing the IDE or replacing a draft.
+7. Choose **Review & install**, check the source and permissions, then **Install plugin**. Press Shift twice and run **Explore file flow**. Change a line in the editor. The old snapshot stops accepting clicks and its line notes disappear. **Run on active file** reads the new version. Choose **Manage Cradle plugins → My Lens → Edit in studio** to revise the installed copy.
+
+Keep sample text free of secrets. A captured test embeds that text in the plugin source. A replay includes the sample, event values and the full expected view, including state. Review them before sharing.
+
+### Start from the command line
+
+Run these commands from the Impulse repository with Node and the prebuilt Cradle runtime. The first command creates a file and refuses to replace an existing one.
+
+```sh
+node tools/plugin.cjs new-view ReleaseLens.cradle
+node tools/plugin.cjs preview ReleaseLens.cradle --json
+node tools/plugin.cjs check ReleaseLens.cradle
+```
+
+To open the generated file in Design mode, open it in the editor, then choose **Visual Plugin Studio → From editor**. For continuous integration, download the plugin and its replay from the same preview. Use the names of the saved files.
+
+```sh
+node tools/plugin.cjs replay my-lens.cradle my-lens.impulse-view.json --json
+```
+
+A changed result exits with a failure and names the first differing widget and field. To exercise a control directly, save `[{"id":"trim","value":"on"}]` as `events.json`. Run `node tools/plugin.cjs preview ReleaseLens.cradle sample.txt events.json`. Preview runs the first visual action. A replay identifies the action and language explicitly. Each command runs the plugin tests before invoking a view.
+
+### Visual API
+
+Declare an action with `kind: "view"` and export `manifest` and `view`. [Code Pulse](../examples/IDE/Plugins/CodePulse.cradle) builds a chart directly. [Flow Lens](../examples/IDE/Plugins/FlowLens.cradle) adds the editable layout, reusable bindings, a diagram and multiple independent controls.
+
+```ts
+record Widget {
+    id: text, kind: text, label: text, value: text,
+    tone: text, line: number, data: number[]
+}
+record View { title: text, state: text, widgets: Widget[] }
+
+const view = (action: text, source: text, language: text,
+              event: text, value: text, state: text) -> View -> {
+    let mode = if event == "trim" { value } else { state }
+    let rows = source.split("\n").take(128)
+    let widths = rows.map(s -> if mode == "on" { s.trim().length } else { s.length })
+    return View { title: "Widths", state: mode, widgets: [
+        Widget { id: "trim", kind: "toggle", label: "Trim spaces",
+                 value: if mode == "on" { "on" } else { "off" },
+                 tone: "accent", line: 0, data: [] },
+        Widget { id: "plot", kind: "chart", label: "Characters per line",
+                 value: "", tone: "info", line: 1, data: widths }
+    ] }
+}
+```
+
+On first render `event`, `value` and `state` are empty strings. After an interaction the entry point receives the widget ID, action value and the previous view's state. The host owns rendering, focus, source navigation and event delivery. Labels are plain text. Plugins cannot supply HTML, styles or JavaScript.
+
+| Kind | Data and behavior |
+| --- | --- |
+| `metric`, `text`, `section` | Display a label and value. A positive line links to source. |
+| `bar`, `donut` | Supply one fraction from 0 to 1. |
+| `chart`, `sparkline` | Supply 1–256 values. Use arrows, Home and End to inspect points. With a positive base line, point 0 opens that line. With line 0, the event value is a zero-based point index as text. |
+| `button` | Send its value on click or set a positive line to navigate. |
+| `toggle` | Set the value to `on` or `off`. Clicking sends the opposite value. |
+| `slider` | Supply `[minimum, maximum, current]`. Releasing sends the selected number as text. |
+| `node` | Supply `[x, y]` as percentages from 0 to 100. Clicking sends its value or follows a positive line. |
+| `edge` | Use the starting node ID for the label and the ending node ID for the value. |
+| `inline` | Set a positive line for an editor note tied to the current snapshot. |
+
+Use unique IDs starting with a lowercase letter, followed by lowercase letters, digits or dashes, up to 40 characters total. Choose `neutral`, `accent`, `success`, `warning`, `danger`, `info` or `violet` for the tone. A single view supports 128 widgets, 48 nodes, 2,048 total numbers and 4 KiB of state. Each render runs in a fresh worker. Return the next state explicitly. [The integration test](../tests/ide-plugin-views.mjs) exercises authoring, replay, installation, source navigation and stale state.
+
 ## Share a tested plugin pack
 
 In **Manage Cradle plugins**, choose **Export pack…**, select the enabled plugins to share and save the JSON file. Each entry contains its ID, version, Cradle source and a SHA-256 checksum. The file excludes your current project, previous plugin versions and session permissions. Inspect the sources before sharing, including any examples you put in your tests.
@@ -22,7 +98,7 @@ node tools/plugin.cjs pack team.impulse-plugins.json examples/IDE/Plugins/CleanL
 node tools/plugin.cjs verify team.impulse-plugins.json --json
 ```
 
-Use `--json` on any command for a report with test counts, access and checksums. Failure returns a nonzero exit status. `pack` sorts by plugin ID and refuses to overwrite an existing file. A pack holds up to 16 distinct IDs, 64 KiB of UTF-8 per source and 3 MiB of JSON in total. The command line never installs or enables a plugin.
+Use `--json` on check, pack or verify for a report with test counts, access and checksums. Failure returns a nonzero exit status. `pack` sorts by plugin ID and refuses to overwrite an existing file. A pack holds up to 16 distinct IDs, 64 KiB of UTF-8 per source and 3 MiB of JSON in total. The command line never installs or enables a plugin.
 
 ## Your first command
 

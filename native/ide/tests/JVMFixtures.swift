@@ -81,6 +81,252 @@ enum JVMFixtures {
         try expect(session,true,(kotlin ? "Kotlin":"Java") + " JDI breakpoint, variables, step over/out and resume",
                    session.stops.count == 3 && checked && (last?["method"] as? String ?? "").contains(".main"))
     }
+    static func attach(suspended: Bool) throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("JDI local \(UUID())")
+        try fm.createDirectory(at:root,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:root) }
+        let source = """
+        public class Local {
+            public static void main(String[] args) throws Exception {
+                int size = 21;
+                while (!new java.io.File("ready").exists()) Thread.sleep(20);
+                System.out.println("done "+(size * 2));
+            }
+        }
+        """
+        let tools = JVMTools()
+        try source.write(to:root.appendingPathComponent("Local.java"),atomically:true,encoding:.utf8)
+        let build=Process()
+        build.currentDirectoryURL=root
+        build.executableURL=URL(fileURLWithPath:try tools.require("javac"))
+        build.arguments=["-g","Local.java"]
+        try build.run()
+        build.waitUntilExit()
+        guard build.terminationStatus == 0 else { throw IDEError("Failed to compile local attach fixture.") }
+        let child=Process(),out=Pipe()
+        child.currentDirectoryURL=root
+        child.executableURL=URL(fileURLWithPath:try tools.require("java"))
+        let wait=suspended ? "y" : "n"
+        child.arguments=["-agentlib:jdwp=transport=dt_socket,server=y,suspend=\(wait),address=127.0.0.1:0","Local"]
+        child.standardOutput=out
+        child.standardError=out
+        child.environment=tools.environment
+        try child.run()
+        defer { if child.isRunning { child.terminate() } }
+        // Bound either a blocked launch or an unexpected refusal to suspend.
+        DispatchQueue.global().asyncAfter(deadline: .now()+30) {
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+        }
+        let message=String(decoding:out.fileHandleForReading.availableData,as:UTF8.self)
+        guard let port=Int(message.trimmingCharacters(in:.whitespacesAndNewlines).split(separator:" ").last ?? "") else {
+            throw IDEError("No local attach port \(message)")
+        }
+        let args: Payload=["action":"debug","attachPort":port,"points":[["path":"Local.java","line":5]]]
+        let files=["Local.java":source]
+        var rejected=0,attached=false,result=""
+        let invalid: [Payload]=[["attachPort":-1],["attachPort":65536],["attachPort":"8080"],["action":"run"]]
+        for entry in invalid {
+            do { _ = try run(files,args.merging(entry) { _,v in v },root:root.path) }
+            catch { rejected+=1 }
+        }
+        let session = try run(files,args,root:root.path) { job, info, n in
+            switch info["event"] as? String {
+            case "attached":
+                attached=true
+                do { try job.command(["command":"input","text":"must not forward"]) }
+                catch { rejected+=1 }
+                try Data().write(to:root.appendingPathComponent("ready"))
+            case "paused":
+                try job.command(["command":"evaluate","pause":info["pause"]!,"frame":0,"request":1,"expressions":["size * 2"]])
+            case "evaluated":
+                result=(info["results"] as? [Payload])?.first?["value"] as? String ?? ""
+                try job.command(["command":"stop"])
+            default: break
+            }
+        }
+        guard attached else { throw IDEError("Local attach failed. \(session.output)") }
+        child.waitUntilExit()
+        let output=String(decoding:out.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+        try expect(session,true,"JDI attach suspend=\(wait), evaluate and detach without killing debuggee",
+                   rejected==5 && result=="42" && session.stops.count==1 && child.terminationStatus==0 && output.contains("done 42"))
+    }
+
+    static func threads() throws {
+        let source = """
+        package relay;
+        import java.util.concurrent.CountDownLatch;
+        public class Main {
+            static volatile int sink;
+            static volatile boolean live = true;
+            static final CountDownLatch started = new CountDownLatch(1);
+            static void work() {
+                int sample = 21;
+                started.countDown();
+                while (live) {
+                    sink = sample;
+                    try { Thread.sleep(10); } catch (InterruptedException e) { return; }
+                }
+            }
+            public static void main(String[] args) throws Exception {
+                var worker = new Thread(Main::work, "impulse-worker");
+                worker.setDaemon(true);
+                worker.start();
+                started.await();
+                try { throw new IllegalStateException("first"); }
+                catch (IllegalStateException expected) { System.out.println("first caught"); }
+                try { throw new ArithmeticException("suppressed"); }
+                catch (ArithmeticException expected) { System.out.println("[ready]"); }
+                for (int i=0; i<1000 && System.in.available()==0; i++) Thread.sleep(10);
+                try { throw new ArithmeticException("after pause"); }
+                catch (ArithmeticException expected) { System.out.println("second caught"); }
+                try { throw new ArithmeticException("ignored"); }
+                catch (ArithmeticException expected) { System.out.println("end"); }
+                live=false;
+                worker.join();
+            }
+        }
+        """
+        let path = "relay/Main.java", files = [path:source]
+        let settings: Payload = ["action":"debug","exceptions":"caught","args":[],
+                                 "points":[["path":path,"line":20,"condition":"false"]]]
+        var value="", rejected=0, requested=false, initial=0
+        var invalid=settings
+        invalid["exceptions"]="unknown"
+        do { _ = try run(files,invalid) } catch { rejected+=1 }
+        let session = try run(files,settings) { job, info, n in
+            let event=info["event"] as? String
+            if event == "output", (info["text"] as? String ?? "").contains("[ready]"), !requested {
+                requested=true
+                try job.command(["command":"pause"])
+            } else if event == "evaluated" {
+                value=(info["results"] as? [Payload])?.first?["value"] as? String ?? ""
+                try job.command(["command":"thread","pause":initial,"thread":0])
+                try job.command(["command":"exceptions","mode":"off"])
+                try job.command(["command":"breakpoints","points":[]])
+                try job.command(["command":"resume"])
+            } else if event == "paused" {
+                let threads=info["threads"] as? [Payload] ?? [], frames=info["frames"] as? [Payload] ?? []
+                let pause=info["pause"] as? Int ?? 0
+                if n==1, let index=threads.firstIndex(where: { $0["name"] as? String == "impulse-worker" }) {
+                    initial=pause
+                    for bad:Payload in [["command":"thread","pause":pause,"thread":128],
+                                        ["command":"thread","pause":0,"thread":0],
+                                        ["command":"exceptions","mode":"bad"]] {
+                        do { try job.command(bad) } catch { rejected+=1 }
+                    }
+                    try job.command(["command":"thread","pause":pause,"thread":index])
+                } else if n==2, let frame=frames.firstIndex(where: { $0["method"] as? String == "relay.Main.work" }) {
+                    try job.command(["command":"evaluate","pause":pause,"frame":frame,"request":1,"expressions":["sample * 2"]])
+                } else {
+                    if n==3 {
+                        try job.command(["command":"exceptions","mode":"all"])
+                        try job.command(["command":"input","text":"go\n"])
+                    } else { try job.command(["command":"exceptions","mode":"uncaught"]) }
+                    try job.command(["command":"resume"])
+                }
+            }
+        }
+        let stops=session.stops, reasons=stops.map{$0["reason"] as? String ?? ""}
+        try expect(session,true,"JDI pause, thread switch and evaluation, stale requests, caught exceptions and live filters \(reasons)",
+            rejected==4 && requested && value=="42" && stops.count==4 &&
+            reasons==["Caught java.lang.IllegalStateException · first","Caught java.lang.IllegalStateException · first",
+                      "Paused by user","Caught java.lang.ArithmeticException · after pause"] &&
+            (stops[0]["handler"] as? Payload)?["line"] as? Int == 21 &&
+            stops[1]["thread"] as? String=="impulse-worker" && stops[2]["thread"] as? String=="main" &&
+            session.output.contains("end"))
+    }
+
+    static func evaluation(kotlin: Bool) throws {
+        let path = kotlin ? "relay/Main.kt" : "relay/Main.java"
+        let source = kotlin ? """
+        package relay
+        class Main {
+            private val limit = 3
+            fun sample() {
+                val values = intArrayOf(7,11,13)
+                val label = "signal"
+                var total = 0
+                for (i in 1..6) {
+                    total += i
+                    println("read $total")
+                }
+            }
+        }
+        fun main() {
+            val parent = "entry"
+            Main().sample()
+            println(parent)
+        }
+        """ : """
+        package relay;
+        public class Main {
+            private int limit = 3;
+            void sample() {
+                int[] values = {7,11,13};
+                String label = "signal";
+                int total = 0;
+                for (int i=1;i<=6;i++) {
+                    total += i;
+                    System.out.println("read " + total);
+                }
+            }
+            public static void main(String[] args) {
+                String parent = "entry";
+                new Main().sample();
+                System.out.println(parent);
+            }
+        }
+        """
+        let lines = source.components(separatedBy: "\n")
+        let first = lines.firstIndex { $0.contains("total +=") }! + 1
+        let points: [Payload] = [
+            ["path":path,"line":first,"condition":"i > 0 && (i & 1) == 0","logMessage":"i={i} next={total+i} {{total}}","hitCount":2],
+            ["path":path,"line":first+1,"condition":"i >= this.limit && i < 6 && values[1] == 11","hitCount":2]
+        ]
+        let settings: Payload = ["engine":kotlin ? "kotlinc":"javac","action":"debug","args":[],"points":points,
+                                 "entry":kotlin ? "relay.MainKt":"relay.Main"]
+        var rows = [Payload](), caller = "", rejected = 0, requestIDs = [Int]()
+        let expressions = ["total + i * 2","(total + i) * 2","this.limit * 2","values[1] + values.length",
+                           "label.length","label[2]","label == \"signal\"","i < 5 || values[99] == 1","false && missing",
+                           "i == 4 ? \"ok\" : missing","(1L << 54) + 3L","0x10 | 0b11","0.0/0.0 != 0.0/0.0","0.5 * i",
+                           "null == null","i++","++i","i = 5","this.toString()","missing","values[9]","1/0","1 + true"]
+        let session = try run([path:source],settings) { job, info, n in
+            if info["event"] as? String == "paused" {
+                guard n == 1, let pause = info["pause"] as? Int else {
+                    try job.command(["command":"resume"]); return
+                }
+                let command: Payload = ["command":"evaluate","pause":pause,"request":1,"frame":0,"expressions":expressions]
+                let invalid: [Payload] = [["frame":-1],["frame":48],["request":0],["pause":0],["expressions":[]],
+                                          ["expressions":[" "]],["expressions":Array(repeating:"x",count:33)],
+                                          ["expressions":[String(repeating:"é",count:1024)]]]
+                for row in invalid {
+                    do { try job.command(command.merging(row) { _,new in new }) }
+                    catch { rejected += 1 }
+                }
+                try job.command(["command":"evaluate","pause":pause+1,"request":77,"frame":0,"expressions":["total"]])
+                try job.command(command)
+                try job.command(["command":"evaluate","pause":pause,"request":2,"frame":1,"expressions":["parent"]])
+            } else if info["event"] as? String == "evaluated" {
+                requestIDs.append(info["request"] as? Int ?? -1)
+                let result = info["results"] as? [Payload] ?? []
+                if info["request"] as? Int == 1 { rows=result }
+                if info["request"] as? Int == 2 {
+                    caller = result.first?["value"] as? String ?? ""
+                    try job.command(["command":"resume"])
+                }
+            }
+        }
+        let expected = ["18","28","6","14","6","'g'","true","true","false","\"ok\"","18014398509481987",
+                        "19","true","2.0","true"]
+        let values = rows.prefix(expected.count).map { $0["value"] as? String ?? ($0["error"] as? String ?? "") }
+        let errors = rows.dropFirst(expected.count).allSatisfy { $0["error"] is String }
+        let logs = session.output.components(separatedBy: "[log]").count - 1 == 3 &&
+            ["i=2 next=3 {total}","i=4 next=10 {total}","i=6 next=21 {total}"].allSatisfy(session.output.contains)
+        let ok = session.stops.count==1 && requestIDs == [1,2] && values == expected && rows.count == expressions.count &&
+                 errors && logs && caller == "\"entry\"" && rejected == 8 && session.output.contains("read 21")
+        if !ok { print("stops",session.stops.count,"requests",requestIDs,"values",values,"caller",caller,"rejected",rejected,"errors",errors,"logs",logs) }
+        try expect(session,true,(kotlin ? "Kotlin":"Java") + " JDI expressions, frame selection, logpoints, condition, hit count and mutation guards",ok)
+    }
     static func cursor(_ files:[String:String], kotlin:Bool) throws {
         let source = kotlin ? "src/relay/Relay.kt" : "src/relay/Momentum.java"
         let line = kotlin ? 8 : 7
@@ -546,6 +792,17 @@ enum JVMFixtures {
         print("✓ Cancel live work, expire old sync IDs, preserve source and leave no generated files in the project")
     }
     static func main() throws {
+        if CommandLine.arguments.contains("--threads-only") { try threads(); return }
+        if CommandLine.arguments.contains("--attach-only") {
+            try attach(suspended:true)
+            try attach(suspended:false)
+            return
+        }
+        if CommandLine.arguments.contains("--debug-only") {
+            try evaluation(kotlin:false)
+            if !CommandLine.arguments.contains("--java-only") { try evaluation(kotlin:true) }
+            return
+        }
         if CommandLine.arguments.contains("--analysis-only") { try liveAnalysis(); return }
         if CommandLine.arguments.contains("--java-semantic-only") { try javaSemantics(); return }
         if CommandLine.arguments.contains("--semantic-only") { try semantics(); return }

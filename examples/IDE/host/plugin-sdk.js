@@ -54,6 +54,7 @@ const pluginSDK=(()=>{
     const {manifest:m,passed,checks,runs,snippets}=info
     const policy=cr('plugins.review',m,passed,runs,checks,snippets.length,info.panels,info.completes||info.hovers,!!info.syntax)
     gate(!policy.message,policy.message)
+    gate(!m.actions.some(a=>a.kind==='view')||info.views,'Export view to handle your visual actions.')
     gate(validID.test(m.id),'Use a lowercase plugin ID starting with a letter, up to 40 letters, digits or dashes.')
     textField(m.name,'the name',55);textField(m.description,'the description',300)
     textField(m.version,'the version',28);textField(m.language,'the language',28)
@@ -78,6 +79,37 @@ const pluginSDK=(()=>{
     return {...info,source,id:m.id,policy,access,extensions,enabled:true}
   }
 
+  // This function runs for every redraw, even for installed and previously
+  // tested plugins. The drawings, line targets and event IDs may have changed.
+  function view(result,lines,cr){
+    gate(shape(result,['title','state','widgets']),'Return a View with title, state and widgets.')
+    const {title,state,widgets}=result
+    textField(title,'the view title',100)
+    gate(typeof state==='string'&&utf8.encode(state).length<=4096&&!state.includes('\0'),'Keep view state under 4 KiB.')
+    gate(Array.isArray(widgets)&&widgets.length<=128,'Use at most 128 widgets.')
+    const ids=new Set(),nodes=new Set()
+    let points=0
+    for(const w of widgets){
+      gate(shape(w,['id','kind','label','value','tone','line','data']),'Return a Widget record for each item.')
+      gate(typeof w.id==='string'&&validID.test(w.id)&&!ids.has(w.id),'Choose distinct lowercase widget IDs, up to 40 letters, digits or dashes.')
+      ids.add(w.id)
+      textField(w.label,'the label on '+w.id,140)
+      gate(typeof w.value==='string'&&w.value.length<=1000&&!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(w.value),
+        'Use one printable line of value text on '+w.id+'.')
+      gate(typeof w.kind==='string'&&typeof w.tone==='string'&&Number.isSafeInteger(w.line)&&Array.isArray(w.data)&&w.data.length<=256&&
+        w.data.every(v=>Number.isFinite(v)&&Math.abs(v)<=1e12),'Check the line and data on '+w.id+'. Use up to 256 finite numbers per widget.')
+      points+=w.data.length
+      if(w.kind==='node')nodes.add(w.id)
+    }
+    gate(points<=2048&&nodes.size<=48,'Limit each view to 2,048 values and 48 diagram nodes.')
+    const issues=cr('plugins.checkWidgets',widgets,lines)
+    for(const [i,w] of widgets.entries()){
+      gate(!issues[i],w.id+' · '+issues[i])
+      if(w.kind==='edge')gate(nodes.has(w.label)&&nodes.has(w.value)&&w.label!==w.value,
+        w.id+' · Set label and value to two different node IDs.')
+    }
+    return result
+  }
   function size(n){gate(n>0&&n<=max,'Choose between 1 and 16 plugins.')}
   function distinct(items){
     size(items.length)
@@ -130,6 +162,6 @@ const pluginSDK=(()=>{
     const first=a.findIndex((n,i)=>n!==b[i])
     return b[first]>a[first]?'Upgrade':'Downgrade'
   }
-  return {validID,limit,max,packLimit,sourceText,textField,checked,pack,unpack,compare,digest}
+  return {validID,limit,max,packLimit,sourceText,textField,checked,view,pack,unpack,compare,digest}
 })()
 if(typeof module!=='undefined'&&module.exports)module.exports=pluginSDK

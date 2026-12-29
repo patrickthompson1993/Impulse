@@ -376,6 +376,7 @@ class Pane {
     const marks=S.problems.filter(d=>d.path===doc.path)
     const symbols=isJvm(doc.path)?jvm.symbols(doc.path):S.symbols.filter(s=>s.path===doc.path)
     const values=isJvm(doc.path)?jvm.annotations(doc.path):pinnedRun?.lines.get(doc.path)
+    const badges=typeof plugins==='undefined'?null:plugins.inline(doc)
     const heat=typeof profiler==='undefined'?null:profiler.lineMarks?.(doc)
     const grammar=pluginLanguages.get(doc.path)
     const brace=kernel.bracket(doc.source.charCodeAt(start))?start:start-1
@@ -417,12 +418,14 @@ class Pane {
       line.className='sourceLine'+active
       const inline=S.prefs.inline&&warning&&warning.message
       const annotations=values?.get(no)
-      const cache=[annotations,text,JSON.stringify(rangeMarks),folded,inline,S.prefs.highlight,doc.path,grammar,grammar?doc.rev:isJvm(doc.path)?doc.rev+':'+jvm.indexVersion:0]
+      const widgets=badges?.get(no)
+      const cache=[annotations,widgets,text,JSON.stringify(rangeMarks),folded,inline,S.prefs.highlight,doc.path,grammar,grammar?doc.rev:isJvm(doc.path)?doc.rev+':'+jvm.indexVersion:0]
       if(!item.cache||cache.some((v,i)=>v!==item.cache[i])){
         line.replaceChildren()
         paintLine(line,text,rangeMarks,!S.prefs.highlight||!canHighlight(doc.path),doc,row)
         if(folded)line.append(span('collapsed',' … '+(this.folds.get(row)-row)+' lines'))
         if(annotations)paintSamples(line,annotations)
+        if(widgets)for(const w of widgets)line.append(pluginViews.badge(w))
         if(inline)line.append(span('inlineError',inline))
         item.cache=cache
       }
@@ -430,12 +433,14 @@ class Pane {
       const isTest=/^\s*test\s+"/.test(text)&&isSource(doc.path)
       const point=doc.breakpoints.get(no)
       const bookmark=doc.bookmarks.has(no)
-      const markKey=[no,doc.path,text,folded,grammar?.id,warning||/[\[{]/.test(text)?doc.rev:0,!!warning,isTest,sym?.name,point?.enabled,point?.condition,bookmark,focusLine].join('|')
+      const markKey=[no,doc.path,text,folded,grammar?.id,warning||/[\[{]/.test(text)?doc.rev:0,!!warning,isTest,sym?.name,point?.enabled,point?.condition,point?.logMessage,point?.hitCount,bookmark,focusLine].join('|')
       margin.className='margin'+active
       if(item.markKey!==markKey||item.doc!==doc||warning!==item.warning||item.heat!==heat?.id){
         item.doc=doc;item.warning=warning;item.heat=heat?.id
         const title='line '+no
         const marker=ib((point?'Remove breakpoint on ':'Set breakpoint on ')+title,'dot',()=>toggleLine(doc.path,no),'point '+(point?(point.enabled?'set':'disabled'):''))
+        if(point?.logMessage)marker.classList.add('jvmLogpoint')
+        if(point)marker.title=[marker.title,point.condition&&'If '+point.condition,point.logMessage&&'Log '+point.logMessage,point.hitCount&&'Every '+point.hitCount+' hits'].filter(Boolean).join('\n')
         marker.oncontextmenu=e=>{e.preventDefault();pointMenu(e,doc.path,no)}
         const launch=warning?ib('Review problem on '+title,'bulb',()=>quickFix(warning),'hint'):
             focusLine?icon('forward'):sym?ib('Run '+sym.name,'play',()=>runNamed(sym.name),'linePlay'):
