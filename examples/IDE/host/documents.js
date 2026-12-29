@@ -381,6 +381,7 @@ async function openDoc(path,pane=S.active,memorize=true) {
   S.active=pane
   if(doc) {
     pane.tabs=cr('workbench.open',pane.tabs,path).paths
+    if(changed)S.expanded.add('')
     for(let folder=dirname(path);folder;folder=dirname(folder.slice(0,-1)))S.expanded.add(folder)
     if(!doc.history.length)doc.snapshot('Opened')
   }

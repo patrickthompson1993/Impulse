@@ -52,6 +52,8 @@ Use **View → Color themes** or **Mod+Alt+T** to switch palettes. Carbon, Orbit
 
 The project tree, tabs, breadcrumbs and file search use the same icons offline. A swinging amber ball marks a Cradle file. A small play badge marks a test, including `tests/Collision.cradle` and `RelayTest.cradle`. The badge describes the file's name or location. Open **Tests** for the actual results.
 
+Use ↑ and ↓ to move through the project tree. Press → to expand a folder or enter it, ← to close it or move up, and Enter to open a file. Home, End, Page Up and Page Down also work. Switching tabs reveals the active file. For more than 96 rows, Impulse draws the visible rows and a small buffer, keeping keyboard focus even when you scroll away.
+
 Select **Edit colors → Duplicate** to make your own copy. Give it a name, then change a color with the picker or type a six-digit hex value. Look at an active selection, a breakpoint and a diagnostic when tuning contrast. **Export** saves the colors in a `.impulse.json` file. **Import** validates the palette before adding a copy. Themes live in editor preferences, outside your project.
 
 ## Java, Kotlin and Gradle

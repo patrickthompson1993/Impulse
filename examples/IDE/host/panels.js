@@ -139,96 +139,177 @@ function statusBar(){
   if(current()){const {start,end}=S.active.range();statusPosition(S.active,start,end)}
   document.title=(dirty().length?'● ':'')+(activePath()?fileName(activePath())+' — ':'')+S.space.name+' — Impulse for Cradle'
 }
-function treeContents(){
-  const root=box('tree')
-  const files=[...S.space.docs.keys(),...[...foldersOf(S.space)].map(f=>f+'/')]
-  function tree(prefix,depth){
-    const entries=new Map()
-    for(const path of files)if(path!==prefix&&path.startsWith(prefix)){
-      const rest=path.slice(prefix.length),slash=rest.indexOf('/')
-      entries.set(slash<0?rest:rest.slice(0,slash+1),slash>=0)
-    }
-    for(const [name,dir] of [...entries].sort((a,b)=>Number(b[1])-Number(a[1])||a[0].localeCompare(b[0]))){
-      const path=prefix+name
-      const open=S.expanded.has(path)
-      const b=button('',()=>{
-        if(dir){open?S.expanded.delete(path):S.expanded.add(path);renderSide();return}
-        return openDoc(path).then(()=>{if(innerWidth<740)showPanel('left','')})
-      },'treeEntry '+(dir?'folderRow':'fileRow'))
-      b.style.paddingLeft=(8+depth*15)+'px';b.title=path
-      b.append(dir?icon(open?'down':'right'):span('treeSpace'),icon(dir?open?'folderOpen':'folder':fileGlyph(path)),span('clip',dir?name.slice(0,-1):name))
-      if(dir)b.setAttribute('aria-expanded',String(open))
-      else {
-        b.dataset.doc=path
-        b.classList.toggle('dirty',S.space.docs.get(path)?.dirty)
-        b.classList.toggle('selected',path===activePath())
-        if(S.space.docs.get(path)?.external)b.append(grow(),icon('warning'))
-        else if(S.problems.some(p=>p.path===path))b.append(grow(),icon('error'))
-      }
-      b.oncontextmenu=e=>{e.preventDefault();fileMenu(e,path,dir)}
-      root.append(b)
-      if(dir&&open)tree(path,depth+1)
+// Group paths once. Walking every project file for each open folder becomes
+// quadratic in deep workspaces. Keep icons and DOM creation out of this pass.
+function projectRows(){
+  const groups=new Map([['',[]]])
+  function add(path,folder=false){
+    const parent=dirname(path),key=folder?path+'/':path
+    if(folder&&groups.has(key))return
+    if(!groups.has(parent))add(parent.slice(0,-1),true)
+    if(folder)groups.set(key,[])
+    groups.get(parent).push({path:key,name:path.slice(parent.length),folder})
+  }
+  for(const file of S.space.docs.keys())add(file)
+  for(const dir of foldersOf(S.space))add(dir,true)
+  const items=[]
+  function visit(group,parent,depth){
+    group.sort((a,b)=>Number(b.folder)-Number(a.folder)||a.name.localeCompare(b.name))
+    for(const [index,row] of group.entries()){
+      const open=row.folder&&S.expanded.has(row.path)
+      const rank=items.push({...row,parent,depth,open,index,count:group.length})-1
+      if(open)visit(groups.get(row.path),rank,depth+1)
     }
   }
-  const head=button('',()=>{S.expanded.has('')?S.expanded.delete(''):S.expanded.add('');renderSide()},'treeEntry treeRoot')
-  head.append(icon(S.expanded.has('')?'down':'right'),icon('box'),span('clip',S.space.name))
-  head.oncontextmenu=e=>{e.preventDefault();menu(e,['new',...structureOptions(),'saveAll','export'])}
-  root.append(head)
-  if(S.expanded.has(''))tree('',1)
-  return root
+  visit([{path:'',name:S.space.name,folder:true}],-1,0)
+  return items
+}
+function drawTree(tree,old,focus){
+  const items=projectRows(),currentPath=activePath()
+  const same=old?.project===S.space
+  const selected=currentPath?items.findIndex(item=>item.path===currentPath):-1
+  const restore=focus!=null&&same?items.findIndex(item=>item.path===focus):-1
+  const errors=new Set(S.problems.map(p=>p.path))
+  tree.project=S.space
+  tree.dataset.active=currentPath
+  function make({path,name,folder,depth,open,index,count}){
+    const b=button('',()=>{
+      if(folder){
+        open?S.expanded.delete(path):S.expanded.add(path)
+        renderSide()
+        return
+      }
+      return openDoc(path).then(()=>{if(innerWidth<740)showPanel('left','')})
+    },'treeEntry '+(!path?'treeRoot':folder?'folderRow':'fileRow'))
+    b.style.paddingLeft=(8+depth*15)+'px'
+    b.title=path||name
+    b.dataset.path=path
+    b.setAttribute('role','treeitem')
+    b.setAttribute('aria-level',depth+1)
+    b.setAttribute('aria-posinset',index+1)
+    b.setAttribute('aria-setsize',count)
+    b.append(folder?icon(open?'down':'right'):span('treeSpace'),icon(!path?'box':folder?open?'folderOpen':'folder':fileGlyph(path)),span('clip',name))
+    if(folder)b.setAttribute('aria-expanded',String(open))
+    else {
+      const doc=S.space.docs.get(path)
+      b.dataset.doc=path
+      b.classList.toggle('dirty',doc?.dirty)
+      b.classList.toggle('selected',path===currentPath)
+      b.setAttribute('aria-selected',String(path===currentPath))
+      if(doc?.external)b.append(grow(),icon('warning'))
+      else if(errors.has(path))b.append(grow(),icon('error'))
+    }
+    b.oncontextmenu=e=>{
+      e.preventDefault()
+      if(path)fileMenu(e,path,folder)
+      else menu(e,['new',...structureOptions(),'saveAll','export'])
+    }
+    return b
+  }
+  tree.setAttribute('role','tree')
+  const reveal=rowsIn(tree,items,make,'Project files',restore>=0?restore:selected)
+  tree.addEventListener('keydown',e=>{
+    if(e.altKey||e.metaKey||e.ctrlKey||!['ArrowRight','ArrowLeft'].includes(e.key))return
+    const rank=Number(e.target.dataset.rank),item=items[rank]
+    if(!item)return
+    e.preventDefault()
+    if(e.key==='ArrowRight'){
+      if(item.folder&&!item.open)e.target.click()
+      else if(items[rank+1]?.parent===rank)reveal(rank+1)
+    }else if(item.open)e.target.click()
+    else if(item.parent>=0)reveal(item.parent)
+  })
+  if(same)tree.scrollTop=old.scrollTop
+  if(restore>=0)reveal(restore)
+  else if(!same||old.active!==currentPath)reveal(selected,false)
+  else reveal(-1,false)
 }
 // Use the editor's Cradle viewport math for lists that span many screens.
 // Keep a focused entry mounted when the user scrolls with the trackpad.
-function rowsIn(parent,items,make,name) {
-  if(items.length<=96){
+function rowsIn(parent,items,make,name,cursor=null) {
+  const virtual=items.length>96,tree=cursor!==null
+  if(!virtual&&!tree){
     for(const item of items)parent.append(make(item))
     return
   }
-  const height=28,content=box('rowWindow')
-  content.style.height=(height*items.length)+'px'
-  parent.classList.add('virtualList')
+  const height=28,rows=new Map()
+  const content=virtual?box('rowWindow'):parent
+  if(virtual){
+    content.style.height=(height*items.length)+'px'
+    parent.classList.add('virtualList')
+    parent.append(content)
+  }
   parent.setAttribute('aria-label',name)
-  parent.setAttribute('role','group')
-  parent.append(content)
-  const rows=new Map()
-  const update=()=>{
-    const first=kernel.viewportStart(parent.scrollTop,height)
-    const end=kernel.viewportEnd(parent.scrollTop,height,parent.clientHeight||500,items.length)
-    for(const [row,node] of rows){
-      if((row<first||row>=end)&&node!==document.activeElement){node.remove();rows.delete(row)}
+  if(!tree)parent.setAttribute('role','group')
+  function tabStop(index){
+    // The tree has one tab stop, even when its selection is scrolled away.
+    if(!tree)return
+    for(const [i,node] of rows){
+      const order=i===index?0:-1
+      if(node.tabIndex!==order)node.tabIndex=order
     }
+  }
+  const update=()=>{
+    const top=parent.scrollTop
+    const first=virtual?kernel.viewportStart(top,height):0
+    const end=virtual?kernel.viewportEnd(top,height,parent.clientHeight||500,items.length):items.length
     let next=null
+    for(const [row,node] of rows){
+      if(row>=first&&row<end)continue
+      if(node===document.activeElement){
+        if(row>=end)next=node
+      }else{node.remove();rows.delete(row)}
+    }
     for(let i=end-1;i>=first;i--){
       let node=rows.get(i)
       if(!node){
         node=make(items[i])
         node.dataset.rank=i
-        node.style.top=(i*height)+'px'
+        if(virtual)node.style.top=(i*height)+'px'
         content.insertBefore(node,next)
         rows.set(i,node)
       }
       next=node
     }
+    tabStop(rows.has(cursor)?cursor:bounded(Math.floor(top/height),first,end-1))
   }
+  function reveal(index,focus=true){
+    if(index>=0&&index<items.length){
+      const top=index*height
+      if(top<parent.scrollTop)parent.scrollTop=top
+      else {
+        const bottom=top+height+(tree?12:0) // tree padding above and below
+        if(bottom>parent.scrollTop+parent.clientHeight)parent.scrollTop=bottom-parent.clientHeight
+      }
+    }
+    update()
+    if(focus)rows.get(index)?.focus({preventScroll:true})
+  }
+  if(tree)parent.addEventListener('focusin',e=>{
+    cursor=Number(e.target.dataset.rank)
+    tabStop(cursor)
+  })
   parent.onkeydown=e=>{
+    if(e.metaKey||e.ctrlKey||e.altKey)return
     const index=Number(e.target.dataset.rank)
     if(!Number.isInteger(index))return
-    const i=({ArrowDown:index+1,ArrowUp:index-1,Home:0,End:items.length-1})[e.key]
-    if(i===undefined||i<0||i>=items.length)return
+    const page=Math.max(1,Math.floor(parent.clientHeight/height)-1)
+    const i=({ArrowDown:index+1,ArrowUp:index-1,Home:0,End:items.length-1,PageDown:index+page,PageUp:index-page})[e.key]
+    if(!Number.isInteger(i))return
     e.preventDefault()
-    const top=i*height
-    if(top<parent.scrollTop)parent.scrollTop=top
-    else if(top+height>parent.scrollTop+parent.clientHeight)parent.scrollTop=top+height-parent.clientHeight
-    update()
-    rows.get(i).focus({preventScroll:true})
+    reveal(bounded(i,0,items.length-1))
   }
-  parent.onscroll=update
-  const resize=new ResizeObserver(()=>{
-    if(!parent.isConnected)resize.disconnect()
-    else update()
-  })
-  resize.observe(parent)
-  update()
+  if(virtual){
+    parent.onscroll=update
+    const resize=new ResizeObserver(()=>{
+      if(!parent.isConnected)resize.disconnect()
+      else update()
+    })
+    resize.observe(parent)
+    parent.disconnectRows=()=>resize.disconnect()
+  }
+  if(!tree)update()
+  return reveal
 }
 function outline(){
   const defs=S.symbols.filter(d=>d.path===activePath()).sort((a,b)=>a.start-b.start)
@@ -248,7 +329,10 @@ function renderSide(quiet=false){
   const side=$('#side'),key=S.layout.side
   if(!key)return
   if(quiet&&['search','git'].includes(key)&&side.querySelector('input:focus,textarea:focus'))return
-  const old=side.querySelector('.tree')?.scrollTop
+  const previous=side.querySelector('.tree')
+  const old=previous&&{project:previous.project,active:previous.dataset.active,scrollTop:previous.scrollTop}
+  const focus=previous?.contains(document.activeElement)?document.activeElement.dataset.path:null
+  for(const list of side.querySelectorAll('.virtualList'))list.disconnectRows?.()
   const oldOutline=side.querySelector('.outlineScroll')
   const oldTop=oldOutline?.dataset.path===activePath()?oldOutline.scrollTop:0
   const oldTests=side.querySelector('.testChoices')?.scrollTop||0
@@ -257,9 +341,9 @@ function renderSide(quiet=false){
   head.append(ib('Hide tool window','minus',()=>showPanel('left','')))
   side.replaceChildren(head)
   if(key==='explorer'){
-    const tree=treeContents(),handle=box('grab vertical')
+    const tree=box('tree'),handle=box('grab vertical')
     installGrip(handle,'outline')
-    side.append(tree,handle,outline());tree.scrollTop=old||0
+    side.append(tree,handle,outline());drawTree(tree,old,focus)
     const scroll=side.querySelector('.outlineScroll')
     scroll.dataset.path=activePath();scroll.scrollTop=oldTop
   }else if(key==='targets'){

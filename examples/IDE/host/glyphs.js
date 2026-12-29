@@ -6,7 +6,7 @@ function fileGlyph(path){
   let value=fileGlyphs.get(path)
   if(value)return value
   value='lang-'+cr('projects.fileIcon',path)
-  if(fileGlyphs.size>=1024)fileGlyphs.clear()
+  if(fileGlyphs.size>=1024)fileGlyphs.delete(fileGlyphs.keys().next().value)
   fileGlyphs.set(path,value)
   return value
 }
