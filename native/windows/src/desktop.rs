@@ -139,7 +139,13 @@ fn worker(hwnd: HWND, data: &Path) {
     JOBS.with(|slot| slot.replace(Some(tx)));
     EVENTS.with(|slot| slot.replace(Some(replies)));
     thread::spawn(move || {
-        let mut project = initial.and_then(|p| Workspace::open(&p, p.is_file(), &recovery).ok());
+        let (mut project, mut launch_error) = match initial
+            .map(|arg| Workspace::from_argument(&arg, &recovery))
+            .transpose()
+        {
+            Ok(ws) => (ws, None),
+            Err(reason) => (None, Some(reason)),
+        };
         let start_watch = |ws: &Workspace| {
             let sender = events.clone();
             Watch::start(ws.root(), move |data| {
@@ -157,7 +163,12 @@ fn worker(hwnd: HWND, data: &Path) {
                 job.op.as_str(),
                 "openFile" | "openFolder" | "forgetWorkspace"
             );
-            let result = execute(job, &mut project, &recovery);
+            let startup = job.op == "workspace" && job.args.get("root").is_none();
+            let error = if startup { launch_error.take() } else { None };
+            let result = match error {
+                Some(reason) => Err(reason),
+                None => execute(job, &mut project, &recovery),
+            };
             if change && result.is_ok() {
                 _watch = project.as_ref().map(start_watch);
             }

@@ -4,20 +4,30 @@
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
-import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {once} from 'node:events'
 import {chromium} from 'playwright'
 
 const read=path=>readFileSync(path,'utf8')
-const root=mkdtempSync(join(tmpdir(),'impulse-windows-test-'))
+const root=realpathSync.native(mkdtempSync(join(tmpdir(),'impulse-windows-test-')))
 const project=join(root,'Project Space')
 mkdirSync(project)
 const sample=join(project,'Hello.cradle')
 const original=read('examples/Arrows.cradle').replace(/\r\n?/g,'\n')
 writeFileSync(sample,original.replace(/\n/g,'\r\n'))
-writeFileSync(join(project,'Helper.java'),'class Helper {}')
+const marks={
+  'Hello.cradle':'cradle','RelayTest.cradle':'cradle','Latest.cradle':'cradle',
+  'Helper.java':'java','Start.kt':'kotlin','build.gradle.kts':'gradle',
+  'cradle.json':'manifest','package.json':'package','App.tsx':'tsx','README.md':'readme',
+  'test.ps1':'powershell','theme.css':'css','notes.txt':'text'
+}
+for(const name of Object.keys(marks))if(name!=='Hello.cradle'){
+  const text=name==='cradle.json'?JSON.stringify({projects:{hello:'Hello.cradle'}})
+    :name.endsWith('.json')?'{}':name==='Helper.java'?'class Helper {}':''
+  writeFileSync(join(project,name),text)
+}
 const fixture=spawn('cargo',['run','--quiet','--locked','--manifest-path','native/windows/Cargo.toml',
   '--example','fixture','--',root],{stdio:['pipe','pipe','inherit']})
 const ended=once(fixture,'close')
@@ -37,8 +47,11 @@ createInterface({input:fixture.stdout}).on('line',line=>{
   pending.delete(msg.id)
   reply(msg)
 })
+let failOpening=false
 const ask=async input=>{
   sent.push(input)
+  if(failOpening&&input.op==='workspace'&&!input.args.root)
+    return deliver({id:input.id,error:'The selected folder has moved.'})
   if(input.op==='confirmClose'){confirms.push(input.args.clean);return}
   const data=await new Promise(resolve=>{
     pending.set(input.id,resolve)
@@ -68,6 +81,17 @@ try{
   await p.waitForFunction(()=>document.title.includes('Hello.cradle'))
   assert.ok(sent.some(m=>m.op==='title'&&m.args.title.includes('Hello.cradle')))
   assert.equal(await p.locator('.tabLabel svg').count(),1)
+  for(const [name,mark] of Object.entries(marks)){
+    const icon=p.locator('.treeEntry[data-doc="'+name+'"] .fileMark')
+    assert.equal(await icon.getAttribute('data-file-icon'),mark,name)
+    if(mark==='cradle')assert.equal(await icon.locator('g').count(),Number(name==='RelayTest.cradle'),name)
+  }
+  for(const [name,mark] of [['Helper.java','java'],['Hello.cradle','cradle']]){
+    await p.locator('.treeEntry[data-doc="'+name+'"]').click()
+    await p.locator('.tab.active[data-doc="'+name+'"] .fileMark[data-file-icon="'+mark+'"]').waitFor()
+    assert.equal(await p.locator('.crumbPart .fileMark').first().getAttribute('data-file-icon'),mark)
+  }
+  await sourceIs(original)
   await ink.focus()
   await K('Control+Shift+p')
   await p.locator('#dialog[open]').waitFor()
@@ -111,8 +135,17 @@ try{
   assert.ok(removed.undoToken)
   await request('restore',{root:project,token:removed.undoToken})
   assert.equal(read(join(project,'Temporary.cradle')),original)
+  failOpening=true
+  await p.reload()
+  await ready()
+  const fallback=p.locator('#dialog[open]')
+  await fallback.getByText('Could not open the requested project',{exact:true}).waitFor()
+  assert.match(await fallback.innerText(),/selected folder has moved/)
+  await fallback.getByRole('button',{name:'Choose a folder'}).click()
+  await fallback.waitFor({state:'hidden'})
+  assert.ok(sent.some(m=>m.op==='openFolder'))
   assert.deepEqual(errors,[])
-  console.log('Windows transport passed with Chromium, real Cradle worker and Rust files. Verified shortcuts, tests, completion, CRLF, guards, refresh and recovery.')
+  console.log('Windows transport passed with Chromium, real Cradle worker and Rust files. Verified path launch and recovery, file icons, shortcuts, tests, completion, CRLF, guards and refresh.')
 }catch(e){
   console.error('Bridge operations:',[...new Set(sent.map(m=>m.op))].join(', '),errors.slice(0,3))
   console.error((await p.locator('body').innerText()).slice(-450))

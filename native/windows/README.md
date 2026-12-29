@@ -7,7 +7,8 @@ Use the x64 archive for an Intel or AMD computer and the ARM64 archive on Window
 1. Extract the entire archive to a local folder you can write to. Keep the files together. Install [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if it is missing.
 2. Open `Impulse.exe`. Open `Welcome\Hello.cradle`, choose **Test** and then **Run**. Try **Ctrl+Space** for suggestions, **Ctrl+Shift+P** for commands and **Ctrl+S** to save.
 3. Drag a project folder onto `Impulse.exe` in Explorer to start a new window. Open a file outside Impulse, change it and save. Impulse refreshes clean documents and keeps a modified buffer available for comparison.
-4. Use `.\cradle.exe test .\Welcome\Hello.cradle --json` from PowerShell in the extracted folder for the command-line result.
+4. For a command-line launch, run `.\Impulse.exe .\Welcome` or `.\Impulse.exe .\Welcome\Hello.cradle` from the extracted folder. To open your current directory from elsewhere, run `& 'C:\path to Impulse\Impulse.exe' .` with the actual path. Impulse reports a missing or unsupported path and lets you choose another folder.
+5. Use `.\cradle.exe test .\Welcome\Hello.cradle --json` from PowerShell in the extracted folder for the command-line result.
 
 The native host manages files, folders, external changes, saving, recovery and export. The editor runs Cradle locally in a WebAssembly worker. Java, Kotlin and Gradle have editor support and command previews. Use a separate terminal for JVM execution, Git and Relay on Windows. `IDE.html` is the standalone browser edition.
 

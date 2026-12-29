@@ -15,7 +15,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not (($result -join ' ' | ConvertFrom-Json).ok)) {
         throw 'The bundled Cradle tests did not pass.'
     }
-    $process = Start-Process -FilePath (Join-Path $PSScriptRoot 'Impulse.exe') -ArgumentList ('"' + $sample + '"') -PassThru
+    $process = Start-Process -FilePath (Join-Path $PSScriptRoot 'Impulse.exe') -WorkingDirectory $PSScriptRoot -ArgumentList '.\Welcome\Hello.cradle' -PassThru
     $limit = [DateTime]::UtcNow.AddSeconds(30)
     do {
         Start-Sleep -Milliseconds 200

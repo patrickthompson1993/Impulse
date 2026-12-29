@@ -205,3 +205,27 @@ fn same_file_cannot_be_overwritten_on_move_or_restore() {
     assert!(go(&mut ws, "restore", json!({"token":key})).is_err());
     assert_eq!(fs::read_to_string(t.root.join("b.txt")).unwrap(), "second");
 }
+
+#[test]
+fn shell_opens_folder_or_file_and_reports_invalid_arguments() {
+    let t = Temp::new();
+    let path = t.root.join("A file.cradle");
+    let open = |arg: &Path| Workspace::from_argument(arg, &t.bin);
+    assert!(open(&path).is_err());
+    fs::write(&path, "const speed = 4").unwrap();
+    assert_eq!(open(&t.root).unwrap().tree().unwrap()["path"], "");
+    let listing = open(&path).unwrap().tree().unwrap();
+    assert_eq!(listing["path"], "A file.cradle");
+    assert_eq!(listing["files"].as_array().unwrap().len(), 1);
+    for name in [".hidden.cradle", "image.png", "private.env"] {
+        let file = t.root.join(name);
+        fs::write(&file, "ignored").unwrap();
+        assert!(open(&file).is_err());
+    }
+    #[cfg(unix)]
+    {
+        let link = t.root.join("shortcut.cradle");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open(&link).is_err());
+    }
+}

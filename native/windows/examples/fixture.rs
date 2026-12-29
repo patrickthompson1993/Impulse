@@ -17,13 +17,23 @@ fn main() {
         .unwrap()
         .to_string_lossy()
         .starts_with("impulse-windows-test-"));
-    let mut ws = Workspace::open(
-        &base.join("Project Space/Hello.cradle"),
-        true,
+    std::env::set_current_dir(&base).unwrap();
+    let self_dir =
+        Workspace::from_argument(std::path::Path::new("."), &base.join("Recovery")).unwrap();
+    assert_eq!(
+        self_dir.root().canonicalize().unwrap(),
+        base.canonicalize().unwrap()
+    );
+    drop(self_dir);
+    let mut ws = Workspace::from_argument(
+        std::path::Path::new("Project Space/Hello.cradle"),
         &base.join("Recovery"),
     )
     .unwrap();
-    assert_eq!(ws.root(), base.join("Project Space"));
+    assert_eq!(
+        ws.root().canonicalize().unwrap(),
+        base.join("Project Space").canonicalize().unwrap()
+    );
     for line in io::stdin().lock().lines() {
         let input: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let args = &input["args"];

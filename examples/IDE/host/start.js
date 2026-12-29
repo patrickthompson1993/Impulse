@@ -168,7 +168,11 @@ async function boot(){
   window.addEventListener('cradle-before-leave',e=>{if(dirty().length)e.preventDefault()})
   window.addEventListener('cradle-open',e=>mountWorkspace(nativeSpace(e.detail)).catch(fault))
   if(!host)window.addEventListener('beforeunload',e=>{if(dirty().length){e.preventDefault();e.returnValue=''}})
-  const startup=host?nativeSpace(await host.request('workspace')):null
+  let startup=null, openError=''
+  if(host){
+    try{startup=nativeSpace(await host.request('workspace'))}
+    catch(error){openError=errorText(error)}
+  }
   const prior=storage.get('recent')
   let recent=null
   if(!startup&&prior)recent=await savedProjects('get',prior).catch(()=>null)
@@ -183,6 +187,9 @@ async function boot(){
   performance.mark('impulse.ready')
   window.cradleWorkbench=Object.freeze({ready:true,dispatch,metrics:()=>structuredClone(timing)})
   if(windows) window.dispatchEvent(new Event('impulse-ready'))
+  if(openError)confirmDialog('Could not open the requested project',
+    openError+' The editor is showing '+S.space.name+'.','Choose a folder','Stay here')
+    .then(choose=>{if(choose)return pickWorkspace(true)}).catch(fault)
 }
 boot().catch(err=>{
   console.error(err)

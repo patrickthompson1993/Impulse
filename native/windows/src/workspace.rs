@@ -308,12 +308,35 @@ pub struct Workspace {
     undo: HashMap<String, Saved>,
 }
 
+#[cfg(windows)]
+fn local_drive(path: &Path) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        return Err("Open a project on a local Windows drive.".into());
+    }
+    Ok(())
+}
+
 impl Workspace {
+    /// Command-line paths may be relative to the launching shell. Resolve
+    /// only this native argument, never a path supplied by the web editor.
+    pub fn from_argument(arg: &Path, recovery: &Path) -> Result<Self, String> {
+        let path = std::path::absolute(arg).map_err(error)?;
+        #[cfg(windows)]
+        local_drive(&path)?;
+        let info = fs::symlink_metadata(&path).map_err(error)?;
+        if !ordinary(&info) || !(info.is_dir() || info.is_file()) {
+            return Err(BAD_PATH.into());
+        }
+        Self::open(&path, info.is_file(), recovery)
+    }
+
     pub fn open(chosen: &Path, file: bool, recovery: &Path) -> Result<Self, String> {
         if !chosen.is_absolute() {
             return Err(BAD_PATH.into());
         }
-        let (dir, selected) = if file {
+        let (dir, mut selected) = if file {
             (
                 chosen.parent().ok_or(BAD_PATH)?,
                 chosen
@@ -331,16 +354,23 @@ impl Workspace {
             return Err(BAD_PATH.into());
         }
         #[cfg(windows)]
-        if !matches!(dir.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
-        {
-            return Err("Open a project on a local Windows drive.".into());
-        }
+        local_drive(dir)?;
         let guard = pinned(dir, true)?;
         if file {
             if !valid(&selected) || !source(&selected) {
                 return Err(BAD_PATH.into());
             }
             read_file(chosen)?;
+            // Keep the spelling from the directory entry when the shell
+            // supplied a differently cased name on a case-insensitive disk.
+            // Resolve the basename only. Keep the approved root unchanged.
+            if let Ok(stored) = fs::canonicalize(chosen) {
+                if let Some(name) = stored.file_name().and_then(|s| s.to_str()) {
+                    if name.eq_ignore_ascii_case(&selected) {
+                        selected = name.to_owned();
+                    }
+                }
+            }
         }
         Ok(Self {
             root: dir.to_owned(),

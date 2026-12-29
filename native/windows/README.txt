@@ -18,6 +18,9 @@ The editor keeps its user data locally. Save your changes before closing.
 The Windows command-line compiler is beside the app. In PowerShell, run
 .\cradle.exe test .\Welcome\Hello.cradle
 
+From the extracted folder, open a project from PowerShell with
+.\Impulse.exe .\Welcome or open .\Impulse.exe .\Welcome\Hello.cradle.
+
 This build includes Java, Kotlin and Gradle editing and command previews.
 Native JVM execution, terminal sessions, Git and Relay integration are
 available in the Mac edition. Use your terminal for these tools on Windows.
