@@ -3,12 +3,11 @@
 // Cache by project path so tab focus and virtual list redraws stay inexpensive.
 const fileGlyphs=new Map()
 function fileGlyph(path){
-  const name=path.toLowerCase()
-  let value=fileGlyphs.get(name)
+  let value=fileGlyphs.get(path)
   if(value)return value
-  value='lang-'+cr('projects.fileIcon',name)
+  value='lang-'+cr('projects.fileIcon',path)
   if(fileGlyphs.size>=1024)fileGlyphs.clear()
-  fileGlyphs.set(name,value)
+  fileGlyphs.set(path,value)
   return value
 }
 

@@ -17,13 +17,49 @@ try{
   const active=()=>loc('html').getAttribute('data-theme')
   const ready=()=>page.waitForFunction(()=>window.cradleWorkbench?.ready)
   const checkColor=()=>loc('.ipPreview .tok-kw').first().evaluate(n=>getComputedStyle(n).color)
+  // The real selected row blends each theme's accent and panel colors.
+  // Resolve its final sRGB color after the selection transition finishes.
+  async function checkFileMarks(theme){
+    for(const area of ['.treeEntry.selected','.tab.active','.crumbPart']){
+      const mark=loc(area+' .fileMark').first()
+      assert.equal(await mark.getAttribute('data-file-icon'),'cradle',area)
+      assert.equal(await mark.getAttribute('aria-hidden'),'true')
+      assert.ok((await mark.boundingBox()).width>=14)
+    }
+    const ratios=await loc('.treeEntry.selected .fileMark').first().evaluate(async mark=>{
+      const row=mark.closest('.treeEntry')
+      await Promise.allSettled(row.getAnimations().map(a=>a.finished))
+      const ctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true})
+      function luminance(color){
+        ctx.fillStyle=color
+        ctx.fillRect(0,0,1,1)
+        const rgb=ctx.getImageData(0,0,1,1).data.slice(0,3)
+        return rgb.reduce((sum,v,i)=>{
+          const c=v/255
+          return sum+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4)
+        },0)
+      }
+      const bg=luminance(getComputedStyle(row).backgroundColor)
+      const balls=Array.from(mark.querySelectorAll('circle:nth-of-type(odd)'),orb=>getComputedStyle(orb).fill)
+      const frame=getComputedStyle(mark.querySelector('path')).stroke
+      return [frame,...new Set(balls)].map(color=>{
+        const fg=luminance(color)
+        return (Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05)
+      })
+    })
+    assert.equal(ratios.length,5,theme+' should have four distinct relay colors and a frame')
+    assert.ok(Math.min(...ratios)>=3,theme+' Cradle file contrast '+ratios.join(', '))
+  }
   await page.goto(pathToFileURL(resolve(process.env.CRADLE_IDE||join(dirname(binary),'IDE.html'))).href)
   await ready()
+  assert.equal(await loc('.treeEntry .i-lang-cradle-test > g').count(),1)
+  assert.equal(await loc('.treeEntry [data-file-icon="manifest"]').count(),1)
   await open('settings')
   assert.equal(await loc('.ipSwatch').count(),8)
   for(const name of ['Light','Bloom','Orbit','Dune','Contrast','Fjord','Ember','Carbon']){
     await button(name).click()
     assert.equal(await active(),name.toLowerCase())
+    await checkFileMarks(name)
     assert.equal(await loc('.ipSwatch[aria-pressed=true]').innerText(),name)
     assert.equal(await loc('html').getAttribute('data-mode'),['Dune','Bloom','Light'].includes(name)?'light':'dark')
   }
@@ -80,5 +116,5 @@ try{
     }
   }
   assert.deepEqual(errors,[])
-  console.log('IDE themes • 8 palettes, day and night, custom syntax, contrast checks, persistence, JSON round trip and responsive layout passed')
+  console.log('IDE themes • 8 palettes, Cradle file icons and contrast, day and night, custom syntax, contrast checks, persistence, JSON round trip and responsive layout passed')
 }finally{await browser.close()}

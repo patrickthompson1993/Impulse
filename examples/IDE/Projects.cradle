@@ -56,11 +56,17 @@ const glyph = (path: text) -> text -> {
 }
 
 const fileIcon = (path: text) -> text -> {
-    let name = path.lower().split("/").last("")
+    let file = path.split("/").last("")
+    let name = file.lower()
     let full = "/" + path.lower()
-    let suite = full.includes("/test/") || full.includes("/tests/") ||
-        name.endsWith("test.java") || name.endsWith("test.kt") || name.includes(".test.") ||
-        name.includes(".spec.") || name.endsWith("tests.cradle") || name.endsWith("test.cradle")
+    // Preserve the word boundary in RelayTest. Latest and Contest are ordinary files.
+    let stem = file.split(".").first("")
+    let suffix = (stem.endsWith("Test") || stem.endsWith("Tests")) &&
+        (name.endsWith(".cradle") || name.endsWith(".kt") || name.endsWith(".java"))
+    let suite = full.includes("/test/") || full.includes("/tests/") || suffix ||
+        name.includes(".test.") || name.includes(".spec.") || name.includes("_test.") ||
+        name.includes("_spec.") || name.startsWith("test_") || name.startsWith("test.") ||
+        name.startsWith("tests.")
     return glyph(name) + if suite { "-test" } else { "" }
 }
 
@@ -99,7 +105,7 @@ const branchBlock = (unsaved: number, clean: bool, busy: bool) -> text -> {
     else { "" }
 }
 
-export { changes, pathAllowed, kind, review, newSource, branchBlock }
+export { changes, pathAllowed, kind, fileIcon, review, newSource, branchBlock }
 
 test "branch changes protect pending work" {
     branchBlock(0, true, false) == "" && branchBlock(1, true, false) != "" &&
@@ -111,6 +117,10 @@ test "case and fallback" { glyph("docs/API.MD") == "markdown" && glyph("vendor/f
 test "do not confuse Java and JavaScript" { kind("Main.java") == "Java" && kind("Main.mjs") == "JavaScript" }
 test "tests keep their language" { fileIcon("relay/MomentumTest.java") == "java-test" && fileIcon("Home.spec.ts") == "typescript-test" &&
     fileIcon("tests/Collision.cradle") == "cradle-test" }
+test "test badge respects word boundaries" {
+    fileIcon("Latest.cradle") == "cradle" && fileIcon("Contest.java") == "java" &&
+    fileIcon("RelayTest.cradle") == "cradle-test" && fileIcon("relay_test.cradle") == "cradle-test"
+}
 test "changes are stable" {
     let files = [File { path: "b", changed: true }, File { path: "a", changed: false }]
     changes(files) == ["b"]

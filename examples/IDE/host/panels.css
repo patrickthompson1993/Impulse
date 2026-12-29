@@ -11,7 +11,7 @@
 .treeEntry :is(.i-down,.i-right,.treeSpace){width:12px;flex:none;height:12px;color:var(--muted)}
 .treeEntry .i-book{color:var(--muted)}
 svg.ico.fileMark{width:18px;height:18px;stroke:none;--suspension:#abdfff;--relayA:#30f9c8;--relayB:#24dfff;--relayC:#789dff;--relayD:#ffac50}
-:root[data-mode=light] svg.ico.fileMark{--suspension:#164980;--relayA:#00a48d;--relayB:#008ac7;--relayC:#4c48e9;--relayD:#e26304}
+:root[data-mode=light] svg.ico.fileMark{--suspension:#164980;--relayA:#008274;--relayB:#0076bf;--relayC:#4c48e9;--relayD:#c74900}
 :root[data-mode=dark] .fileMark image{filter:saturate(1.23) brightness(1.15)}
 :root[data-mode=light] .fileMark image{filter:saturate(1.14) brightness(.87)}
 .tabLabel .fileMark,.treeEntry .fileMark{margin-right:1px}

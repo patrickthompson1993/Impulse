@@ -50,6 +50,8 @@ For more on declarations, classes and control flow, see [Cradle syntax](SYNTAX.m
 
 Use **View → Color themes** or **Mod+Alt+T** to switch palettes. Carbon, Orbit, Ember, Fjord and Contrast use dark backgrounds. Light, Dune and Bloom use light backgrounds. Turn on **Follow system appearance** to pick a separate palette for each mode.
 
+The project tree, tabs, breadcrumbs and file search use the same icons offline. A swinging amber ball marks a Cradle file. A small play badge marks a test, including `tests/Collision.cradle` and `RelayTest.cradle`. The badge describes the file's name or location. Open **Tests** for the actual results.
+
 Select **Edit colors → Duplicate** to make your own copy. Give it a name, then change a color with the picker or type a six-digit hex value. Look at an active selection, a breakpoint and a diagnostic when tuning contrast. **Export** saves the colors in a `.impulse.json` file. **Import** validates the palette before adding a copy. Themes live in editor preferences, outside your project.
 
 ## Java, Kotlin and Gradle
