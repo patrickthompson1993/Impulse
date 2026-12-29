@@ -1,0 +1,19 @@
+// A stream of pixels. Input coordinates begin at 0.
+const pixel = (x: number, y: number, size: number) -> bool -> {
+    let step = 2 ÷ size
+    let real = x × step - 1.5
+    let imag = y × step - 1
+    state a = 0
+    state b = 0
+    repeat 50 while a × a + b × b ≤ 4 {
+        next a = a × a - b × b + real
+        next b = 2 × a × b + imag
+    }
+    a × a + b × b ≤ 4
+}
+
+export { pixel }
+realtime { pixel }
+
+test "origin remains bounded" { pixel(3000, 2000, 4000) }
+test "corner escapes" { !pixel(0, 0, 4000) }

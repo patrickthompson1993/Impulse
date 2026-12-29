@@ -33,7 +33,33 @@ const priority = (kind: text, distance: number, current: bool) -> number -> {
     return if distance >= 0 { 300 - distance } else { base + if current { 10 } else { 0 } }
 }
 
-export { scope, move, include, priority }
+// Failing tests rise to the top. A direct connection stays ahead of a
+// transitive one when both have the same status.
+record Link { name: text, path: text, depth: number, failed: bool }
+const related = (items: Link[], query: text) -> text[] -> {
+    let needle = query.trim().lower()
+    return items.filter(item -> (item.name + " " + item.path).lower().includes(needle))
+        .sortBy(item -> if item.failed { -1 } else { item.depth })
+        .map(item -> item.name)
+}
+
+record Region { first: number, last: number }
+const expand = (choices: Region[], start: number, end: number) -> Region ->
+    choices.filter(r -> r.first <= start && r.last >= end && r.last - r.first > end - start)
+        .sortBy(r -> r.last - r.first).first(Region { first: start, last: end })
+
+test "selection grows to the smallest enclosing region" {
+    let scopes = [Region { first: 1, last: 9 }, Region { first: 2, last: 3 }, Region { first: 2, last: 7 }]
+    return expand(scopes, 2, 3).last == 7 && expand(scopes, 2, 7).first == 1
+}
+export { scope, move, include, priority, related, expand }
+test "trace failures first and filter by connected file" {
+    let items = [
+        Link { name: "steel.transfer", path: "Steel.cradle", depth: 1, failed: false },
+        Link { name: "checks.test:rest", path: "Motion.cradle", depth: 2, failed: true }
+    ]
+    return related(items, "")[0] == "checks.test:rest" && related(items, "STEEL").length == 1
+}
 test "a file query can switch to commands without closing" { scope("quick", "> rename").kind == "actions" }
 test "symbol prefix" { scope("actions", "@app").kind == "symbol" }
 test "step from last match to first" { move(7, 1, 8).wrapped && move(7, 1, 8).index == 0 }

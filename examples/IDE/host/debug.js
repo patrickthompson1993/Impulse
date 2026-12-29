@@ -509,6 +509,20 @@ function createDebugger({host,ask,cr,navigate=()=>{},breakpoints=()=>[],toggleBr
       next=call('seek',depths,next,mode,stops)
     go(next,true)
   }
+  function runToCursor(path,line){
+    if(!points.length||busy)return false
+    resolveStops()
+    const key=listKey({path,line}),sites=new Map()
+    for(const p of points){
+      const site=[p.site,...p.extra.map(e=>e.site)].find(s=>listKey(s)===key)
+      if(site)sites.set(p.i,site)
+    }
+    const next=call('cursorStop',cursor,[...sites.keys()],stops)
+    if(next<0)return false
+    if(!stopSites.has(next))stopSites.set(next,sites.get(next))
+    go(next,true)
+    return true
+  }
   function resume(){
     if(!trace)return runInputs()
     step('continue')
@@ -1000,7 +1014,7 @@ function createDebugger({host,ask,cr,navigate=()=>{},breakpoints=()=>[],toggleBr
   // the timeline, source editor or another tool window has focus.
   refresh()
   return {
-    sync,start,step,resume,stop,destroy,refresh,
+    sync,start,step,runToCursor,resume,stop,destroy,refresh,
     get active(){return busy||!!trace},
     get current(){
       const p=points[cursor]

@@ -33,6 +33,19 @@ const seek = (depths: number[], cursor: number, mode: text, hits: number[]) -> n
     else { min(last, index + 1) }
 }
 
+// A temporary destination must not hide earlier enabled breakpoints.
+// A line outside this recorded path leaves the playhead untouched.
+const cursorStop = (cursor: number, destinations: number[], hits: number[]) -> number -> {
+    let target = destinations.filter(i -> i > cursor).sortBy(i -> i).first(-1)
+    return if target < 0 { -1 }
+    else { hits.filter(i -> i > cursor && i < target).sortBy(i -> i).first(target) }
+}
+
+test "Run to Cursor respects the next breakpoint and missing source lines" {
+    cursorStop(3, [3, 9], [2, 6, 11]) == 6 &&
+    cursorStop(6, [9, 11], [2, 6, 11]) == 9 && cursorStop(9, [2], [11]) == -1
+}
+
 // The host resolves paths using only recorded own properties. Comparisons
 // stay typed. A missing operand is never a match, even for inequality.
 record Atom { kind: text, numeric: number, literal: text }

@@ -27,6 +27,9 @@ const grow=()=>span('grow')
 const small=(...body)=>el('small','',...body)
 const code=(...body)=>el('code','',...body)
 const paths = {
+  list:'M4 5h.1M4 12h.1M4 19h.1M9 5h12M9 12h12M9 19h12',
+  compare:'M3 8h15l-4-4m7 12H6l4 4',
+  diff:'M5 2v20h14V8l-6-6ZM13 2v7h6M9 11h5m-2.5-2.5v5M9 17h5',
   logo:'M3 5h18M5 5v9m5-9v9m5-9v9m5-9-1 9M5 14a2 2 0 1 0 .01 0M10 14a2 2 0 1 0 .01 0M15 14a2 2 0 1 0 .01 0M20 14a2 2 0 1 0 .01 0',
   menu:'M3 6h18M3 12h18M3 18h18', more:'M5 12h.1M12 12h.1M19 12h.1',
   files:'M14 2H6v16h14V8l-6-6Zm0 1v6h5M2 7v15h13',
@@ -57,6 +60,8 @@ const paths = {
   link:'m9 15 6-6m-3-3 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-5 0m2-4a4 4 0 0 0-5 0l-4 4a4 4 0 0 0 6 6l2-2',
   bookmark:'M5 3h14v18l-7-5-7 5Z', edit:'M14 6 18 2l4 4-4 4ZM14 6 3 17l-1 5 5-1 11-11',
   download:'M12 2v13m-6-6 6 6 6-6M3 15v6h18v-6', save:'M3 3h14l4 4v14H3ZM7 3v6h9V3M7 21v-8h10v8',
+  pin:'M15 3l6 6-2.5 1.5-3.5 4 1 4-4-2-4.5-4.5L6 8l4 1 4-3.5L15 3ZM9.7 14.3 3 21',
+  splitDown:'M2 4h20v16H2Zm0 8h20', pencil:'m4 16 13-13 4 4-13 13-5 1zM14 6l4 4',
   split:'M2 4h20v16H2Zm10 0v16', sidebar:'M2 4h20v16H2ZM8 4v16', bottom:'M2 4h20v16H2ZM2 14h20',
   expand:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6', collapse:'M3 9h6V3m6 0v6h6m0 6h-6v6m-6 0v-6H3',
   copy:'M8 8h13v13H8ZM16 8V3H3v13h5', eye:'M2 12Q12-4 22 12 12 28 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0',

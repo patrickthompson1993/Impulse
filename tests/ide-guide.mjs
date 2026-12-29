@@ -1,0 +1,90 @@
+import {chromium} from 'playwright'
+import {pathToFileURL} from 'node:url'
+import {dirname,join,resolve} from 'node:path'
+import assert from 'node:assert/strict'
+import {binary} from './helpers.mjs'
+const browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
+try{
+  const p=await browser.newPage({offline:true,viewport:{width:1460,height:900},reducedMotion:'reduce'})
+  const errors=[]
+  p.on('pageerror',e=>errors.push(e.message))
+  p.setDefaultTimeout(6500)
+  const url=pathToFileURL(resolve(process.env.CRADLE_IDE||join(dirname(binary),'IDE.html'))).href
+  await p.goto(url)
+  await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+  const action=id=>p.evaluate(id=>window.cradleWorkbench.dispatch(id),id)
+  const key=k=>p.keyboard.press(k)
+  const mod=await p.evaluate(()=>/Mac|iPhone|iPad/.test(navigator.platform))?'Meta':'Control'
+  const ink=p.locator('.pane.focused .ink')
+  const move=(start,end=start)=>ink.evaluate((input,[start,end])=>{input.focus();input.setSelectionRange(start,end)},[start,end])
+  const range=()=>ink.evaluate(input=>[input.selectionStart,input.selectionEnd])
+  const open=async path=>{
+    await p.locator('.treeEntry[data-doc="'+path+'"]').click()
+    await p.locator('.pane.focused .tab.active[data-doc="'+path+'"]').waitFor()
+  }
+  const original=await ink.inputValue()
+  const chapter=p.locator('.ipTopic[aria-current="page"]')
+  const topic=id=>p.locator('.ipTopic[data-item="'+id+'"]').click()
+  const editor=p.locator('.ipTry')
+  const status=p.locator('.ipVerified').first()
+  const verify=async expected=>{
+    await key(mod+'+Enter')
+    await p.locator('.ipVerified[data-kind="'+expected+'"]').first().waitFor()
+    assert.equal(await ink.inputValue(),original,'guide must use its own compiler and editor')
+  }
+  await move(original.indexOf('const')+2)
+  await key('Shift+F1')
+  assert.equal(await chapter.getAttribute('data-item'),'your-first-function')
+  await topic('tests-and-diagnostics')
+  await p.locator('.ipEdit').click()
+  const correct=await editor.inputValue()
+  await verify('ok')
+  assert.equal(await status.innerText(),'3 passed')
+  const boundary=correct.replace('<=','<')
+  await editor.fill(boundary)
+  await verify('bad')
+  assert.match(await p.locator('.ipIssue').innerText(),/E_TEST.*withinLimit\(20\)/s)
+  await p.locator('.ipLocate').click()
+  const selection=()=>editor.evaluate(e=>e.value.slice(e.selectionStart,e.selectionEnd))
+  assert.equal(await selection(),'withinLimit(20)')
+  const wrong='// é → 🐝\n'+boundary.replace('ms < 20','ms')
+  await editor.fill(wrong)
+  await verify('bad')
+  assert.match(await p.locator('.ipIssue').innerText(),/E_RESULT/)
+  await p.locator('.ipLocate').click()
+  assert.equal(await selection(),'ms','compiler spans are UTF-8 bytes')
+  await topic('classes-and-interfaces')
+  await topic('tests-and-diagnostics')
+  assert.equal(await editor.inputValue(),wrong)
+  await p.locator('.ipReset').click()
+  assert.equal(await editor.inputValue(),correct)
+  assert.equal(await p.locator('.ipIssue').count(),0)
+  await editor.evaluate(e=>{
+    e.value='not valid'
+    e.dispatchEvent(new Event('input'))
+    e.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}))
+    e.value='// changed'
+    e.dispatchEvent(new Event('input'))
+  })
+  await p.locator('.ipSmall').click()
+  await p.locator('.ipVerified[data-kind]').first().waitFor()
+  await editor.fill(correct)
+  await verify('ok')
+  await key('Escape')
+  assert.equal(await ink.inputValue(),original)
+  await action('contextGuide')
+  await topic('your-first-function')
+  await p.locator('.ipEdit').click()
+  const copy=(await editor.inputValue()).replace('x * 2','x + x')
+  await editor.fill(copy)
+  await verify('ok')
+  await p.locator('.ipEdit').click()
+  assert.equal(await p.locator('.ipListing pre').innerText(),copy)
+  await p.locator('.ipOpen').click()
+  await p.waitForFunction(()=>document.querySelector('.ink')?.value.includes('x + x'))
+  assert.equal((await ink.inputValue()).trimEnd(),copy)
+  await action('test')
+  assert.match(await p.locator('#dockBody').innerText(),/2 of 2 passed/)
+  console.log('Guide • editable examples, separate compilation, byte-range diagnostics, reset and draft project passed')
+  assert.deepEqual(errors,[])
+}finally{await browser.close()}

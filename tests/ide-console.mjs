@@ -35,7 +35,7 @@ starter['Sample Two.cradle']=starter['Sample One.cradle']
 starter['Broken.cradle']='const main = () -> number -> missing(0)'
 starter['BadTest.cradle']='const main = () -> number -> 1\ntest "expected two" { main() == 2 }'
 const worker=read('host/bridge.js')+'\n'+read('host/worker.js')
-const modules=['bridge','dom','runtime','buffer','completion','editor','documents','values','runner','console','jvm-index']
+const modules=['bridge','dom','runtime','navigation','buffer','completion','editor','documents','values','runner','console','jvm-index']
 const browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
 try{
   const page=await browser.newPage({offline:true,viewport:{width:900,height:202},acceptDownloads:true})
@@ -66,6 +66,10 @@ try{
     compiler=new Compiler(mod)
     await compiler.ready
     program=makeRuntime(mod)
+    const hot=program.ask({method:'compile',files:{'':policies.kernel}})
+    if(!hot.report?.ok)throw Error(JSON.stringify(hot.error||hot.report))
+    kernel=new WebAssembly.Instance(new WebAssembly.Module(program.binary()),{math:Math}).exports
+    delete policies.kernel
     const checked=program.ask({method:'compile',files:policies})
     if(!checked.report?.ok)throw Error(JSON.stringify(checked.error||checked.report))
     // Stub only views outside the console. The parser, path resolution, run
@@ -87,7 +91,7 @@ try{
     }
     await openDoc('app/Motion.cradle')
     showPanel('bottom','terminal')
-  },{bytes:readFileSync(runtime).toString('base64'),policies:{language:read('Language.cradle'),workbench:read('Workbench.cradle')},starter}).catch(fail)
+  },{bytes:readFileSync(runtime).toString('base64'),policies:{kernel:read('Kernel.cradle'),language:read('Language.cradle'),workbench:read('Workbench.cradle')},starter}).catch(fail)
 
   const input=page.locator('.ccLine input')
   const last=()=>page.locator('.ccEntry pre').last().innerText()

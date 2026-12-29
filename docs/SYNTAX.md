@@ -1,12 +1,12 @@
 # Cradle syntax
 
-Start with [your first function](#your-first-function). Then jump to [types](#types-and-completion), [conditions](#values-and-conditions), [loops](#bounded-loops), [text](#text-and-tags), [records and lists](#records-and-lists), [Latch](#shared-state-with-a-latch), [classes](#classes-and-interfaces), [connections](#connections), [async and batch](#async-and-batch), [REPL](#repl-and-program-as-data), [MCP](#agent-tools), [timing](#timing-and-simulations) or [live docs](#live-docs).
+Start with [your first function](#your-first-function). Then jump to [types](#types-and-completion), [conditions](#values-and-conditions), [loops](#bounded-loops), [text](#text-and-tags), [records and lists](#records-and-lists), [Latch](#shared-state-with-a-latch), [classes](#classes-and-interfaces), [tests and diagnostics](#tests-and-diagnostics), [connections](#connections), [async and batch](#async-and-batch), [REPL](#repl-and-program-as-data), [MCP](#agent-tools), [timing](#timing-and-simulations), [live docs](#live-docs) or [the web runtime](#web-handlers).
 
 Open **View → Cradle language guide** in Impulse to edit the examples offline. Terminal commands assume `cradle` is on your PATH. On Apple silicon run `export PATH="$PWD/compiler/darwin-arm64:$PATH"` in your terminal at the repository root. On Windows use the `cradle.exe` beside Impulse or under `compiler/windows-x64/` or `compiler/windows-arm64/` for your processor.
 
 ## Your first function
 
-Save this as `Double.cradle`.
+Save this as `Double.cradle`. In Impulse, place the cursor on a keyword and press **Shift+F1** to jump to its chapter. Choose **Edit** on a Cradle example and press **⌘Enter** on Mac or **Ctrl+Enter** on Windows to test a change. Your draft stays in the guide until you close it. Choose **Open example** to keep working in a separate project.
 
 ```cradle
 const double = (x: number) -> number -> x * 2
@@ -38,6 +38,8 @@ To build a module, choose a fresh output filename.
 ```sh
 cradle build Double.cradle --emit wasm -o Double.wasm
 ```
+
+For a native executable, run `cradle build Double.cradle --cc gcc -o double` and then `./double`. See [building with GCC](GCC.md) for C, C++ and mixed builds.
 
 ## Types and completion
 
@@ -318,6 +320,29 @@ cradle run examples/Objects.cradle healthy 15 false
 cradle run examples/Objects.cradle difference 15
 ```
 
+## Tests and diagnostics
+
+A test has a name and a boolean result. Include an input on either side of a decision and one exactly on the boundary.
+
+Save this example as `Limit.cradle`.
+
+```cradle
+const withinLimit = (ms: number) -> bool -> ms <= 20
+export { withinLimit }
+
+test "below" { withinLimit(19) }
+test "at the limit" { withinLimit(20) }
+test "above" { withinLimit(21) == false }
+```
+
+Run `cradle test Limit.cradle` or choose **Test**. The three checks pass.
+
+1. Change `<=` to `<`. Only “at the limit” fails. The compiler reports `E_TEST` because the program ran and the test returned `false`.
+2. Change the entire expression `ms < 20` to `ms`. The compiler reports `E_RESULT` before running the tests. The function promises a `bool` but returns a `number`. You may see the internal name `f64` for `number`.
+3. In the guide, select the error code to jump to the reported expression. Restore `ms <= 20` and test again. **Reset** also restores the original example.
+
+The editor and AI tools can use the same diagnostic fields. `code` identifies the problem, `message` explains it and `hint` suggests the next step. `line` and `column` start at 1. When a `span` is present it uses byte offsets into the UTF-8 source, starting at zero and excluding the end. Convert these offsets before selecting text in an editor that counts UTF-16 units.
+
 ## Connections
 
 The [workspace manifest](../examples/connected/cradle.json) maps project names to files. The example follows a single input through three calculations.
@@ -439,3 +464,21 @@ cradle docs Double.cradle --watch
 The CLI prints the destination. `--watch` runs until Ctrl + C. `--check` reports stale output without regenerating it. `--shared` accepts an additional output folder.
 
 The generated Markdown and JSON distinguish declared links from observed calls. MCP clients can query `cradle_docs`. A paragraph proposed with `cradle_explain` is an unverified draft pending human review.
+
+## Web handlers
+
+A web module starts with `web` and a name. A handler takes a `Request` and returns a `Response`. The following endpoint echoes a JSON body. Read the last two lines from the inside out. `jsonBody` decodes the request, `echo` returns the response, and `jsonResponse` encodes it. `post` registers the handler at `/echo`.
+
+```web
+web "Relay echo"
+use http headers tracing actuator
+
+const echo = (req: Request) -> Response -> {
+    return { status: 200, body: req.body }
+}
+
+let app = jsonResponse(jsonBody(echo))
+post("/echo", app)
+```
+
+For example, send `{"speed":-2}` to `POST /echo` with a JSON content type. Expect status `200` and the same JSON object. Running these routes requires the separate native web runtime. Impulse's offline compiler checks standalone language examples.

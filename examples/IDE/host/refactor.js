@@ -230,7 +230,7 @@ function createRefactor(cr, aliases = {}) {
       })
       if(!symbol)continue
       h.symbol=symbol
-      if(left)params(project,left,h.body,h.end,1,'function:'+h.start)
+      if(left){h.params=left;params(project,left,h.body,h.end,1,'function:'+h.start)}
     }
   }
 
@@ -494,6 +494,10 @@ function createRefactor(cr, aliases = {}) {
     checkName(name,item.name,item.file.byName.get(name)?.some(s=>s.scope===item.scope)??false)
     const edits=call('replaceSites',[patch(item.token),...item.uses.map(patch)],name)
     const updated=index(apply(files,edits))
+    verifyBindings(project,updated)
+    return edits
+  }
+  function verifyBindings(project,updated){
     required(!updated.issue,updated.issue)
     // Rebuild instead of checking spelling alone. Declaration IDs are allocated
     // in lexical order and remain stable through renames and shorthand expansion.
@@ -501,7 +505,94 @@ function createRefactor(cr, aliases = {}) {
       updated.references.length===project.references.length&&project.references.every((t,i)=>
         bound(t)?.id===bound(updated.references[i])?.id),
       'This rename would capture a different binding or hide a use. Choose a more specific name.')
-    return edits
+  }
+
+  // Delimiters and whitespace stay put. A comment can belong to either
+  // neighbour, so moving it speculatively would be unsafe.
+  function argumentsOf(left){
+    const file=left.file,ts=file.tokens,parts=[]
+    required(left.text==='('&&left.pair>left.i,'Finish the argument list in '+file.path+'.')
+    let first=left.i+1
+    for(let j=first;j<=left.pair;j=skip(ts[j])){
+      if(j!==left.pair&&ts[j].text!==',')continue
+      if(first<j)parts.push({first:ts[first],last:ts[j-1]})
+      else required(j===left.pair,'Complete the argument before the comma in '+file.path+'.')
+      first=j+1
+    }
+    return parts
+  }
+  function functionParameters(item){
+    required(item.kind==='function'&&item.head?.params,'Place the cursor on a named Cradle function or a direct call.')
+    const args=argumentsOf(item.head.params)
+    required(args.length,'This function has no parameters to rename or reorder.')
+    return args.map(({first})=>{
+      required(first.binding?.kind==='parameter','Only simple named parameters are supported.')
+      return first.binding
+    })
+  }
+  function signature(files,path,start){
+    try{
+      const project=index(files)
+      required(!project.issue,project.issue)
+      const item=lookup(project,path,start)
+      const parameters=functionParameters(item).map(({name,type},index)=>({name,type,index}))
+      const uses=item.uses.filter(t=>!t.metadata)
+      return {ok:true,name:item.name,parameters,linked:item.linked,path:item.file.path,uses:uses.length,
+        files:new Set([item.file.path,...uses.map(t=>t.file.path)]).size}
+    }catch(error){return {ok:false,message:error.message}}
+  }
+  function changeSignature(project,files,item,order){
+    const params=functionParameters(item)
+    required(Array.isArray(order)&&order.length===params.length&&
+      order.every(p=>Number.isSafeInteger(p?.index)&&params[p.index]&&typeof p.name==='string')&&
+      new Set(order.map(p=>p.index)).size===params.length,'Include each original parameter once.')
+    required(new Set(order.map(p=>p.name)).size===order.length,'Give each parameter a unique name.')
+    const renames=[]
+    for(const {index:i,name} of order){
+      const param=params[i]
+      if(param.name===name)continue
+      checkName(name,param.name,false)
+      renames.push(...call('replaceSites',[patch(param.token),...param.uses.map(patch)],name))
+    }
+    const renamed=apply(files,renames)
+    const updated=index(renamed)
+    verifyBindings(project,updated)
+    if(!order.some((p,i)=>p.index!==i))return renames
+    const target=updated.symbols[item.id], permutations=[]
+    function reorder(left,declaration=false){
+      const ts=left.file.tokens,parts=argumentsOf(left)
+      const where=left.file.path+':'+(left.row+1)
+      required(parts.length===params.length,'Check the argument count at '+where+'.')
+      required(!hasComment(left.file,left.start,ts[left.pair].end),'Move the comment outside the argument list at '+where+' before reordering.')
+      const values=parts.map(({first,last})=>{
+        if(!declaration){
+          for(let j=first.i;j<=last.i;j++){
+            const t=ts[j],prev=ts[j-1]
+            const safe=t.kind==='number'||t.kind==='text'||word(t)&&!['new','join','async','await','mut','return','if','match'].includes(t.text)||
+              ['+','-','*','/','%','>','<','>=','<=','==','!=','&&','||','!',')'].includes(t.text)||
+              t.text==='('&&!word(prev)&&![')',']','}'].includes(prev.text)
+            required(safe,'Extract the expression at '+where+' into a local value first. Reordering could change evaluation order.')
+          }
+        }
+        return left.file.source.slice(first.start,last.end)
+      })
+      const result=call('rearrange',values,order.map(p=>p.index))
+      parts.forEach(({first,last},i)=>{
+        if(result[i]!==values[i])permutations.push({path:left.file.path,start:first.start,end:last.end,text:result[i]})
+      })
+    }
+    reorder(target.head.params,true)
+    for(const t of target.uses){
+      if(t.metadata)continue
+      const left=t.file.tokens[t.i+1]
+      required(left?.text==='(','The function is used as a value at '+t.file.path+':'+(t.row+1)+'. Update that use before reordering.')
+      reorder(left)
+    }
+    // The two transforms used different snapshots. Publish one atomic patch per
+    // affected file against the original, never offsets from the interim index.
+    const output=apply(renamed,permutations)
+    return Object.keys(files).filter(path=>output[path]!==files[path]).map(path=>({
+      path,start:0,end:files[path].length,text:output[path]}))
   }
 
   const precedence=new Map([['||',1],['&&',2],['==',3],['!=',3],['>',4],['>=',4],['<',4],['<=',4],
@@ -786,6 +877,7 @@ function createRefactor(cr, aliases = {}) {
       else{
         required(!project.issue,project.issue)
         if(kind==='rename')edits=rename(project,files,lookup(project,path,start),name)
+        else if(kind==='changeSignature')edits=changeSignature(project,files,lookup(project,path,start),request.parameters)
         else if(kind==='inlineConstant')edits=inline(lookup(project,path,start))
         else if(kind==='extractVariable'||kind==='extractFunction')edits=extract(file,request)
         else fail('Choose rename, extract variable, extract function, inline constant or format.')
@@ -800,5 +892,5 @@ function createRefactor(cr, aliases = {}) {
     }
   }
 
-  return {analyze,plan}
+  return {analyze,signature,plan}
 }

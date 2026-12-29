@@ -289,6 +289,7 @@ const impulsePreferences=(()=>{
     ...chapters
   ]
   const hotkeys={
+    'tests-and-diagnostics':['test','debug','quickFix'],
     'types-and-completion':['complete','quickFix','check'],
     'shared-state-with-a-latch':['eval','repl'],
     'records-and-lists':['run','debug'],
@@ -353,6 +354,8 @@ const impulsePreferences=(()=>{
     const menu=box('ipTopics'),article=el('article','ipArticle selectable')
     const sidebar=box('ipGuideSide',box('ipGuideSearch',icon('search'),search),menu)
     const body=box('ipGuide',sidebar,article)
+    // Drafts live only for this dialog. Never add edits to project/recent history.
+    const drafts=new Map()
     let currentTopic,example='Pendulum',firstAction,sculpture
     const prev=button('Previous',()=>move(-1),'textBtn','back')
     const next=button('Next',()=>move(1),'textBtn','forward')
@@ -383,40 +386,146 @@ const impulsePreferences=(()=>{
       parent.append(text.slice(start))
       return parent
     }
-    function testSnippet(source,status,control){
-      return async()=>{
-        control.disabled=true;status.textContent='Checking…';status.dataset.kind=''
-        try{
-          // A preview owns a separate compiler instance. The opened project,
-          // current run target and REPL state stay untouched.
-          const result=await ask({method:'preview',files:{'':source}})
-          const report=result.report
-          status.textContent=!result.ok?(result.error?.message||'Check failed'):
-            report.failed?report.failed+' failed':report.passed?report.passed+' passed':'Checked'
-          status.dataset.kind=result.ok&&report.ok?'ok':'bad'
-        }catch(error){
-          status.textContent=errorText(error)
-          status.dataset.kind='bad'
-        }finally{
-          control.disabled=false
-          if(document.activeElement===document.body&&control.isConnected&&dialog.open)control.focus({preventScroll:true})
-        }
-      }
-    }
     function codeExample(type,source,file){
       const isCode=type==='cradle'
       const status=span('ipVerified')
       status.setAttribute('role','status')
-      const tools=box('ipCodeTools',span('ipFilename',isCode?file:type==='sh'?'System terminal':'REPL'),grow(),status)
-      if(isCode){
-        const verify=button('Test',null,'ipSmall','test')
-        bind(verify,testSnippet(source,status,verify))
-        const open=button('Open example',()=>startExample(file.slice(0,-7),{[file]:source+'\n'},file),'ipOpen','folderOpen')
-        if(!firstAction)firstAction=open
-        tools.append(verify,open)
+      const tools=box('ipCodeTools',span('ipFilename',isCode?file:type==='web'?'app.cradle · Native web runtime':type==='sh'?'System terminal':'REPL'),grow(),status)
+      const key=currentTopic.id+'/'+file+'/'+source
+      let value=drafts.get(key)??source
+      const copy=ib('Copy code','copy',()=>copyText(value))
+      if(!isCode){
+        tools.append(copy)
+        return box('ipExample',tools,type==='web'?highlighted(source):el('pre','ipPlain',source))
       }
-      tools.append(ib('Copy code','copy',()=>copyText(source)))
-      return box('ipExample',tools,isCode?highlighted(source):el('pre','ipPlain',source))
+      const view=box('ipListing')
+      const feedback=box('ipIssues')
+      const editor=el('textarea','ipTry')
+      editor.setAttribute('aria-label','Edit '+file)
+      editor.spellcheck=false
+      editor.autocapitalize='off'
+      editor.autocomplete='off'
+      editor.setAttribute('autocorrect','off')
+      editor.wrap='off'
+      editor.value=value
+      const area=box('ipScratch',editor)
+      const hint=box('ipHint',span('', 'Draft kept until you close the guide.'),grow(),span('',keys('Mod Enter')+' Test'))
+      const edit=button('Edit',()=>toggle(area.hidden),'ipEdit')
+      const reset=button('Reset',()=>{
+        editor.value=source
+        changed()
+        toggle(true)
+      },'ipReset')
+      reset.title='Restore the original example'
+      const verify=button('Test',check,'ipSmall','test')
+      const open=button('Open example',()=>startExample(file.slice(0,-7),{[file]:value.endsWith('\n')?value:value+'\n'},file),'ipOpen','folderOpen')
+      if(!firstAction)firstAction=open
+      tools.append(edit,reset,verify,open,copy)
+      const wrapper=box('ipExample',tools,view,area,hint,feedback)
+      let revision=0,frame=0
+      function sync(){
+        const preview=area.querySelector('pre')
+        if(preview){preview.scrollLeft=editor.scrollLeft;preview.scrollTop=editor.scrollTop}
+      }
+      function paint(){
+        frame=0
+        // Avoid tokenising large pasted files on the input path.
+        const colored=value.length<=16384
+        area.classList.toggle('colored',colored)
+        area.querySelector('pre')?.remove()
+        if(colored){
+          const preview=highlighted(value+'\n')
+          preview.setAttribute('aria-hidden','true')
+          area.prepend(preview)
+          sync()
+        }
+      }
+      function toggle(writing,focus=true){
+        area.hidden=hint.hidden=!writing
+        view.hidden=writing
+        edit.textContent=writing?'Read':'Edit'
+        edit.setAttribute('aria-pressed',String(writing))
+        if(writing){
+          editor.rows=Math.max(4,Math.min(14,value.split('\n').length+1))
+          paint()
+          if(focus)editor.focus({preventScroll:true})
+        }else{
+          view.replaceChildren(value.length<=16384?highlighted(value):el('pre','ipPlain',value))
+          if(focus)edit.focus({preventScroll:true})
+        }
+      }
+      function changed(){
+        value=editor.value
+        if(value===source)drafts.delete(key)
+        else drafts.set(key,value)
+        revision++
+        verify.disabled=false
+        reset.hidden=value===source
+        status.textContent=value===source?'':'Edited'
+        status.dataset.kind=''
+        feedback.replaceChildren()
+        if(!frame)frame=requestAnimationFrame(paint)
+      }
+      function explain(diagnostic){
+        const d=diagnostic||{}
+        const line=d.line?' · '+d.line+':'+d.column:''
+        const show=button((d.code||'Check')+line,()=>{
+          toggle(true)
+          const r=charRange(value,d.span)
+          editor.setSelectionRange(r.start,r.end)
+          const height=parseFloat(getComputedStyle(editor).lineHeight)
+          editor.scrollTop=Math.max(0,((d.line||1)-1)*height-editor.clientHeight/3)
+          editor.scrollIntoView({block:'nearest'})
+          sync()
+        },'ipLocate')
+        show.disabled=!d.span
+        const issue=box('ipIssue',show,span('',d.message||'Check failed'))
+        if(d.hint)issue.append(span('ipAdvice',d.hint))
+        feedback.append(issue)
+      }
+      async function check(){
+        if(verify.disabled)return
+        const version=++revision
+        verify.disabled=true
+        status.textContent='Checking…'
+        status.dataset.kind=''
+        feedback.replaceChildren()
+        try{
+          const result=await ask({method:'preview',files:{'':value}})
+          if(revision!==version||!wrapper.isConnected)return
+          const report=result.report
+          status.textContent=!result.ok?'Check failed':
+            report.failed?report.failed+' failed':report.passed?report.passed+' passed':'Checked'
+          status.dataset.kind=result.ok&&report.ok?'ok':'bad'
+          if(!result.ok)explain(result.error)
+          else for(const t of report.tests.filter(t=>!t.passed).slice(0,8))explain(t.diagnostic||{message:t.reason})
+        }catch(error){
+          if(revision!==version)return
+          status.textContent='Check failed'
+          status.dataset.kind='bad'
+          explain({message:errorText(error)})
+        }finally{
+          if(revision===version){
+            verify.disabled=false
+            if(document.activeElement===document.body&&verify.isConnected&&dialog.open)verify.focus({preventScroll:true})
+          }
+        }
+      }
+      editor.onfocus=()=>{keysNote.textContent=keys('Mod Enter')+' Test example'}
+      editor.onblur=()=>{keysNote.textContent=guideKeys()}
+      editor.oninput=changed
+      editor.onscroll=sync
+      editor.onkeydown=e=>{
+        if(!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){
+          e.preventDefault()
+          e.stopPropagation()
+          check()
+        }
+      }
+      reset.hidden=value===source
+      status.textContent=reset.hidden?'':'Edited'
+      toggle(false,false)
+      return wrapper
     }
     function renderMarkdown(topic){
       const lines=topic.text.split('\n')
@@ -555,7 +664,10 @@ const impulsePreferences=(()=>{
       prev.title=topics[index-1]?.title||''
       next.title=topics[index+1]?.title||''
       counter.textContent=(index+1)+' / '+topics.length
-      keysNote.textContent='/ Search · ← → Topics'+(firstAction?' · '+keys('Mod Enter')+' Open project':'')
+      keysNote.textContent=guideKeys()
+    }
+    function guideKeys(){
+      return '/ Search · ← → Topics'+(firstAction?' · '+keys('Mod Enter')+' Open project':'')
     }
     function move(dir){
       const index=topics.indexOf(currentTopic)+dir
@@ -580,7 +692,7 @@ const impulsePreferences=(()=>{
       ;(options[pos]||search).focus()
     }
     function navigateGuide(e){
-      if(e.isComposing||e.defaultPrevented)return
+      if(e.isComposing||e.defaultPrevented||e.target.matches('textarea'))return
       if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&firstAction){e.preventDefault();firstAction.click();return}
       if(e.target.matches('input,select,textarea')||e.metaKey||e.ctrlKey||e.altKey)return
       if(e.key==='/'){e.preventDefault();search.focus();search.select()}
@@ -606,5 +718,13 @@ const impulsePreferences=(()=>{
 })()
 function settings(){impulsePreferences.preferences()}
 function shortcutSettings(){impulsePreferences.preferences('shortcuts')}
-function guide(){impulsePreferences.guideView(impulsePreferences.first)}
+function guide(topic=''){impulsePreferences.guideView(topic||impulsePreferences.first)}
+function guideAtCaret(){
+  const doc=current()
+  if(!doc||!isSource(doc.path))return guide()
+  const pos=S.active.range().start
+  const word=getWord(doc.source,pos).word
+  const first=doc.line(doc.row(pos)).trim().split(/\W/,1)[0]
+  guide(cr('language.topic',word)||cr('language.topic',first))
+}
 function help(){impulsePreferences.guideView('home')}

@@ -15,6 +15,18 @@ function scrollAssist({ink}){
   if(assistView?.ink===ink && assistView.top===ink.scrollTop && assistView.left===ink.scrollLeft)return
   clearAssist()
 }
+function wantsCompletion(pane,inserted,at){
+  if(pane.fields.length||pane.composing||!S.prefs.complete||!hasLanguage(pane.doc.path)||!/[\w.,(]$/.test(inserted))return false
+  // Cradle ignores prefixes that start with a digit or exceed 96 bytes.
+  // Keep suggestions for names such as gain2, and never scan a whole line.
+  if(isSource(pane.doc.path)&&/\d$/.test(inserted)){
+    const source=pane.doc.source
+    let start=at
+    while(start>0&&at-start<=96&&kernel.identifier(source.charCodeAt(start-1)))start--
+    if(at-start>96||kernel.digit(source.charCodeAt(start)))return false
+  }
+  return true
+}
 function scheduleComplete(pane,character){
   if(!/[\w.,(]$/.test(character))return
   anchorAssist(pane)
@@ -59,9 +71,10 @@ async function offer(pane=S.active,mode='explicit') {
   }
   const range=where?charRange(source,where):getWord(source,start)
   const list=[...(answer.items||[])]
-  const candidates=(isJvm(doc.path)?[]:templates).filter(t=>t.label.startsWith(prefix)&&!source.slice(0,range.start).split('\n').at(-1).trim())
+  const candidates=source.slice(doc.starts[doc.row(range.start)],range.start).trim()?[]:
+    templateCatalog(templateLang(doc.path)).filter(t=>t.label.startsWith(prefix)&&!t.body.includes('$SELECTION'))
   for(const tpl of candidates){
-    const entry={label:tpl.label,insert:tpl.body,kind:'snippet',detail:tpl.detail,documentation:tpl.body}
+    const entry={label:tpl.label,insert:compileTemplate(tpl.body).text,kind:'snippet',detail:tpl.detail,documentation:'Live template · Tab to edit fields',template:tpl}
     if(prefix===tpl.label)list.unshift(entry);else list.push(entry)
   }
   if(mode==='auto'&&list.length===1&&list[0].insert===prefix)return
@@ -104,6 +117,7 @@ function acceptSuggestion(index){
   const {doc,range,pane,rev}=model,item=model.list[index??model.index]
   clearAssist()
   if(doc!==pane.doc||doc.rev!==rev)return
+  if(item.template)return insertTemplate(pane,item.template,range.start,range.end)
   const insert=item.insert||item.label,base=range.start
   const fields=(item.fields?.length?item.fields:item.selection?[item.selection]:[]).map(s=>{
     const p=charRange(insert,s)

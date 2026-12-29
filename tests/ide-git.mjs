@@ -49,7 +49,7 @@ async function sidebar(native=false){
     S.layout={side:'git'}
     renderSide()
   `
-  await page.addScriptTag({content:[setup,read('dom.js'),read('glyphs.js'),read('jvm-index.js'),read('documents.js'),read('panels.js'),read('version.js'),start].join('\n;\n')})
+  await page.addScriptTag({content:[setup,read('dom.js'),read('glyphs.js'),read('jvm-index.js'),read('navigation.js'),read('documents.js'),read('panels.js'),read('version.js'),start].join('\n;\n')})
   assert.deepEqual(errors,[])
   const control=name=>page.getByRole('button',{name,exact:true})
   const click=name=>control(name).click()

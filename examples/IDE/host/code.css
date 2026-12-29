@@ -18,3 +18,21 @@ button.rowCalc:hover,button.rowCalc:focus-visible{background:var(--active)}
 .rowCalc .rowOwner,.symbolView .rowCalc code{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rowCalc .rowOwner,.rowCalc .rowEquals{font-size:11px;color:var(--muted)}
 .symbolView .rowCalc code:last-child{max-width:min(160px,20vw);color:var(--accent);text-align:right}
+
+.signatureBody{width:min(530px,92vw);gap:12px}
+.signatureBody .row{font-size:12px;flex-wrap:wrap;overflow-wrap:anywhere}
+.signatureSample{display:block;padding:12px;background:var(--bg);border:1px solid var(--line);color:var(--accent);font:13px/1.55 var(--mono);border-radius:7px;overflow-wrap:anywhere}
+.signatureRows{display:grid;gap:7px}
+.signatureRow{display:grid;grid-template-columns:20px minmax(80px,1fr) minmax(60px,30%) 28px 28px;align-items:center;gap:5px}
+.signatureRow input,.signatureRow code{min-width:0;font:13px var(--mono)}
+.signatureRow code{overflow-wrap:anywhere;padding-inline:5px}
+.signatureRow input{width:100%}
+.signatureBody .danger:empty{display:none}
+.signatureWarning{color:var(--gold);line-height:1.5}
+
+.profileControls{display:flex;flex-flow:column;gap:8px;padding:11px;border:1px solid var(--line);border-radius:9px;background:var(--bg);font-size:12px}
+.profileControls :is(select,input){min-width:0;width:100%;flex:1}
+.profileControls select{flex:none}
+.profileControls button{flex:none}
+.profileControls>span:empty{display:none}
+.runForm{width:min(480px,92vw)}

@@ -26,9 +26,10 @@ dist = Path(os.getenv('CRADLE_DIST', 'dist')).resolve()
 release = Path(os.getenv('CARGO_TARGET_DIR', 'target')) / 'release/cradle'
 portable = Path('compiler/SHA256SUMS').is_file()
 if portable:
-    run_verify = subprocess.run([sys.executable, '-B', 'tools/verify.py'])
-    if run_verify.returncode:
-        sys.exit('Restore the compiler binaries before packaging.')
+    # Rebuild with the verified portable compiler so new native commands and
+    # their editor handlers always ship together, even with a stale dist/.
+    subprocess.run([sys.executable, '-B', 'tools/ide.py'], check=True,
+                   env=dict(os.environ, CRADLE_DIST=str(dist)))
     compiler = Path('compiler/darwin-arm64/cradle').resolve()
 else:
     compiler = Path(os.getenv('CRADLE_BIN', release if release.is_file() else dist / 'cradle')).absolute()
@@ -98,6 +99,9 @@ def package(staged, output):
         for path in ('Contents/MacOS/Impulse', 'Contents/Helpers/cradle'):
             if not os.access(extracted / path, os.X_OK):
                 sys.exit(f'Archive lost executable permissions for {path}.')
+        for source in [page, native / 'ImpulseModel.gradle', native / 'ImpulseProbe.java', native / 'ImpulseSymbols.java']:
+            if (extracted / 'Contents/Resources' / source.name).read_bytes() != source.read_bytes():
+                sys.exit(f'Stale or inconsistent Mac bundle resource: {source.name}')
         run('/usr/bin/codesign', '--verify', '--deep', '--strict', extracted)
         if test:
             run(extracted / 'Contents/MacOS/Impulse', '--check-window')
@@ -117,7 +121,8 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
     for folder in (resources, helpers, executable.parent, icons):
         folder.mkdir(parents=True)
     shutil.copyfile(page, resources / 'IDE.html')
-    shutil.copyfile(native / 'ImpulseProbe.java', resources / 'ImpulseProbe.java')
+    for asset in ['ImpulseModel.gradle', 'ImpulseProbe.java', 'ImpulseSymbols.java']:
+        shutil.copyfile(native / asset, resources / asset)
     relay = resources / 'Relay'
     relay.mkdir()
     for module in ('relay', 'store', 'files', 'check', 'analyze', 'impact', 'transport'):

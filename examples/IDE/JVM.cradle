@@ -58,13 +58,13 @@ const snippets = (language: text) -> Example[] -> {
 }
 
 const plan = (action: text, gradle: bool, kotlin: bool) -> Plan -> {
-    let task = if action == "check" { "classes" } else {
+    let task = if action == "check" || action == "sync" { "classes" } else {
         if action == "tasks" { "tasks" } else {
             if action == "test" { "test" } else { if action == "build" { "build" } else { "run" } }
         }
     }
     let engine = if kotlin { "kotlinc" } else { "javac" }
-    return if gradle && action != "debug" {
+    return if gradle {
         Plan { engine: "gradle", task: task, label: "Gradle · " + task }
     } else { Plan { engine: engine, task: action, label: engine + " · " + action } }
 }
@@ -73,19 +73,35 @@ const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
     !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
 
+// Resolve a stack frame only when the package and file identify a single
+// source. Different modules can have classes with the same short name.
+record Origin { path: text, namespace: text }
+const frameSource = (sources: Origin[], namespace: text) -> text -> {
+    let candidates = sources.filter(s -> s.namespace == namespace)
+    return if candidates.length == 1 { candidates[0].path } else { "" }
+}
+
 const newFile = (language: text, name: text) -> text -> {
     return if language == "Java" { "public class " + name + " {\n    public static void main(String[] args) {\n        System.out.println(\"Hello, Impulse!\");\n    }\n}\n" }
     else { if language == "Kotlin" { "fun main() {\n    println(\"Hello, Impulse!\")\n}\n" }
     else { "" } }
 }
 
-export { dialect, syntax, snippets, plan, validTask, newFile }
+export { dialect, syntax, snippets, plan, validTask, newFile, Origin, frameSource }
+
+test "resolve the unique matching JVM package" {
+    let java = Origin { path: "src/main/one/Main.java", namespace: "one" }
+    let other = Origin { path: "src/main/two/Main.java", namespace: "two" }
+    return frameSource([java, other], "one") == java.path && frameSource([other], "one") == "" &&
+        frameSource([java, java], "one") == ""
+}
 
 test "DSL before language" { dialect("service/build.gradle.kts") == "Gradle Kotlin" && dialect("settings.gradle") == "Gradle Groovy" }
 test "Java and Kotlin" { dialect("Main.java") == "Java" && dialect("core/Main.kt") == "Kotlin" }
 test "Java snippets" { snippets("Java")[0].name == "psvm" && syntax("Java").keywords.includes("record") }
 test "Kotlin vocabulary" { syntax("Kotlin").keywords.includes("suspend") && snippets("Kotlin")[0].body.includes("fun main") }
 test "Gradle tasks" { plan("check", true, true).task == "classes" && plan("test", true, false).task == "test" }
-test "local JVM debugger" { plan("debug", true, false).engine == "javac" && plan("debug", false, true).engine == "kotlinc" }
+test "JVM debugger follows the configured build system" { plan("debug", true, false).engine == "gradle" && plan("debug", false, true).engine == "kotlinc" }
+test "Gradle sync builds without running the app" { plan("sync", true, false).task == "classes" && plan("debug", true, true).task == "run" }
 test "only task names" { validTask(":core:test") && !validTask("--daemon") && !validTask("test build") }
 test "file template" { newFile("Java", "Ring").includes("class Ring") }

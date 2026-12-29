@@ -26,3 +26,27 @@
 .projectChooser{padding:16px;max-height:80dvh;overflow:auto}.projectChooser h4{font-size:12px;color:var(--muted);margin:10px 0 2px}
 .wrap{flex-wrap:wrap}
 @media(max-width:660px){.scopeTabs{padding-inline:8px}.scopeTab{font-size:11px;padding:4px}.matches{padding:5px}.match{gap:6px;padding:7px}.paletteModal .modalFoot small:last-child{display:none}.findRow{flex-wrap:wrap}.findRow .ib{width:21px}.finderOpt{width:19px}.findRow input{min-width:84px}.findRow small{max-width:39%}}
+
+#dialog.navigatorDialog{width:min(920px,95vw);height:min(580px,86dvh)}
+.navBody{display:flex;flex-direction:column;min-height:0;flex:1}
+.navGrid{display:grid;grid-template-columns:minmax(210px,37%) minmax(0,1fr);flex:1;min-height:0;margin-top:12px;border-top:1px solid var(--line)}
+.navList{padding:6px;overflow:auto;overscroll-behavior:contain}
+.navOption{width:100%;display:flex;text-align:left;justify-content:flex-start;gap:10px;padding:9px;min-height:50px}
+.navOption[aria-selected=true]{background:var(--accent-bg);color:var(--accent)}
+.navText{min-width:0;display:grid;gap:3px;flex:1}
+.navText>*,.navPath>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.navText>span{font-size:13px}.navText small,.navPath small{font-size:11px;color:var(--muted)}
+.navPath small{flex:none}.navDot,.navChanged{font-size:11px;color:var(--gold);flex:none}
+.navPreview{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg);border-left:1px solid var(--line)}
+.navPath{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid var(--line);font-size:12px}
+.navEmpty{padding:28px 10px;text-align:center;color:var(--muted)}
+.sourceExcerpt{padding:10px 0;overflow:auto;user-select:text;background:var(--bg);color:var(--ink)}
+.excerptLine{display:flex;gap:14px;padding-right:14px;min-width:100%;width:max-content;white-space:pre;line-height:22px}
+.excerptLine code{tab-size:var(--indent);line-height:22px}
+.excerptLine.here{background:color-mix(in srgb,var(--accent) 8%,var(--bg));box-shadow:inset 2px 0 var(--accent)}
+.excerptNo{color:var(--soft);font:11px/22px var(--mono);text-align:right;min-width:4.4ch;user-select:none}
+.here .excerptNo{color:var(--accent)}.navMark{background:color-mix(in srgb,var(--accent) 19%,transparent)}
+@media(max-width:660px){
+ .navGrid{grid-template-columns:minmax(0,1fr);grid-template-rows:48% 52%}.navPreview{border-top:1px solid var(--line);border-left:none}
+ .navigatorDialog .modalFoot small{display:none}.navigatorDialog .scopeTab{padding:5px 6px}
+}

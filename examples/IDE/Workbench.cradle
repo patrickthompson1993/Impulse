@@ -18,7 +18,10 @@ const commands: Command[] = [
     Command { id: "export", title: "Export project ZIP", group: "Project", keys: "", icon: "download" },
     Command { id: "close", title: "Close tab", group: "Project", keys: "Mod W", icon: "x" },
     Command { id: "reopen", title: "Reopen closed tab", group: "Project", keys: "Mod Shift T", icon: "clock" },
+    Command { id: "pinTab", title: "Pin or unpin tab", group: "Project", keys: "Mod Alt P", icon: "pin" },
+    Command { id: "closeUnpinned", title: "Close unpinned tabs", group: "Project", keys: "", icon: "x" },
     Command { id: "closeOthers", title: "Close other tabs", group: "Project", keys: "", icon: "x" },
+    Command { id: "snapshot", title: "Label local snapshot", group: "Project", keys: "Mod Alt B", icon: "clock" },
     Command { id: "history", title: "Local history", group: "Project", keys: "", icon: "clock" },
     Command { id: "undo", title: "Undo", group: "Edit", keys: "Mod Z", icon: "back" },
     Command { id: "redo", title: "Redo", group: "Edit", keys: "Mod Shift Z", icon: "forward" },
@@ -27,6 +30,8 @@ const commands: Command[] = [
     Command { id: "search", title: "Find in files", group: "Edit", keys: "Mod Shift F", icon: "search" },
     Command { id: "replaceAll", title: "Replace in files", group: "Edit", keys: "Mod Shift H", icon: "swap" },
     Command { id: "selectNext", title: "Select next occurrence", group: "Edit", keys: "Mod D", icon: "text" },
+    Command { id: "expandSelection", title: "Expand selection", group: "Edit", keys: "Alt Shift ArrowRight", icon: "expand" },
+    Command { id: "shrinkSelection", title: "Shrink selection", group: "Edit", keys: "Alt Shift ArrowLeft", icon: "fold" },
     Command { id: "selectAllMatches", title: "Select all occurrences", group: "Edit", keys: "Mod Shift L", icon: "text" },
     Command { id: "duplicate", title: "Duplicate lines", group: "Edit", keys: "Alt Shift ArrowDown", icon: "copy" },
     Command { id: "moveUp", title: "Move line up", group: "Edit", keys: "Alt ArrowUp", icon: "up" },
@@ -37,9 +42,12 @@ const commands: Command[] = [
     Command { id: "outdent", title: "Outdent", group: "Edit", keys: "Mod [", icon: "left" },
     Command { id: "fold", title: "Fold or unfold region", group: "Edit", keys: "Mod Alt [", icon: "fold" },
     Command { id: "unfoldAll", title: "Unfold all", group: "Edit", keys: "Mod Alt ]", icon: "unfold" },
+    Command { id: "liveTemplates", title: "Live templates", group: "Code", keys: "Mod Alt L", icon: "code" },
+    Command { id: "surround", title: "Surround with", group: "Code", keys: "Mod Alt W", icon: "layers" },
     Command { id: "complete", title: "Complete code", group: "Code", keys: "Ctrl Space", icon: "spark" },
     Command { id: "signature", title: "Parameter info", group: "Code", keys: "Mod Shift Space", icon: "info" },
     Command { id: "quickFix", title: "Show intention actions", group: "Code", keys: "Alt Enter", icon: "bulb" },
+    Command { id: "changeSignature", title: "Change signature…", group: "Code", keys: "Mod F6", icon: "function" },
     Command { id: "rename", title: "Rename symbol", group: "Code", keys: "F2", icon: "edit" },
     Command { id: "extractVariable", title: "Extract variable", group: "Code", keys: "Mod Alt V", icon: "box" },
     Command { id: "extractFunction", title: "Extract function", group: "Code", keys: "Mod Alt M", icon: "function" },
@@ -52,9 +60,17 @@ const commands: Command[] = [
     Command { id: "symbol", title: "Go to symbol", group: "Navigate", keys: "Mod Alt O", icon: "function" },
     Command { id: "line", title: "Go to line", group: "Navigate", keys: "Ctrl G", icon: "hash" },
     Command { id: "definition", title: "Go to definition", group: "Navigate", keys: "Mod B", icon: "target" },
+    Command { id: "matchingBrace", title: "Go to matching bracket", group: "Navigate", keys: "Mod Shift Backslash", icon: "code" },
+    Command { id: "hierarchy", title: "Call hierarchy", group: "Navigate", keys: "Mod Alt K", icon: "branch" },
+    Command { id: "affectedTests", title: "Find affected tests", group: "Navigate", keys: "Mod Shift Y", icon: "test" },
     Command { id: "references", title: "Find usages", group: "Navigate", keys: "Shift F12", icon: "link" },
     Command { id: "peek", title: "Peek definition", group: "Navigate", keys: "Alt F12", icon: "eye" },
+    Command { id: "contextGuide", title: "Language guide at caret", group: "Navigate", keys: "Shift F1", icon: "book" },
     Command { id: "documentation", title: "Quick documentation", group: "Navigate", keys: "F1", icon: "book" },
+    Command { id: "recents", title: "Recent files", group: "Navigate", keys: "Mod E", icon: "clock" },
+    Command { id: "locations", title: "Recent locations", group: "Navigate", keys: "Mod Alt E", icon: "lines" },
+    Command { id: "lastEdit", title: "Last edit location", group: "Navigate", keys: "Mod Shift Backspace", icon: "pencil" },
+    Command { id: "structure", title: "File structure", group: "Navigate", keys: "Mod F12", icon: "layers" },
     Command { id: "back", title: "Navigate back", group: "Navigate", keys: "Ctrl -", icon: "back" },
     Command { id: "forward", title: "Navigate forward", group: "Navigate", keys: "Ctrl Shift -", icon: "forward" },
     Command { id: "nextProblem", title: "Next problem", group: "Navigate", keys: "F8", icon: "warning" },
@@ -66,10 +82,13 @@ const commands: Command[] = [
     Command { id: "test", title: "Run all tests", group: "Run", keys: "Mod Shift Enter", icon: "test" },
     Command { id: "check", title: "Check project", group: "Run", keys: "Mod Shift B", icon: "check" },
     Command { id: "jvm", title: "JVM tools and tasks", group: "Run", keys: "Mod Alt J", icon: "box" },
+    Command { id: "jvmTrace", title: "Analyze JVM stack trace…", group: "Run", keys: "Mod Shift U", icon: "layers" },
+    Command { id: "jvmSync", title: "Sync JVM project", group: "Run", keys: "", icon: "layers" },
     Command { id: "jvmTasks", title: "Discover Gradle tasks", group: "Run", keys: "", icon: "list" },
     Command { id: "jvmSetup", title: "JDK, Kotlin and Gradle toolchains", group: "Run", keys: "", icon: "knobs" },
     Command { id: "build", title: "Build WebAssembly", group: "Run", keys: "", icon: "box" },
     Command { id: "debug", title: "Debug with Trace Impulse", group: "Run", keys: "F5", icon: "bug" },
+    Command { id: "runToCursor", title: "Run to Cursor", group: "Run", keys: "Alt F9", icon: "forward" },
     Command { id: "stepOver", title: "Step over", group: "Run", keys: "F10", icon: "right" },
     Command { id: "stepInto", title: "Step into", group: "Run", keys: "F11", icon: "down" },
     Command { id: "stepOut", title: "Step out", group: "Run", keys: "Shift F11", icon: "up" },
@@ -98,6 +117,10 @@ const commands: Command[] = [
     Command { id: "xray", title: "X-ray generated code", group: "View", keys: "", icon: "code" },
     Command { id: "docs", title: "Project documentation", group: "View", keys: "", icon: "book" },
     Command { id: "exportDocs", title: "Export generated reference", group: "View", keys: "", icon: "download" },
+    Command { id: "splitRight", title: "Split right", group: "View", keys: "", icon: "split" },
+    Command { id: "splitDown", title: "Split down", group: "View", keys: "", icon: "splitDown" },
+    Command { id: "moveToSplit", title: "Move tab to other group", group: "View", keys: "", icon: "swap" },
+    Command { id: "nextGroup", title: "Focus other editor group", group: "View", keys: "Alt Backquote", icon: "layers" },
     Command { id: "split", title: "Toggle split editor", group: "View", keys: "Mod Backslash", icon: "split" },
     Command { id: "toggleSidebar", title: "Toggle tool window", group: "View", keys: "Mod Shift E", icon: "sidebar" },
     Command { id: "toggleBottom", title: "Toggle bottom panel", group: "View", keys: "Mod Shift J", icon: "bottom" },
@@ -155,9 +178,40 @@ const cycle = (paths: text[], active: text, direction: number) -> text -> {
     }
 }
 
-export { menu, actions, palette, open, close, cycle }
+// Preserve the user's drag order inside both groups. A bulk close must never
+// prompt for, discard or move a pinned document, including a modified one.
+const order = (paths: text[], pins: text[]) -> text[] ->
+    paths.filter(path -> pins.includes(path)).concat(paths.filter(path -> !pins.includes(path)))
+const dismiss = (paths: text[], pins: text[], keep: text) -> text[] ->
+    paths.filter(path -> path != keep && !pins.includes(path))
 
-test "menu groups and commands" { menu("").length == 107 && menu("Project")[0].id == "new" }
+// Configurations belong to one workspace. Saving with an existing name
+// updates only the item that the developer loaded.
+const configurationError = (name: text, current: text, names: text[]) -> text -> {
+    return if name.length == 0 { "Name the configuration before saving." }
+    else if name.length > 64 { "Use a name with at most 64 characters." }
+    else if name != current && names.includes(name) { "Choose another name or open that configuration first." }
+    else if name != current && names.length >= 32 { "Remove a saved configuration before adding another." }
+    else { "" }
+}
+
+export { menu, actions, palette, open, close, cycle, order, dismiss, configurationError }
+
+test "do not replace a different configuration" {
+    let names = ["Fast", "Slow"]
+    return configurationError("Fast", "", names) != "" && configurationError("Fast", "Fast", names) == "" &&
+        configurationError("Live", "Fast", names) == "" && configurationError("", "", names) != ""
+}
+
+test "tab pinning keeps relative order" {
+    order(["app", "test", "lib", "data"], ["lib", "app"]) == ["app", "lib", "test", "data"]
+}
+test "close others protects pinned and selected tabs" {
+    dismiss(["app", "test", "lib"], ["lib"], "test") == ["app"] &&
+    dismiss(["app", "test", "lib"], ["lib"], "") == ["app", "test"]
+}
+
+test "menu groups and commands" { menu("").length == 130 && menu("Run").filter(item -> item.id == "jvmSync").length == 1 && menu("Project")[0].id == "new" }
 test "search does not depend on the order of words" { actions("file new")[0].id == "new" }
 test "an unsupported action has no results" { actions("nothing-here") == [] }
 test "exact matches outrank partial ones" {

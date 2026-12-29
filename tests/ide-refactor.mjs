@@ -43,7 +43,7 @@ const where=(files,path,selection,offset=0)=>{
 const analyze=(files,path,selection,offset)=>ref.analyze(files,path,where(files,path,selection,offset).start)
 const request=(files,path,kind,selection,name,offset)=>{
   const snapshot={...files}
-  const result=ref.plan(files,{kind,...where(files,path,selection,offset),name})
+  const result=ref.plan(files,{kind,...where(files,path,selection,offset),...(kind==='changeSignature'?{parameters:name}:{name})})
   assert.deepEqual(files,snapshot)
   assert.notEqual(result.files,files)
   return result
@@ -86,6 +86,39 @@ function reject(files,path,kind,selection,name,message,offset){
 }
 
 try{
+  {
+    const sig=ref.signature(starter,checks,where(starter,checks,'impulse').start)
+    assert.equal(sig.name,'impulse')
+    assert.equal(sig.path,motion)
+    assert.equal(sig.uses,6)
+    assert.equal(sig.files,2)
+    assert.equal(sig.linked,true)
+    assert.deepEqual(sig.parameters.map(p=>p.type),['number','number'])
+    const reversed=[{index:1,name:'mass'},{index:0,name:'velocity'}]
+    const swapped=accept(starter,checks,'changeSignature','impulse',reversed)
+    assert.match(swapped[motion],/impulse = \(mass: number, velocity: number\)/)
+    assert.match(swapped[motion],/steel\.transfer\(velocity\)/)
+    assert.match(swapped[checks],/impulse\(2, -2\)/)
+    assert.match(swapped[checks],/impulse\(0, 4\)/)
+    assert.equal(swapped[steel],starter[steel])
+    assert.deepEqual(accept(swapped,motion,'changeSignature','impulse',[{index:1,name:'speed'},{index:0,name:'mass'}]),starter)
+    const two='const f = (x: number, y: number) -> number -> x - y\n'
+    const order=[{index:1,name:'y'},{index:0,name:'x'}]
+    const simple=standalone(two+'test "nested arithmetic" { f((1 + 2) × 3, 1) == 8 }\n')
+    assert.match(accept(simple,sample,'changeSignature','f =',order)[sample],/f\(1, \(1 \+ 2\) × 3\)/)
+    const named=accept(simple,sample,'changeSignature','f =',[{index:0,name:'y'},{index:1,name:'x'}])
+    assert.match(named[sample],/\(y: number, x: number\) -> number -> y - x/)
+    reject(simple,sample,'changeSignature','f =',[order[0],order[0]],/each original/)
+    reject(simple,sample,'changeSignature','f =',[order[0],{index:0,name:'y'}],/unique/)
+    reject(standalone(two+'const q = f(counter.read(), 2)'),sample,'changeSignature','f =',order,/evaluation order/)
+    reject(standalone(two+'const q = f(1, // first\n 2)'),sample,'changeSignature','f =',order,/comment/)
+    reject(standalone(two+'const q = f'),sample,'changeSignature','f =',order,/as a value/)
+    reject(standalone('const rate = 1\n'+two.trimEnd()+' + rate'),sample,'changeSignature','f =',
+      [order[0],{index:0,name:'rate'}],/capture/)
+    reject(simple,sample,'changeSignature','f =',[order[0],{index:0,name:'for'}],/reserved/)
+    assert.match(ref.signature(standalone('const x = 5'),sample,6).message,/function/)
+
+  }
   const lib=analyze(starter,motion,'transfer')
   assert.equal(lib.kind,'function')
   assert.deepEqual(lib.definition,{path:steel,start:72,end:80,line:4,column:7})

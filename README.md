@@ -2,7 +2,7 @@
 
 A local IDE for macOS, Windows and the browser. Follow a value from a line of code into a running UI, save an interaction as a test, then trace the effect of an edit across connected projects.
 
-[First run](docs/IDE.md) · [Cradle syntax](docs/SYNTAX.md) · [Connected projects](docs/RELAY.md) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
+[First run](docs/IDE.md) · [Cradle syntax](docs/SYNTAX.md) · [Build with GCC](docs/GCC.md) · [Connected projects](docs/RELAY.md) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
 
 ![Impulse showing Cradle source and an interactive UI preview](docs/preview.png)
 
@@ -21,6 +21,10 @@ test "a pair" { double(2) == 4 }
 
 Press **Shift twice** to search files, symbols and commands. Open **View → Keyboard shortcuts** to customize the bindings.
 
+In the Pendulum example, put the cursor on `transfer`. **Navigate → Find affected tests** shows the five tests that depend on it. Pick a test, follow its calls across files, then choose **Show live values**. To try a change in isolation, press **Shift+F1** and edit a runnable example in the [Cradle language guide](docs/SYNTAX.md).
+
+See the [Impulse handbook](docs/IDE.md#edit-and-navigate) for live templates, checked signature changes, split editors, snapshots and keyboard shortcuts.
+
 ![Cradle source with typed arrows in the Impulse editor](docs/arrows.png)
 
 ## What runs where
@@ -29,13 +33,13 @@ Press **Shift twice** to search files, symbols and commands. Open **View → Key
 | --- | --- | --- |
 | Editing | Highlighting, completion, navigation, search, rename and refactoring previews, themes and custom keymaps | Native windows, menus and direct folder access |
 | Cradle | Run, test, REPL, execution replay, live values, UI preview, captured interactions and WebAssembly builds | Bundled command-line compiler |
-| Java, Kotlin, Gradle | Source indexing, highlighting, suggestions, references and sample projects | Local build tools, task execution, test results and JDI debugging for supported direct JVM runs |
+| Java, Kotlin, Gradle | Source indexing, highlighting, suggestions, references and sample projects | [Java method resolution, Gradle sync](docs/IDE.md#resolve-java-overloads-and-debug-across-modules), task execution, test results and JDI debugging for direct runs and Gradle JavaExec classpaths |
 | Impulse Relay | Compare saved project snapshots and trace dependency paths | Multi-folder history, Git import/export, parallel copies, read-only MCP and live events |
 | Development tools | Project import and ZIP export | Interactive terminal, Git graph, staging, branch and remote controls, conflict resolution and GitHub reviews |
 
 The Windows preview adds native file and folder access, external file change detection, recovery and a local Cradle command-line compiler. See the [Windows guide](native/windows/README.md) for platform details.
 
-This is an early release. See [current boundaries and next steps](ROADMAP.md) for the differences between source indexing and compiler-backed analysis, and between replay and live debugging.
+This is an early release. See [the IntelliJ workflow comparison and current boundaries](ROADMAP.md) for the differences between source indexing and compiler-backed analysis, and between replay and live debugging.
 
 ## Build from source
 
@@ -46,7 +50,7 @@ python3 -B tools/verify.py
 npm run build
 ```
 
-Open `dist/IDE.html` in a modern browser with WebAssembly, workers, IndexedDB and gzip decompression. It works offline. On an Apple silicon Mac running macOS 14 or later, install the Xcode command line tools and build the browser file first. Then run the following command.
+Open `dist/IDE.html` in a modern browser with WebAssembly, workers, IndexedDB and gzip decompression. It works offline. On an Apple silicon Mac running macOS 14 or later, install the Xcode command line tools. The Mac package command rebuilds the browser edition automatically.
 
 ```sh
 npm run test:mac

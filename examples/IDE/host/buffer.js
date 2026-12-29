@@ -50,9 +50,9 @@ class EditBuffer {
     const row=bounded(line-1,0,this.starts.length-1)
     return Math.min(this.starts[row]+Math.max(0,col-1),this.end(row))
   }
-  snapshot(title) {
-    if(this.history[0]?.text===this.source)return
-    this.history.unshift({title,text:this.source,time:Date.now()})
+  snapshot(title,named=false) {
+    if(!named&&this.history[0]?.text===this.source)return
+    this.history.unshift({title,text:this.source,time:Date.now(),named})
     this.history.length=Math.min(this.history.length,this.source.length>200000?8:40)
   }
   apply(start,end,text,before,after,mode='edit',group=null) {
@@ -91,6 +91,7 @@ class EditBuffer {
     }
     this.source=this.source.slice(0,start)+text+this.source.slice(end)
     this.rev++
+    markEdit(this,start,end,text.length)
     if(positions.length||bookmarks.length){
       const move=n=>this.row(kernel.move(n||0,start,end,text.length))+1
       this.breakpoints=new Map(positions.map(([n,p])=>[move(n),p]))

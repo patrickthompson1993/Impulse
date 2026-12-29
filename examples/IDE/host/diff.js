@@ -163,19 +163,172 @@ async function previewFiles(title,updates,{automatic=false,restore=false,commit=
     notify(title+' · '+pairs.length+' file'+(pairs.length===1?'':'s')+' updated. Undo to revert.','ok')
   }
 }
+async function labelSnapshot(doc=current()){
+  if(!doc)return
+  const space=S.space,rev=doc.rev
+  const name=await promptDialog('Label local snapshot','Name','Snapshot','Save snapshot','For example, before tuning')
+  if(!name?.trim())return
+  if(space!==S.space||space.docs.get(doc.path)!==doc||doc.rev!==rev)return notify('File changed. Label the current version again.','bad')
+  doc.snapshot(name.trim().slice(0,120),true)
+  if(space.kind==='local')space.changedLabels=Symbol()
+  // A named restore point must not silently save working changes or emit a
+  // Relay save. It joins the saved project on the next explicit save.
+  renderSide()
+  notify('Snapshot kept for '+fileName(doc.path),'ok')
+}
 function localHistory(){
   const doc=current(),view=box('sideScroll stack')
   if(!doc)return blank('Local history','Open a file to see its snapshots.')
-  view.append(label(fileName(doc.path)),button('Save snapshot',()=>{
-    doc.snapshot('Snapshot');renderSide()
-  },'soft','plus'))
-  if(doc.external)view.append(button('Compare with disk',()=>compareDisk(doc),'soft','diff'))
-  for(const event of doc.history){
-    const same=event.text===doc.source
-    const entry=button('',()=>previewFiles('Restore '+fileName(doc.path),{[doc.path]:event.text},{restore:true,cta:'Restore in editor'}),'historyItem')
-    entry.append(span('',event.title),small(new Date(event.time).toLocaleString()),small(same?'Current text':humanSize(enc.encode(event.text).length)+' · Compare'))
-    entry.disabled=same;view.append(entry)
+  const q=field('Filter local history','','Find a label or code')
+  const events=box('historyEvents')
+  view.append(label(fileName(doc.path)),button('Save snapshot',()=>labelSnapshot(doc),'soft','plus'),q,events)
+  if(doc.external)view.insertBefore(button('Compare with disk',()=>compareDisk(doc),'soft','diff'),events)
+  function search(){
+    const term=q.value.toLowerCase().trim()
+    events.replaceChildren()
+    for(const event of doc.history){
+      if(term&&!event.title.toLowerCase().includes(term)&&!event.text.toLowerCase().includes(term))continue
+      const same=event.text===doc.source
+      const entry=button('',()=>recoverSnapshot(doc,event),'historyItem')
+      entry.append(span('',event.named&&icon('bookmark'),event.title),small(new Date(event.time).toLocaleString()),
+        small(same?'Current text':humanSize(enc.encode(event.text).length)+' · Compare'))
+      entry.disabled=same;events.append(entry)
+    }
+    if(!events.childElementCount)events.append(small('No matching snapshots'))
   }
-  view.append(small(disk()?'History lasts while this project is open.':'Recent snapshots are kept with saved projects on this device.'))
+  q.oninput=search;search()
+  view.append(small(disk()?'History lasts while this project is open.':'Project saves include recent snapshots on this device.'))
   return view
+}
+
+// Diff rows include the empty final line. Reassembling the chosen side of each
+// contiguous change preserves empty files, trailing line breaks and indentation.
+function recoveryPlan(before,after){
+  const rows=diffRows(before,after),changes=[]
+  let current=null,left=1,right=1
+  for(let index=0;index<rows.length;index++){
+    const {sign}=rows[index]
+    if(sign===' ')current=null
+    else{
+      if(!current){
+        current={begin:index,left,right,removed:0,added:0}
+        changes.push(current)
+      }
+      if(sign==='-')current.removed++
+      else current.added++
+      current.end=index+1
+    }
+    if(sign!=='+')left++
+    if(sign!=='-')right++
+  }
+  function compose(selected){
+    const output=[]
+    let i=0
+    for(const change of changes){
+      while(i<change.begin)output.push(rows[i++].text)
+      const use=selected.has(change)?'+':'-'
+      while(i<change.end){
+        const line=rows[i++]
+        if(line.sign===use)output.push(line.text)
+      }
+    }
+    while(i<rows.length)output.push(rows[i++].text)
+    return output.join('\n')
+  }
+  return {changes,rows,compose}
+}
+function recoverSnapshot(doc,event){
+  const path=doc.path,before=doc.source,space=S.space,generation=S.generation,version=doc.version
+  const {changes,rows,compose}=recoveryPlan(before,event.text)
+  if(!changes.length)return notify('Already at this snapshot')
+  const selected=new Set(changes),bar=box('revisionBar'),scroll=box('revisionScroll')
+  const count=span(''),status=span('muted'),cta=button('Restore in editor',apply,'primary','clock')
+  const all=button('Select all',()=>toggleAll(true),'textBtn')
+  const none=button('Clear',()=>toggleAll(false),'textBtn')
+  const title=box('revisionTitle',icon(fileGlyph(path)),span('',fileName(path)),icon('right'),span('',event.title))
+  bar.append(title,grow(),count,all,none)
+  const caption=box('revisionCaption',span('danger','− Current editor'),span('success','+ From snapshot'),grow(),small('One undo step · files stay unsaved'))
+  const wrap=box('revisionBody',bar,caption,scroll)
+  const fresh=()=>space===S.space&&space.docs.get(path)===doc&&generation===S.generation&&doc.version===version&&
+    !doc.external&&doc.source===before
+  let preview=null,ticket=0,timer,page=0
+  function reject(){
+    status.className='danger'
+    status.textContent=doc.external?'Compare the external changes first.':'Source changed. Reopen the snapshot to compare again.'
+    cta.disabled=true
+  }
+  function toggleAll(value){
+    selected.clear()
+    if(value)for(const item of changes)selected.add(item)
+    for(const input of scroll.querySelectorAll('input'))input.checked=value
+    update()
+  }
+  function update(){
+    const serial=++ticket
+    clearTimeout(timer)
+    cta.disabled=true;preview=null
+    count.textContent=selected.size+' / '+changes.length+' selected'
+    all.disabled=selected.size===changes.length;none.disabled=!selected.size
+    if(!fresh())return reject()
+    status.className='muted'
+    if(!selected.size){status.textContent='Choose changes to restore.';return}
+    status.textContent='Checking selected changes…'
+    timer=setTimeout(async()=>{
+      if(serial!==ticket||!wrap.isConnected)return
+      const after=compose(selected)
+      if(after===before){status.textContent='Nothing to restore.';return}
+      const pair={path,doc,before,after}
+      let result
+      try{result=await verifyBatch([pair],space,false)}
+      catch(e){result={ok:false,error:errorText(e),removed:0}}
+      if(serial!==ticket||!wrap.isConnected)return
+      if(!fresh())return reject()
+      const verdict=cr('projects.review',true,!!result.ok,result.failed===0,result.removed)
+      status.className=verdict.apply?'success':'danger'
+      status.textContent=verdict.apply?(result.count?result.passed+' tests passed':'Text preview · no Cradle tests'):
+        verdict.message+(result.error?' '+result.error:'')+' Restore only changes the editor.'
+      preview=pair;cta.disabled=false
+    },90)
+  }
+  async function apply(){
+    if(!preview)return
+    const pair=preview
+    cta.disabled=true
+    if(disk())await checkDisk([path])
+    if(!wrap.isConnected||preview!==pair)return
+    if(!fresh())return reject()
+    closeDialog()
+    applyBatch([pair],'restore snapshot')
+    S.active.ink.focus({preventScroll:true});scrollIntoView(S.active)
+    notify('Restored '+selected.size+' of '+changes.length+' changes. Undo to revert.','ok')
+  }
+  function showChanges(){
+    const stop=Math.min(page+40,changes.length)
+    while(page<stop){
+      const change=changes[page++],idx=page
+      const check=el('input');check.type='checkbox';check.checked=selected.has(change)
+      check.setAttribute('aria-label','Restore change '+idx)
+      check.onchange=()=>{if(check.checked)selected.add(change);else selected.delete(change);update()}
+      const heading=el('label','revisionChoice',check,'Change '+idx,small('Line '+change.left),grow(),
+        span('danger','−'+change.removed),span('success','+'+change.added))
+      const lines=box('revisionLines')
+      const first=change.begin>0?change.begin-1:0,last=Math.min(rows.length,change.end+1)
+      let i=first
+      function more(){
+        const end=Math.min(last,i+180)
+        for(;i<end;i++){
+          const r=rows[i],kind=r.sign==='+'?'plus':r.sign==='-'?'minus':''
+          lines.append(box('diffLine '+kind,span('',String(r.old||'')),span('',String(r.next||'')),span('',r.sign),code(r.text)))
+        }
+        if(i<last)lines.append(button('Show next lines',e=>{e.currentTarget.remove();more()},'soft'))
+      }
+      more()
+      scroll.append(box('revisionChange',heading,lines))
+    }
+    if(page<changes.length)scroll.append(button('Show more changes',e=>{e.currentTarget.remove();showChanges()},'soft'))
+  }
+  showChanges()
+  modal('Local history',wrap,box('modalFoot',status,grow(),button('Cancel',closeDialog,'secondary'),cta),'compareDialog revisionDialog')
+  finishDialog=()=>{clearTimeout(timer);ticket++}
+  update()
 }

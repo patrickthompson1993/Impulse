@@ -1,0 +1,21 @@
+#dialog.hierarchyDialog{width:min(1010px,96vw);height:min(635px,90dvh)}
+.hierarchyBody{min-width:0}.hierarchyHead,.hierarchyControls,.hierarchyCaption,.hierarchyTrail{display:flex;align-items:center;gap:6px;min-width:0}
+.hierarchyHead{padding:10px 15px 0}.hierarchyHead .textBtn{max-width:calc(100% - 40px);font:14px var(--mono)}
+.hierarchyControls{padding-right:14px;justify-content:space-between}.hierarchyControls input{width:33%}
+.hierarchyBody .navGrid{margin-top:0;grid-template-columns:minmax(235px,34%) minmax(0,1fr)}
+.hierarchyTrail{padding:10px;flex:none;overflow:auto;gap:2px;color:var(--muted)}
+.hierarchyTrail .scopeTab{max-width:260px;overflow:hidden;text-overflow:ellipsis;display:block}
+.hierarchyTrail [aria-pressed=true]{color:var(--accent);background:var(--accent-bg)}
+.hierarchyTrail .ico{width:14px;height:14px}
+.hierarchyTrail button .ico{margin-right:6px}
+.hierarchyTrail .ib .ico{margin:0}
+.hierarchyCaption{border-block:1px solid var(--line);padding:5px 12px;min-height:38px;background:var(--panel)}
+.hierarchyCaption small:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hierarchyBody .navOption.passed .ico{color:var(--green,var(--accent))}
+.hierarchyBody .navOption.failed .ico{color:var(--red,var(--gold))}
+.hierarchyBody .navOption .navText>span{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:700px){
+ .hierarchyBody .navGrid{grid-template-columns:minmax(0,1fr);grid-template-rows:40% 60%}
+ .hierarchyControls{display:block;padding:0 9px 8px}.hierarchyControls input{width:100%}.hierarchyControls .scopeTabs{padding:8px 0}
+ .hierarchyDialog .modalFoot small{display:none}.hierarchyTrail{padding:6px}.hierarchyBody .navOption{padding:4px}
+}

@@ -53,17 +53,30 @@ const completionDelay = (length: number) -> number -> match length {
 const analysisDelay = (length: number) -> number -> match length {
     0..8192 -> 14, 8192..65536 -> 27, _ -> 46,
 }
-// A checked repair must wait until the writer has finished the word.
-const repairDelay = (length: number) -> number -> max(180, 280 - analysisDelay(length))
+// Start an isolated change promptly. During a burst let typing win, and
+// give completions the first slot on the shared compiler worker.
+const editDelay = (length: number, busy: bool, assist: bool) -> number -> {
+    if busy { analysisDelay(length) } else {
+        if assist { completionDelay(length) + 3 } else { 4 }
+    }
+}
+// Count from the last edit, so a quicker check never applies a fix sooner.
+const repairDelay = (elapsed: number) -> number -> max(180, 280 - elapsed)
 const progress = (current: number, total: number) -> number ->
     max(0, min(1, current / max(1, total)))
 
 export { begin, letter, digit, identifier, bracket, viewportStart, viewportEnd, gutter, pin,
-         move, nextIndent, completionDelay, analysisDelay, repairDelay, progress }
+         move, nextIndent, completionDelay, analysisDelay, editDelay, repairDelay, progress }
 realtime { begin, identifier, bracket, viewportStart, viewportEnd, move }
 
 test "help during typing, repairs after the author pauses" {
-    completionDelay(500) < analysisDelay(500) && analysisDelay(900000) < repairDelay(900000)
+    completionDelay(500) < editDelay(500, false, true) && editDelay(500, false, true) < repairDelay(14)
+}
+test "single edits bypass the typing pause without speeding up automatic fixes" {
+    editDelay(234389, false, false) == 4 &&
+    editDelay(234389, true, false) == analysisDelay(234389) &&
+    editDelay(234389, false, true) > completionDelay(234389) &&
+    repairDelay(4) + 4 == repairDelay(46) + 46 && repairDelay(400) == 180
 }
 test "names accept digits after the first letter" {
     begin(95, 48) == 1 && begin(48, 97) == 2 && identifier(48)

@@ -231,7 +231,7 @@ try{
 
   task('live result tables, row explanation and test generation')
   await call('configure')
-  await $('#dialog select').selectOption({label:'find'})
+  await $('#dialog select[aria-label="Run target"]').selectOption({label:'find'})
   await confirm()
   await $('.recordTable tr').filter({hasText:'Night Glass'}).first().click()
   await $('#dialog .rowTraceStep').first().waitFor()

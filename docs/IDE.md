@@ -13,6 +13,16 @@ Impulse is a local IDE for writing, testing and tracing Cradle programs. Open `I
 
 **Mod** means ⌘ on Mac and Ctrl elsewhere. Press **Shift twice** to search files, symbols and actions. Use **Mod+Shift+P** to find an action by name. If the browser or operating system takes a key, use the menu or change it in **View → Keyboard shortcuts**. Some Macs need **Fn** for function keys.
 
+### Learn from the code under the cursor
+
+Place the cursor on a Cradle keyword or a call and press **Shift+F1**. Use **Edit** on a runnable example, change a value and press **Mod+Enter** to test it separately. Click a diagnostic to select the expression that failed. **Reset** restores the example. **Open example** keeps your version in a new local project. Drafts disappear when you close the guide.
+
+### Follow a change across files
+
+1. In Pendulum, put the cursor on `transfer` in `app/Motion.cradle`. Press **Mod+Alt+K** for **Call hierarchy**. Switch between **Callers** and **Calls** to explore both directions. **Follow** makes the selected item the new starting point.
+2. Press **Mod+Shift+Y** on `transfer` to find the five tests that depend on it. Select **opposite pushes have equal magnitude** and follow the path through `motion.impulse` to `steel.transfer`. Select a step to preview its source.
+3. Choose **Show live values** to see values from that test in the editor. Run the full suite before shipping a change. The affected list follows dependencies the Cradle compiler can see.
+
 ## Write a function
 
 For a working example, open Arrows (`IDE.html#arrows`) or choose **View → Cradle language guide → Example projects → Arrows → Open in new project**. Run `main` and check the **speed** column for `0, 2, 4, 6`. Click row 4 to see `x * 2` give `6` and `match` select `"Moving"`. Choose a calculation to select its source, or expand **All calculations** for the entire recorded sequence. Change `x * 2` to `x * 3` and run again. The last speed becomes `9`. Run the tests to see which expectation changed, then undo the edit.
@@ -58,7 +68,11 @@ Select **Edit colors → Duplicate** to make your own copy. Give it a name, then
 
 ## Java, Kotlin and Gradle
 
-All editions can open Java, Kotlin, Gradle Groovy and Gradle Kotlin files. Open the language guide and choose **Example projects** to try the three starters. The editor uses a local source index for completions, navigation, usages, reindentation and rename previews. Review the proposed locations. Overloads, inheritance and external dependencies can make name-based matches ambiguous. The browser shows command previews for JVM runs. Only the Mac app invokes the installed JVM tools.
+All editions can open Java, Kotlin, Gradle Groovy and Gradle Kotlin files. Open the language guide and choose **Example projects** to try the three starters. The editor uses a local source index for completions, navigation, usages, reindentation and rename previews. Review the proposed locations. Overloads, inheritance and external dependencies can make name-based matches ambiguous. On Mac, **Run → Sync JVM project** adds compiler-resolved Java calls. Browser and Windows editions show command previews for JVM runs.
+
+### Save repeatable runs
+
+Use **Run → Edit run configurations** to pick a target and inputs. Name it and click **Save locally**. Keep separate profiles for a small test case and a larger run. Loading a profile lets you check its settings before execution. If a Cradle signature changes, enter fresh inputs for that target. Saved settings and arguments are plain text on this device. Leave tokens and passwords out of them.
 
 ### Debug your first Java application
 
@@ -70,11 +84,25 @@ All editions can open Java, Kotlin, Gradle Groovy and Gradle Kotlin files. Open 
 
 Direct runs compile local Java and Kotlin sources with debugging information. The direct test runner looks for runnable test entry points, such as the ones under `test/` in the examples. The debugger uses the JDK Debug Interface and launches a real process. It supports breakpoints, stepping, local variables, frames, watches and stopping. Direct mode does not import a Gradle dependency classpath.
 
+When paused in a direct Java or Kotlin run, move the caret to an executable line in a loaded class and press **Alt+F9**. **Run to Cursor** uses temporary breakpoints. A regular breakpoint can stop the program first. If the target is ambiguous or has no executable code, the debugger stays paused. Restart debugging after changing the source.
+
+To investigate a failure, press **Mod+Shift+U**, paste a JVM stack trace and open a matched frame. Check the source path and line in the preview. A frame without a unique local match stays unresolved.
+
 ### Use a Gradle project
 
 Open a trusted project at its root. Select a source or build file, then **Run → Discover Gradle tasks**. Filter the list, select a task and inspect its output in **JVM tools and tasks**. A task can run arbitrary code. Review build files and any wrapper before trusting the folder.
 
-Use the run configuration to choose the build system, a task such as `:app:run`, a test filter or offline mode. The Gradle wrapper is preferred when enabled and available. Offline mode needs locally available tools and dependencies. The bundled Gradle starter uses a Java application and a self-contained verification task. For builds that emit JUnit XML, Impulse also reads the test report. **Debug** uses the direct compiler path even when the build system is Gradle. Debugging a Gradle-managed classpath is still in development.
+Use the run configuration to choose the build system, a task such as `:app:run`, a test filter or offline mode. The Gradle wrapper is preferred when enabled and available. Offline mode needs locally available tools and dependencies. The bundled Gradle starter uses a Java application and a self-contained verification task. For builds that emit JUnit XML, Impulse also reads the test report. **Debug** uses the selected Gradle `JavaExec` task's main class and runtime classpath.
+
+### Resolve Java overloads and debug across modules
+
+1. Open the build root containing `settings.gradle` or `settings.gradle.kts`. In **Configure**, choose **Gradle** and enter a task path such as `:app:run`. A library without a runnable task can still sync.
+2. Choose **Run → Sync JVM project**. Gradle builds the main and test outputs, then Impulse displays the modules, declared project links, source directories and resolved JAR names in **JVM tools and tasks**. Direct JDK projects can sync Java methods without Gradle.
+3. Look for **javac · … methods linked to source**. At a call such as `Core.label(4)`, go to its definition or find usages. The JDK distinguishes it from `Core.label("4")`. The index includes Java method references. Editing a source discards the compiler result. Sync again for a fresh one.
+4. Use **Rename** to review a proposed change. A synced Java-only project allows a narrower set of methods, primarily unannotated private or static methods. Entry points, native methods, explicit static imports and possible overrides need extra review. Inspect reflection, public APIs, generated code and callers outside the workspace yourself. Compile and test after applying. The preview itself does not prove compatibility.
+5. Put a breakpoint in the library, then choose **Debug**. Impulse builds the selected task's classpath and starts its main class under the local JDK debugger. It passes the configured JSON list of program arguments from the project root. Gradle does not run the task's custom actions in this mode. Use **Run** for task-specific JVM options, environment, working directory and other Gradle launch behavior.
+
+Sync analyzes the workspace's Java files together. Mixed Kotlin calls, Android variants, composite builds, different module language levels and duplicate fully qualified names can require a separate workflow. If Java analysis fails, the editor keeps its local source index. The build output explains the failure. The sync script lives in the application bundle and leaves the project's build scripts alone.
 
 ## Live values
 
@@ -173,6 +201,7 @@ Open a project folder on disk, then choose **Run → Open Mac shell** or **New s
 
 | Key | Action |
 | --- | --- |
+| Alt+F9 | Advance to the next recorded visit to the line under the cursor |
 | F10 / Shift+F10 | Step over / step back |
 | F11 / Shift+F11 | Step into / step out |
 | Shift+F5 | Stop the replay |
@@ -188,6 +217,12 @@ Numeric traces retain up to 512 completed calls and 512 local updates. A clipped
 | Task | Default keys |
 | --- | --- |
 | Open a file by name / find a symbol / go to a line | Mod+P / Mod+Alt+O / Ctrl+G |
+| File structure / recent files / recent locations | Mod+F12 / Mod+E / Mod+Alt+E |
+| Last edit / pin or unpin a tab / focus other group | Mod+Shift+Backspace / Mod+Alt+P / Alt+Backquote |
+| Call hierarchy / affected tests / language guide at caret | Mod+Alt+K / Mod+Shift+Y / Shift+F1 |
+| Expand / shrink selection / match bracket | Alt+Shift+Right / Alt+Shift+Left / Mod+Shift+Backslash |
+| Live templates / surround with / change signature | Mod+Alt+L / Mod+Alt+W / Mod+F6 |
+| Label local snapshot | Mod+Alt+B |
 | Complete code / show parameter info | Ctrl+Space / Mod+Shift+Space |
 | Open a definition / peek / find usages | Mod+B / Alt+F12 / Shift+F12 |
 | Quick documentation / next problem / suggested actions | F1 / F8 / Alt+Enter |
@@ -198,6 +233,26 @@ Numeric traces retain up to 512 completed calls and 512 local updates. A clipped
 | Check project / run / run all tests | Mod+Shift+B / Mod+Enter / Mod+Shift+Enter |
 
 Use **Code → Insert inferred types** to make inferred types explicit. Review multi-file edits in the diff before applying them. **Mod+Z** undoes a grouped change. Under **View → Preferences → Editor**, **Apply verified fixes** controls automatic repairs. These require a passing baseline, preserved tests and a successful recheck. Repairs update the editor buffer. Save explicitly to write the file.
+
+### Organize the editor
+
+Pin a tab to keep it during bulk close actions. Choose **View → Split right** or **Split down** to compare two files. Use **Move tab to other group** to place the active tab in the other pane. **Recent locations** includes a source preview so you can return to a specific edit in a long file.
+
+### Write a live template
+
+Open **Code → Live templates**. Choose Cradle and add an abbreviation such as `twice`. Use this template body.
+
+```text
+const ${1:double} = (${2:x}: number) -> number -> $2 * 2$0
+```
+
+Save it, type the abbreviation in the editor and press **Tab**. Replace `double`, then press **Tab** again and type a parameter name. Both uses update together. **Shift+Tab** returns to the previous field. The last Tab takes you to `$0`. For a selection, **Code → Surround with** uses templates containing `$SELECTION`.
+
+### Change parameters and recover an edit
+
+Use **Mod+F6** on a Cradle function to rename or reorder existing parameters. Inspect the declaration and the updated calls before applying the checked change. Impulse declines edits where it cannot safely preserve argument evaluation. **Mod+Z** undoes the group.
+
+Before a larger experiment, label the active file with **Mod+Alt+B**. Use **Project → Local history** to find that snapshot by label or code. Select only the changes you want back and choose **Restore in editor**. Review the result and save to update the file. Local history is useful for recovering edits on this device. Use Git and a separate backup for long-term storage.
 
 ## Connect files and tools
 

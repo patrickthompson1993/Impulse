@@ -1,6 +1,7 @@
 
-let checkTimer,repairTimer
+let checkTimer,repairTimer,lastEditAt
 function scheduleCheck(delay){
+  lastEditAt=performance.now()
   clearTimeout(repairTimer)
   S.checkToken++
   S.pending=true
@@ -117,7 +118,7 @@ async function checkProject(force=false){
     repairTimer=setTimeout(()=>{
       if(S.prefs.autoFix&&token===S.checkToken&&!S.active?.composing&&!dialog.open)
         quickFix(issue,true).catch(fault)
-    },kernel.repairDelay(current()?.source.length||0))
+    },kernel.repairDelay(lastEditAt==null?0:performance.now()-lastEditAt))
   }
   return !!info?.ok
 }
@@ -180,11 +181,13 @@ async function runNamed(name=S.selected,debug=false,configure=false){
   if(configure||entry.params.length&&!S.runArgs[entry.name])return showArguments(entry,debug)
   return runTarget(entry.name,S.runArgs[entry.name]||[],true,debug)
 }
-function showArguments(entry,debug){
+function showArguments(entry,debug,profile=null){
+  if(profile&&(!entry||entry.signature!==profile.signature||!S.targets.includes(entry.name)))
+    throw Error('The saved function signature changed. Save new inputs for the current function.')
   const which=dropdown('Run target',S.targets,entry.name,name=>showArguments(symbolNamed(name),debug))
-  const body=box('modalBody stack',which,highlighted(entry.signature))
+  const body=box('modalBody stack runForm',which,highlighted(entry.signature))
   const inputs=entry.params.map((p,i)=>{
-    const value=S.runArgs[entry.name]?.[i]??defaultValue(p)
+    const value=profile?.args[i]??S.runArgs[entry.name]?.[i]??defaultValue(p)
     const input=field(p.name,p.type==='text'?value:JSON.stringify(value),'JSON')
     body.append(el('label','stack',p.name+' · '+p.type,input))
     return input
@@ -194,13 +197,15 @@ function showArguments(entry,debug){
     if(p.type==='text')return inp.value
     try{return JSON.parse(inp.value)}catch{inp.focus();throw Error('Enter a '+p.type+' value for '+p.name+'.')}
   })
+  body.prepend(profileControls(profile,()=>({target:entry.name,signature:entry.signature,args:parse()}),
+    saved=>showArguments(saved?symbolNamed(saved.target):entry,debug,saved)))
   const apply=async execute=>{
     const args=parse()
     S.runArgs[entry.name]=args;S.selected=entry.name;closeDialog();renderBar()
     if(execute)await runTarget(entry.name,args,true,debug)
   }
   const run=button(debug?'Debug':'Run',()=>apply(true),'primary',debug?'bug':'play')
-  body.onkeydown=e=>{if(e.key==='Enter')run.click()}
+  body.onkeydown=e=>{if(e.key==='Enter'&&inputs.includes(e.target)&&!e.isComposing)run.click()}
   modal('Run configuration',body,box('modalFoot',button('Set target',()=>apply(false),'soft'),run))
   if(inputs[0])inputs[0].select()
 }

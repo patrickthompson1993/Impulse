@@ -29,7 +29,8 @@ function renderBar(){
     const items=(S.targets||[]).map(name=>[name,name===S.selected?'check':'function',()=>{
       S.selected=name;renderBar();renderRight()
     }])
-    menu(e.currentTarget,[['Run configuration…','knobs',()=>dispatch('configure')],null,...items])
+    const saved=runProfiles().map(p=>[p.name,'save',()=>chooseRunProfile(p)])
+    menu(e.currentTarget,[['Run configuration…','knobs',()=>dispatch('configure')],...saved,null,...items])
   },'target')
   config.append(icon('down'));config.title='Run configurations'
   const run=buttonCmd('run','Run '+(S.selected||'program'),'play','go')
@@ -86,7 +87,7 @@ function installGrip(grip,kind) {
   grip.setAttribute('aria-label','Resize '+kind)
   grip.tabIndex=0
   const delta=(initial,shift)=>{
-    if(kind==='zoom')S.prefs.zoom=bounded(initial+shift/$('#editors').clientWidth,.23,.77)
+    if(kind==='zoom')S.prefs.zoom=bounded(initial+shift/Math.max(1,horizontal?$('#editors').clientWidth:$('#editors').clientHeight),.23,.77)
     else S.prefs[kind]=bounded(initial+shift*(kind==='sidebar'?1:-1),kind==='sidebar'?174:kind==='inspector'?234:85,horizontal?innerWidth*.44:Math.max(108,innerHeight-300))
     applySizes()
   }
@@ -313,7 +314,7 @@ function rowsIn(parent,items,make,name,cursor=null) {
 }
 function outline(){
   const defs=S.symbols.filter(d=>d.path===activePath()).sort((a,b)=>a.start-b.start)
-  const content=box('outline',box('subhead',icon('outline'),'Structure',grow(),buttonCmd('symbol','','search')))
+  const content=box('outline',box('subhead',icon('outline'),'Structure',grow(),buttonCmd('structure','','search')))
   const scroll=box('outlineScroll')
   rowsIn(scroll,defs,s=>{
     const item=button(shortName(s.name),()=>navigate(s),'symbolEntry',symbolGlyph(s))
@@ -328,7 +329,7 @@ function outline(){
 function renderSide(quiet=false){
   const side=$('#side'),key=S.layout.side
   if(!key)return
-  if(quiet&&['search','git'].includes(key)&&side.querySelector('input:focus,textarea:focus'))return
+  if(quiet&&['search','git','history'].includes(key)&&side.querySelector('input:focus,textarea:focus'))return
   const previous=side.querySelector('.tree')
   const old=previous&&{project:previous.project,active:previous.dataset.active,scrollTop:previous.scrollTop}
   const focus=previous?.contains(document.activeElement)?document.activeElement.dataset.path:null

@@ -24,16 +24,40 @@ const words = () -> Vocabulary -> Vocabulary {
     verbs: ["GET", "POST", "PUT", "PATCH", "DELETE"]
 }
 
+// Each template has editable numbered fields. Reusing a number links the edits.
 const snippets = () -> Template[] -> [
-    { label: "const", detail: "Typed function", body: "const transform = (value: number) -> number -> value * 2" },
-    { label: "test", detail: "Test block", body: "test \"expected result\" {\n    main() == 42\n}" },
-    { label: "record", detail: "Record type", body: "record Point { x: number, y: number }" },
-    { label: "class", detail: "Class with a private field", body: "class Monitor(private limit: number) {\n    healthy = () -> bool -> this.limit > 0\n}" },
-    { label: "match", detail: "Pattern matching", body: "match value {\n    0 -> 1,\n    _ -> 0,\n}" },
-    { label: "use library", detail: "Import library", body: "use library math" },
-    { label: "use service", detail: "Import service", body: "use service motion" },
-    { label: "main", detail: "Application entry", body: "const main = () -> number -> 42\nexport { main }" }
+    { label: "const", detail: "Typed function", body: "const ${1:transform} = (${2:value}: ${3:number}) -> $3 -> $2 * ${4:2}$0" },
+    { label: "test", detail: "Test block", body: "test \"${1:expected result}\" {\n    ${2:main()} == ${3:42}\n}$0" },
+    { label: "record", detail: "Record type", body: "record ${1:Point} { ${2:x}: ${3:number}, ${4:y}: $3 }$0" },
+    { label: "class", detail: "Class with a private field", body: "class ${1:Monitor}(private ${2:limit}: number) {\n    ${3:healthy} = () -> bool -> this.$2 > ${4:0}\n}$0" },
+    { label: "match", detail: "Pattern matching", body: "match ${1:value} {\n    ${2:0} -> ${3:1},\n    _ -> ${4:0},\n}$0" },
+    { label: "use library", detail: "Import library", body: "use library ${1:math}$0" },
+    { label: "use service", detail: "Import service", body: "use service ${1:motion}$0" },
+    { label: "main", detail: "Application entry", body: "const main = () -> number -> ${1:42}\nexport { main }$0" },
+    { label: "if", detail: "Surround with a condition", body: "if ${1:condition} { $SELECTION } else { ${2:0} }$0" },
+    { label: "abs", detail: "Absolute value", body: "abs($SELECTION)$0" }
 ]
+const forJava = () -> Template[] -> [
+    { label: "psvm", detail: "Main method", body: "public static void main(String[] args) {\n    $0\n}" },
+    { label: "sout", detail: "Print a value", body: "System.out.println(${1:value});$0" },
+    { label: "fori", detail: "Indexed loop", body: "for (int ${1:i} = 0; $1 < ${2:10}; $1++) {\n    $0\n}" },
+    { label: "if", detail: "Surround with a condition", body: "if (${1:condition}) {\n    $SELECTION\n}$0" }
+]
+const forKotlin = () -> Template[] -> [
+    { label: "main", detail: "Main function", body: "fun main() {\n    $0\n}" },
+    { label: "println", detail: "Print a value", body: "println(${1:value})$0" },
+    { label: "fori", detail: "Indexed loop", body: "for (${1:i} in 0 until ${2:10}) {\n    $0\n}" },
+    { label: "if", detail: "Surround with a condition", body: "if (${1:condition}) {\n    $SELECTION\n}$0" }
+]
+const catalog = (language: text) -> Template[] -> match language {
+    "java" -> forJava(),
+    "kotlin" -> forKotlin(),
+    "cradle" -> snippets(),
+    _ -> [],
+}
+test "templates match the language" {
+    catalog("java")[0].label == "psvm" && catalog("kotlin")[0].label == "main" && catalog("cradle")[0].label == "const"
+}
 
 const priority = (fnItem: Candidate, project: text) -> number -> {
     let entry = fnItem.name == "main" || fnItem.name.endsWith(".main")
@@ -49,7 +73,38 @@ const smallType = (kind: text) -> text -> if kind == "f64" { "number" } else { k
 const callSignature = (name: text, inputs: text[], output: text) -> text ->
     name + "(" + inputs.join(", ") + ") -> " + smallType(output)
 
-export { words, snippets, targets, smallType, callSignature }
+// Chapter anchors are shared by the searchable offline guide and Markdown.
+const dataTopic = (word: text) -> text -> match word {
+    "number" | "bool" | "f64" | "void" -> "types-and-completion",
+    "text" | "trim" | "split" | "lower" | "upper" | "startsWith" | "endsWith" -> "text-and-tags",
+    "record" | "map" | "filter" | "sortBy" | "take" | "sortByDescending" | "List" | "data" -> "records-and-lists",
+    "web" | "Request" | "Response" | "controller" | "jsonBody" | "jsonResponse" -> "web-handlers",
+    _ -> "",
+}
+const runtimeTopic = (word: text) -> text -> match word {
+    "use" | "library" | "service" | "export" -> "connections",
+    "realtime" | "simulation" | "step" | "budget" | "state" -> "timing-and-simulations",
+    "async" | "join" | "parallel" | "batch" | "output" -> "async-and-batch",
+    "expose" | "tool" -> "agent-tools",
+    _ -> dataTopic(word),
+}
+const topic = (word: text) -> text -> match word {
+    "const" | "fn" | "return" -> "your-first-function",
+    "test" | "E_TEST" | "E_RESULT" -> "tests-and-diagnostics",
+    "if" | "else" | "match" | "true" | "false" | "let" | "var" -> "values-and-conditions",
+    "repeat" | "next" | "for" | "while" -> "bounded-loops",
+    "latch" | "swap" | "reset" | "read" | "watch" -> "shared-state-with-a-latch",
+    "class" | "interface" | "extends" | "implements" | "private" | "override" | "this" | "mut" | "new" -> "classes-and-interfaces",
+    _ -> runtimeTopic(word),
+}
+export { words, snippets, catalog, targets, smallType, callSignature, topic }
+
+test "guide opens editable examples for declarations and tests" {
+    topic("const") == "your-first-function" && topic("test") == "tests-and-diagnostics"
+}
+test "guide follows the token under the caret" {
+    topic("latch") == "shared-state-with-a-latch" && topic("map") == "records-and-lists" && topic("velocity") == ""
+}
 test "keyword palette" { words().keywords.includes("const") && words().types.includes("number") }
 test "entry outranks a local helper" {
     let options = [Candidate { name: "kit.sum", kind: "tool", arguments: 0, project: "kit" },

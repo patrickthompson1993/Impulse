@@ -16,3 +16,21 @@
 .jvmTaskList small{overflow:hidden;text-overflow:ellipsis}
 .jvmTaskList .choice{font-family:var(--mono);font-size:12px}
 @media(max-width:660px){.jvmPanel{padding:8px}.jvmPanel .soft,.jvmPanel .primary{padding:4px 6px}.jvmSplit{display:flex;flex-direction:column}}
+
+.jvmForm{width:min(510px,94vw);gap:12px}
+.jvmFormGroup{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
+.jvmFormGroup[hidden],.jvmForm [role=alert]:empty{display:none}
+.jvmForm .stack{gap:6px}
+.jvmForm .stack :is(select,input){min-width:0;width:100%}
+.jvmTask .choice{flex:1;min-width:0;overflow-wrap:anywhere}
+@media(max-width:540px){.jvmFormGroup{grid-template-columns:1fr}}
+
+.jvmTraceDialog{width:min(930px,95vw)}
+.jvmTraceBody{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.jvmTraceInput{box-sizing:border-box;padding:14px 18px;width:100%;min-height:74px;height:min(17vh,155px);font:12px/1.6 var(--mono);background:var(--bg);border:none;border-bottom:1px solid var(--line);color:var(--ink);resize:vertical}
+.jvmTraceBody .navGrid{min-height:130px;height:min(390px,50vh)}
+.jvmTraceEntry{display:grid;gap:4px;min-width:0}
+.jvmTraceEntry code{white-space:normal;overflow-wrap:anywhere;text-align:left}
+.jvmTraceBody .navOption.active{background:var(--accent-bg);color:var(--accent)}
+
+.jvmTraceBody .navPreview>.row{padding:12px 16px 2px}

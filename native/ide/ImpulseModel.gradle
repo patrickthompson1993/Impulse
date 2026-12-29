@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+// Loaded for a single, user-requested sync or debug operation. Nothing here
+// is installed into ~/.gradle, and resolving a JavaExec never runs its actions.
+import groovy.json.JsonOutput
+import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.SourceSetContainer
+
+if (gradle.parent == null) {
+    gradle.projectsEvaluated { build ->
+        def root = build.rootProject
+        def debugPath = System.getProperty('impulse.debugTask')
+        def destination = new File(System.getProperty('impulse.model'))
+        def launch = debugPath ? root.tasks.findByPath(debugPath) : null
+        if (debugPath && !(launch instanceof JavaExec)) {
+            throw new GradleException("Choose a JavaExec task, such as :app:run, in Configure. Selected: " + debugPath)
+        }
+        def projects = root.allprojects.findAll { p ->
+            p.extensions.findByType(SourceSetContainer)?.findByName('main') != null
+        }
+        def sets = projects.collectMany { p ->
+            p.extensions.getByType(SourceSetContainer).findAll { it.name in ['main', 'test'] } as List
+        }
+        root.tasks.register('impulseResolveWorkspace') { resolver ->
+            if (launch != null) {
+                resolver.dependsOn(launch.classpath)
+            } else {
+                sets.each { source -> resolver.dependsOn(source.output) }
+            }
+            resolver.doLast {
+                def home = root.projectDir.toPath().toAbsolutePath().normalize()
+                def relative = { file ->
+                    def path = file.toPath().toAbsolutePath().normalize()
+                    path.startsWith(home) ? home.relativize(path).toString() : null
+                }
+                def modules = projects.collect { p ->
+                    def main = p.extensions.getByType(SourceSetContainer).getByName('main')
+                    def dirs = main.allSource.srcDirs.collect(relative).findAll { it != null }.sort()
+                    def deps = p.configurations.getByName(main.compileClasspathConfigurationName).allDependencies
+                    def links = deps.withType(org.gradle.api.artifacts.ProjectDependency).collect { d ->
+                        d.hasProperty('path') ? d.path : d.dependencyProject.path
+                    }
+                    [name: p.path, roots: dirs, links: links.unique().sort()]
+                }
+                def files = launch != null ? launch.classpath.files :
+                    sets.collectMany { source -> (source.output.files + source.compileClasspath.files) as List }.unique()
+                def data = [entry: launch?.mainClass?.orNull ?: '', modules: modules,
+                            classpath: files.collect { it.absolutePath }]
+                destination.setText(JsonOutput.toJson(data), 'UTF-8')
+            }
+        }
+    }
+}

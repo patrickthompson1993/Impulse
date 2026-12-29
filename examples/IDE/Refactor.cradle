@@ -55,6 +55,10 @@ const change = (site: Site, value: text) -> Edit ->
         text: if site.key == "" { value } else { site.key + ": " + value } }
 const insertAt = (site: Site, offset: number, value: text) -> Edit ->
     Edit { path: site.path, start: offset, end: offset, text: value }
+// The declaration and every call site use the same permutation. Source
+// fragments retain their original spelling, including Unicode operators.
+const rearrange = (values: text[], order: number[]) -> text[] -> order.map(index -> values[index])
+
 const replaceSites = (sites: Site[], value: text) -> Edit[] -> sites.map(site -> change(site, value))
 // The scanner excludes comments and string literals. A colon only marks
 // a return type immediately after the parameter list.
@@ -132,7 +136,7 @@ const formatLine = (line: Line) -> text -> {
 const format = (lines: Line[]) -> text[] -> lines.map(line -> formatLine(line))
 
 export { Candidate, Lookup, Site, Edit, Parameter, Selection, Line,
-    ArrowSite, arrowEdits, resolveAll, nameError, inlineError, replaceSites, inlineValue, extractError, extractFunction, extractVariable, format }
+    ArrowSite, arrowEdits, resolveAll, nameError, inlineError, rearrange, replaceSites, inlineValue, extractError, extractFunction, extractVariable, format }
 
 const outer = Candidate { id: 0, start: 0, end: 40, depth: 0 }
 const inner = Candidate { id: 1, start: 10, end: 20, depth: 1 }
@@ -164,6 +168,11 @@ test "convert only return annotations" {
         ArrowSite { site: spot, token: ":", previous: ")", left: true, right: false }
     ])
     edits.length == 1 && edits[0].text == " ->"
+}
+test "the same order at each call site" {
+    let order = [2, 0, 1]
+    return rearrange(["a: number", "b: number", "c: number"], order).join(", ") == "c: number, a: number, b: number" &&
+        rearrange(["u × 2", "v", "w"], order).join(", ") == "w, u × 2, v"
 }
 test "unary arithmetic" { formatLine(Line { tokens: ["return","-","x","*","(","y","+","1",")"], indent: "    ", comment: "" }) == "    return -x * (y + 1)" }
 test "preserve text and comment" { formatLine(Line { tokens: ["const","s","=","\"a  b\""], indent: "", comment: "// c" }) == "const s = \"a  b\" // c" }

@@ -20,6 +20,7 @@ public final class ImpulseProbe {
     private final List<Point> points = new ArrayList<>();
     private final BlockingQueue<String> messages = new LinkedBlockingQueue<>(256);
     private final BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    private final List<BreakpointRequest> temporary = new ArrayList<>();
     private final Set<String> installed = new HashSet<>();
     private volatile Process child;
     private VirtualMachine vm;
@@ -77,7 +78,9 @@ public final class ImpulseProbe {
         for (int i=1; i+2<parts.length && i<3000; i+=3)
             points.add(new Point(decode(parts[i]),Integer.parseInt(parts[i+1]),decode(parts[i+2])));
         if (requests!=null) {
-            requests.deleteAllBreakpoints();
+            List<BreakpointRequest> permanent = new ArrayList<>(requests.breakpointRequests());
+            permanent.removeAll(temporary);
+            if (!permanent.isEmpty()) requests.deleteEventRequests(permanent);
             atEntry=false;
             for (ReferenceType type:vm.allClasses())
                 if (type.isPrepared() && !type.isAbstract() && !type.name().startsWith("java.")) install(type);
@@ -109,9 +112,13 @@ public final class ImpulseProbe {
             for (Point p:points) {
                 boolean exact=paths.stream().anyMatch(s -> matches(p.path,s));
                 if (!exact && paths.stream().noneMatch(s -> matches(p.path,Path.of(s).getFileName().toString()))) continue;
+                // Kotlin can emit several bytecode ranges for the same source
+                // line around an inline function. Stop once per method, while
+                // keeping distinct lambdas and methods on that line debuggable.
+                Set<Method> bound = new HashSet<>();
                 for (Location l:type.locationsOfLine(p.line)) {
-                    // Kotlin may map inlined code to another source file.
-                    if (matches(p.path,path(l)) || !exact && matches(p.path,l.sourceName())) breakpoint(l,p.condition);
+                    if ((matches(p.path,path(l)) || !exact && matches(p.path,l.sourceName())) && bound.add(l.method()))
+                        breakpoint(l,p.condition);
                 }
             }
         } catch (AbsentInformationException | ClassNotPreparedException | ObjectCollectedException ignored) {}
@@ -179,7 +186,49 @@ public final class ImpulseProbe {
             return true;
         }
     }
+    // Bind just the requested source line in prepared classes. If a blank
+    // line or unloaded class has no executable locations we stay suspended.
+    // A one-shot request is separate from user breakpoints and conditions.
+    private void runToCursor(String source, int line) {
+        String base = source.substring(source.lastIndexOf('/')+1);
+        Set<Location> targets = new LinkedHashSet<>();
+        Set<String> matches = new HashSet<>();
+        outer: for (ReferenceType type : vm.allClasses()) {
+            if (!type.isPrepared() || type instanceof ArrayType) continue;
+            for (String excluded : SKIP)
+                if (type.name().startsWith(excluded.substring(0,excluded.length()-1))) continue outer;
+            try {
+                if (!type.sourceNames(null).contains(base)) continue;
+                for (Location loc : type.locationsOfLine(line)) {
+                    String origin = path(loc);
+                    if (!base.equals(loc.sourceName())) continue;
+                    // Also support a project root that is a package directory.
+                    if (!source.equals(base) && !matches(source,origin) && !origin.equals(base)) continue;
+                    matches.add(origin);
+                    targets.add(loc);
+                }
+            } catch (AbsentInformationException | ClassNotPreparedException | ObjectCollectedException ignored) {}
+        }
+        if (targets.isEmpty() || matches.size()!=1 || targets.size()>256) {
+            send("\"event\":\"cursorRejected\",\"message\":\"Choose an executable line in a single loaded source file. The program is still paused.\"");
+            return;
+        }
+        for (Location loc : targets) {
+            BreakpointRequest b=requests.createBreakpointRequest(loc);
+            b.addThreadFilter(current);
+            b.putProperty("condition","");
+            b.setSuspendPolicy(EventRequest.SUSPEND_ALL);
+            temporary.add(b);
+            b.enable();
+        }
+        send("\"event\":\"cursorRunning\"");
+        pending.resume(); pending=null; current=null;
+    }
     private void pause(ThreadReference thread,EventSet set,String reason) throws Exception {
+        if (!temporary.isEmpty()) {
+            requests.deleteEventRequests(new ArrayList<>(temporary));
+            temporary.clear();
+        }
         current=thread; pending=set;
         if (!requests.stepRequests().isEmpty()) requests.deleteEventRequests(new ArrayList<>(requests.stepRequests()));
         StringJoiner stack=new StringJoiner(",","[","]");
@@ -210,6 +259,11 @@ public final class ImpulseProbe {
             return;
         }
         if (pending==null) return;
+        if (msg.startsWith("runToCursor\t")) {
+            String[] fields=msg.split("\t",-1);
+            runToCursor(decode(fields[1]), Integer.parseInt(fields[2]));
+            return;
+        }
         if (!msg.equals("resume")) {
             int depth=switch(msg) {
                 case "stepInto" -> StepRequest.STEP_INTO;
@@ -244,7 +298,7 @@ public final class ImpulseProbe {
                 if (event instanceof ClassPrepareEvent e) install(e.referenceType());
                 if (pending!=null) continue;
                 if (event instanceof BreakpointEvent e && condition(e.thread(),(String)e.request().getProperty("condition")))
-                    pause(e.thread(),events,"Breakpoint");
+                    pause(e.thread(),events,temporary.contains(e.request())?"Run to Cursor":"Breakpoint");
                 else if (event instanceof StepEvent e) pause(e.thread(),events,"Step");
                 else if (event instanceof ExceptionEvent e) pause(e.thread(),events,"Uncaught "+e.exception().referenceType().name());
             }

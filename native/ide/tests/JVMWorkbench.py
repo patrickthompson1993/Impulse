@@ -38,6 +38,13 @@ def check(app):
         demo = root / 'Demo'
         shutil.copytree(java / 'src/relay', demo)
         shutil.copytree(java / 'test', demo / 'test')
+        # Same name and arity. Only the double overload is used by Main.
+        momentum = demo / 'Momentum.java'
+        momentum.write_text(momentum.read_text().rstrip()[:-1] + """
+    public static int transfer(int speed, int gain) { return speed * gain; }
+    static int integerUse() { return transfer(1, 2); }
+}
+""")
         result = subprocess.run([exe,'--check-window',demo/'Momentum.java'], capture_output=True, text=True, timeout=45)
         print(result.stdout.strip())
         if result.returncode or 'JVM WORKBENCH PASS' not in result.stdout:

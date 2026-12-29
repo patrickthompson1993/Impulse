@@ -20,7 +20,7 @@ function scrollIntoView(pane) {
 }
 class Pane {
   constructor(){
-    this.doc=null;this.folds=new Map();this.tabs=[];this.views=new Map()
+    this.doc=null;this.folds=new Map();this.tabs=[];this.pins=new Set();this.views=new Map()
     this.matches=[];this.multi=[];this.fields=[];this.pool=[]
     this.strip=box('tabs');this.crumb=box('crumb')
     this.live=box('liveStrip');this.live.hidden=true
@@ -39,7 +39,7 @@ class Pane {
     this.empty=box('emptyPane')
     this.root=box('pane',this.strip,this.crumb,this.live,this.holder,this.surface,this.empty)
     $('#editors').append(this.root)
-    this.focus=()=>{if(S.active!==this){clearAssist();S.active=this;renderTabs();renderSide();checkProject().catch(fault)}this.caret()}
+    this.focus=()=>{if(S.active!==this){clearAssist();trackVisit(S.active);S.active=this;trackVisit(this);renderTabs();renderSide();checkProject().catch(fault)}this.caret()}
     input.onfocus=this.focus
     input.onblur=()=>{if(!$('#suggest').matches(':hover'))clearAssist()}
     input.onscroll=()=>{this.refresh();if(S.active===this)scrollAssist(this)}
@@ -48,7 +48,7 @@ class Pane {
     input.onclick=e=>{this.selectionChanged();if(this.pointer)dispatch('definition')}
     input.onmousemove=e=>this.hover(e)
     input.onmouseleave=()=>{clearTimeout(this.hoverDelay);hideTip()}
-    input.oncontextmenu=e=>{e.preventDefault();this.focus();menu(e,['definition','peek','references','documentation',null,'rename','extractVariable','extractFunction','inlineConstant','quickFix','format','arrows',null,'comment','fold','bookmark','breakpoint',null,'eval','run','liveValues','debug'])}
+    input.oncontextmenu=e=>{e.preventDefault();this.focus();menu(e,['definition','peek','references','hierarchy','affectedTests','documentation','contextGuide',null,'liveTemplates','surround','changeSignature','rename','extractVariable','extractFunction','inlineConstant','quickFix','format','arrows',null,'comment','fold','bookmark','breakpoint','runToCursor',null,'eval','run','liveValues','debug'])}
     input.onkeydown=e=>{if(!e.isComposing)this.key(e)}
     input.onkeyup=()=>this.selectionChanged()
     input.onbeforeinput=e=>{
@@ -169,20 +169,20 @@ class Pane {
     const after=spanAt(ink.selectionStart+start-patch.start,ink.selectionEnd+start-patch.start)
     this.edit(start,end,patch.text,after,e.inputType==='insertText'?'typing':'edit',this.before,true)
     this.before=null
-    if(!this.composing&&e.inputType==='insertText'&&e.data&&hasLanguage(this.doc.path)&&S.prefs.complete)
-      scheduleComplete(this,e.data)
   }
   edit(start,end,text,after=spanAt(start+text.length),mode='edit',before=this.range(),native=false){
     const doc=this.doc
     if(!doc)return
     before=before||this.range()
+    const change=this.fields.length&&fieldChange(this.fields,doc.source,start,end,text,after)
+    if(change){
+      ;({start,end,text,after}=change)
+      if(change.mirrored){native=false;mode='edit'}
+    }
     const first=doc.row(start),last=doc.row(end)
     if(!doc.apply(start,end,text,before,after,mode))return
     clearAssist()
-    this.fields=this.fields.filter(f=>f.end>=start).map(f=>({
-      start:f.start<end||f.start===start?f.start:f.start+text.length-(end-start),
-      end:kernel.move(f.end,start,end,text.length)
-    }))
+    this.fields=change?change.next:[]
     this.multi=[];this.matches=[]
     if(this.folds.size){
       const delta=doc.row(start+text.length)-last, folds=new Map()
@@ -195,8 +195,10 @@ class Pane {
     if(native&&!this.proj.items.length)this.proj=projectText(doc,this.folds)
     else this.sync(after)
     if(!native)scrollIntoView(this)
-    onChanged(doc,this)
+    const assist=mode==='typing'&&wantsCompletion(this,text,after.start)
+    onChanged(doc,this,assist)
     this.caret()
+    if(assist)scheduleComplete(this,text)
   }
   rewind(redo=false) {
     const doc=this.doc, key=redo?'redo':'undo'
@@ -228,12 +230,8 @@ class Pane {
     }
     if(key==='Tab'){
       e.preventDefault()
-      if(this.fields.length){
-        const at=this.fields.findIndex(f=>f.start<=start&&f.end>=end),item=this.fields[at+(e.shiftKey?-1:1)]
-        if(item)this.select(item.start,item.end)
-        else {const done=this.fields.at(-1).end;this.fields=[];this.select(done+(input[done]===')'?1:0))}
-        return
-      }
+      if(this.fields.length)return nextTemplateStop(this,e.shiftKey)
+      if(!e.shiftKey&&expandAbbreviation(this))return
       if(start!==end||e.shiftKey){this.lines(e.shiftKey?'outdent':'indent');return}
       const col=textColumn(input.slice(doc.starts[row],start))
       this.edit(start,end,' '.repeat(kernel.nextIndent(col,S.prefs.indent)-col));return
@@ -388,6 +386,8 @@ class Pane {
       const currentLine=selected===row
       const focusLine=S.currentLine?.line===no&&S.currentLine?.path===doc.path
       const rangeMarks=[]
+      for(const f of this.fields)if(f.start<until&&f.end>startOfLine&&!f.final)
+        rangeMarks.push({start:f.start-startOfLine,end:f.end-startOfLine,cls:f.mirror?'tplMirror':'tplStop'})
       for(const m of matches)if(m.start<until&&m.end>startOfLine)
         rangeMarks.push({start:m.start-startOfLine,end:m.end-startOfLine,cls:m.cls||'found'})
       const warning=marks.find(m=>m.line===no)
@@ -458,7 +458,7 @@ class Pane {
     for(const m of S.problems.filter(d=>d.path===this.doc.path))g.fillRect(0,(m.line-1)*h,width,2)
   }
 }
-function onChanged(doc,origin) {
+function onChanged(doc,origin,assist=false) {
   S.generation++
   invalidateValues()
   // Other views of this buffer only need the changed text and their own cursor.
@@ -467,7 +467,8 @@ function onChanged(doc,origin) {
   S.trace=null;S.currentLine=null
   for(const item of document.querySelectorAll('[data-doc]'))if(item.dataset.doc===doc.path)item.classList.toggle('dirty',doc.dirty)
   document.title=(dirty().length?'● ':'')+fileName(activePath())+' — Impulse for Cradle'
-  scheduleCheck(kernel.analysisDelay(doc.source.length))
+  const busy=S.pending||origin?.composing||!!compiler?.jobs?.size
+  scheduleCheck(kernel.editDelay(doc.source.length,!!busy,assist))
 }
 function renderTabs(){
   for(const pane of S.panes){
@@ -479,15 +480,29 @@ function renderTabs(){
       const doc=S.space.docs.get(path)
       if(!doc)continue
       const active=path===pane.doc?.path,tab=box('tab'+(active?' active':'')+(doc.dirty?' dirty':''))
+      const pinned=pane.pins.has(path)
+      tab.classList.toggle('pinned',pinned)
       tab.dataset.doc=path;tab.title=doc.external?'External change · '+path:path
       const opener=button(fileName(path),()=>openDoc(path,pane),'tabLabel',fileGlyph(path))
       opener.setAttribute('role','tab');opener.setAttribute('aria-selected',String(active))
       const close=ib('Close '+path,'x',()=>closeTab(pane,path),'tabClose')
       tab.append(opener)
       if(doc.external)tab.append(ib('Compare external changes','warning',()=>compareDisk(doc)))
-      tab.append(close);strip.append(tab)
+      if(pinned)tab.append(ib('Unpin '+path,'pin',()=>togglePin(pane,path),'tabPin'))
+      else tab.append(close)
+      strip.append(tab)
       tab.onauxclick=e=>{if(e.button===1)closeTab(pane,path).catch(fault)}
-      tab.oncontextmenu=e=>{e.preventDefault();menu(e,[['Close','x',()=>closeTab(pane,path)],['Close others','collapse',()=>closeOthers(pane,path)],null,['Open in split','split',()=>splitView(path)],['Copy path','copy',()=>copyText(path)]])}
+      tab.oncontextmenu=e=>{
+        e.preventDefault()
+        menu(e,[
+          [pinned?'Unpin tab':'Pin tab','pin',()=>togglePin(pane,path)],null,
+          ['Close','x',()=>closeTab(pane,path)],['Close others','collapse',()=>closeOthers(pane,path)],
+          ['Close unpinned tabs','x',()=>closeOthers(pane,'')],null,
+          ['Split right','split',()=>splitView(path,'right',pane)],['Split down','splitDown',()=>splitView(path,'down',pane)],
+          ['Move to other group','swap',()=>moveTab(pane,path)],null,
+          ['Copy path','copy',()=>copyText(path)]
+        ])
+      }
       tab.draggable=true;tab.ondragstart=e=>{e.dataTransfer.setData('text/x-impulse',path)}
       tab.ondragover=e=>e.preventDefault()
       tab.ondrop=e=>{
@@ -495,13 +510,14 @@ function renderTabs(){
         const src=e.dataTransfer.getData('text/x-impulse')
         if(!pane.tabs.includes(src)||path===src)return
         const index=pane.tabs.indexOf(path)
+        if(pane.pins.has(path)!==pane.pins.has(src))return
         pane.tabs.splice(pane.tabs.indexOf(src),1);pane.tabs.splice(index,0,src);renderTabs()
       }
       if(active)selected=tab
     }
     pane.root.classList.toggle('focused',pane===S.active)
     const tool=S.panes.length>1?ib('Close split','x',()=>removeSplit(pane)):ib('Split editor','split',()=>splitView(pane.doc?.path))
-    pane.strip.replaceChildren(strip,tool,ib('Editor actions','more',e=>menu(e,['new','save','closeOthers','format','types','arrows','split','zen','settings'])))
+    pane.strip.replaceChildren(strip,tool,ib('Editor actions','more',e=>menu(e,['new','save','pinTab','closeOthers','closeUnpinned',null,'recents','locations','structure',null,'format','types','arrows',null,'splitRight','splitDown','moveToSplit','zen','settings'])))
     if(selected)selected.scrollIntoView({block:'nearest',inline:'nearest'})
     if(pane.doc){
       const pieces=pane.doc.path.split('/'),crumbs=[button(S.space.name,switchWorkspace,'crumbPart','box')]
@@ -515,29 +531,67 @@ function renderTabs(){
     }
   }
 }
-async function closeOthers(pane=S.active,path=activePath()) {
-  for(const item of [...pane.tabs])if(item!==path)await closeTab(pane,item)
+function togglePin(pane=S.active,path=activePath()){
+  if(!pane.tabs.includes(path))return
+  if(pane.pins.has(path))pane.pins.delete(path)
+  else pane.pins.add(path)
+  pane.tabs=cr('workbench.order',pane.tabs,[...pane.pins])
+  renderTabs()
 }
-async function splitView(path) {
-  if(!path)return
-  if(S.panes.length===2){await openDoc(path,S.panes.find(p=>p!==S.active));return}
-  const pane=new Pane(),gap=box('grab horizontal')
-  pane.root.before(gap)
-  S.panes.push(pane)
-  S.layout=cr('frame.show',S.layout,'split','',true,innerWidth)
-  if(innerWidth<1350)S.layout.right=''
-  if(innerWidth<960)S.layout.side=''
+async function closeOthers(pane=S.active,path=activePath()) {
+  const closing=cr('workbench.dismiss',pane.tabs,[...pane.pins],path)
+  // Close the active file last to avoid mounting each file on the way out.
+  closing.sort((a,b)=>Number(a===pane.doc?.path)-Number(b===pane.doc?.path))
+  for(const item of closing){
+    if(!S.panes.includes(pane)||pane.pins.has(item))break
+    if(!await closeTab(pane,item))break
+  }
+}
+function orientSplit(direction){
+  const down=direction==='down',gap=$('#editors .grab')
+  $('#editors').classList.toggle('stacked',down)
+  gap.className='grab '+(down?'vertical':'horizontal')
   installGrip(gap,'zoom')
+}
+async function splitView(path,direction='',origin=S.active) {
+  if(!path||!S.panes.includes(origin))return
+  let pane=S.panes.find(p=>p!==origin)
+  if(!pane){
+    pane=new Pane()
+    pane.root.before(box('grab'))
+    S.panes.push(pane)
+    S.layout=cr('frame.show',S.layout,'split','',true,innerWidth)
+    if(innerWidth<1350)S.layout.right=''
+    if(innerWidth<960)S.layout.side=''
+    direction||='right'
+  }
+  if(direction)orientSplit(direction)
   renderLayout()
+  // Duplicate the view, including the selection. Folds and scroll can then diverge.
+  const range=origin.doc?.path===path?origin.range():null
   await openDoc(path,pane)
+  if(!S.panes.includes(pane)||pane.doc?.path!==path)return
+  if(range)pane.select(range.start,range.end)
+  return pane
+}
+async function moveTab(origin,path){
+  if(!origin.tabs.includes(path)||origin.tabs.length===1&&S.panes.length===1)return
+  const target=await splitView(path,'',origin)
+  if(!target||!origin.tabs.includes(path))return
+  if(origin.pins.has(path)&&!target.pins.has(path))togglePin(target,path)
+  await closeTab(origin,path,false)
+  if(S.panes.includes(target))target.ink.focus({preventScroll:true})
 }
 function removeSplit(pane=S.active){
   if(S.panes.length!==2)return
   const other=S.panes.find(p=>p!==pane)
   for(const tab of pane.tabs)if(!other.tabs.includes(tab))other.tabs.push(tab)
+  other.pins=new Set([...other.pins,...pane.pins])
+  other.tabs=cr('workbench.order',other.tabs,[...other.pins])
   pane.destroy()
   $('#editors .grab')?.remove()
+  $('#editors').classList.remove('stacked')
   S.panes=[other];S.active=other
   S.layout=cr('frame.show',S.layout,'split','',true,innerWidth)
-  renderLayout();other.ink.focus();checkProject().catch(fault)
+  renderLayout();renderTabs();other.ink.focus();checkProject().catch(fault)
 }

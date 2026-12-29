@@ -42,7 +42,7 @@ async function dispatch(id) {
     if(jvm.handles(id))return await jvm.action(id)
     if(['quick','actions','everywhere','symbol','bookmarks'].includes(id))return palette(id)
     if(['duplicate','moveUp','moveDown','removeLine','comment','indent','outdent'].includes(id))return pane.lines(id)
-    if(['rename','extractVariable','extractFunction','inlineConstant','format','arrows'].includes(id))return await refactorCommand(id)
+    if(['rename','changeSignature','extractVariable','extractFunction','inlineConstant','format','arrows'].includes(id))return await refactorCommand(id)
     if(['definition','references','peek','documentation'].includes(id))return await symbolAction(id)
     switch(id){
       case 'new':return await addFile()
@@ -56,6 +56,14 @@ async function dispatch(id) {
       case 'saveAs':if(doc)return await saveFile(fileName(doc.path),doc.text);break
       case 'export':return await exportProject()
       case 'close':return await closeTab(pane,doc?.path)
+      case 'snapshot':return await labelSnapshot(doc)
+      case 'pinTab':return togglePin()
+      case 'closeUnpinned':return await closeOthers(pane,'')
+      case 'recents':case 'locations':case 'structure':return showNavigator(id)
+      case 'expandSelection':case 'shrinkSelection':case 'matchingBrace':return selectStructure(pane,id)
+      case 'liveTemplates':case 'surround':return showTemplateLibrary(id==='surround')
+      case 'hierarchy':case 'affectedTests':return await showHierarchy(id==='hierarchy'?'callers':'tests')
+      case 'lastEdit':return await jumpToEdit()
       case 'closeOthers':return await closeOthers()
       case 'reopen':if(S.closed.length)return await openDoc(S.closed.shift());break
       case 'undo':case 'redo':return pane.rewind(id==='redo')
@@ -86,6 +94,11 @@ async function dispatch(id) {
         if(doc.bookmarks.has(n))doc.bookmarks.delete(n);else doc.bookmarks.add(n)
         pane.refresh();notify((doc.bookmarks.has(n)?'Bookmarked ':'Cleared bookmark on ')+'line '+n)
       }return
+      case 'runToCursor':
+        if(!S.debugger?.active)return notify('Start a debugging session with F5.')
+        if(!doc||!S.debugger.runToCursor(doc.path,doc.row(pane.range().start)+1))
+          return notify('This line does not run again in the current trace.')
+        return
       case 'stepOver':case 'stepInto':case 'stepOut':case 'stepBack':case 'stop':
         if(!S.debugger?.active)return notify('Start a debugging session with F5.')
         if(id==='stop')return S.debugger.stop()
@@ -106,6 +119,9 @@ async function dispatch(id) {
         if(!docs.markdown)throw Error(docs.error?.message||'No reference returned')
         return await saveFile('Reference.md',docs.markdown,'text/markdown')
       }
+      case 'splitRight':case 'splitDown':return await splitView(doc?.path,id==='splitDown'?'down':'right')
+      case 'moveToSplit':return await moveTab(pane,doc?.path)
+      case 'nextGroup':return S.panes.find(p=>p!==pane)?.ink.focus()
       case 'split':return S.panes.length>1?removeSplit():await splitView(doc?.path)
       case 'toggleSidebar':return showPanel('left',l.side?'':'explorer')
       case 'toggleBottom':return showPanel('bottom',l.bottom?'':'output')
@@ -115,6 +131,7 @@ async function dispatch(id) {
       case 'themes':return impulsePreferences.preferences('colors')
       case 'keys':return shortcutSettings()
       case 'guide':return guide()
+      case 'contextGuide':return guideAtCaret()
       case 'performance':return showMetrics()
       case 'help':return help()
       default:for(const [area,views] of Object.entries(S.views))if(views.some(v=>v.action===id))return showPanel(area,id,true)
@@ -130,6 +147,8 @@ function keyString(e){
 }
 let lastShift=0
 function keyHandler(e) {
+  // A handled chord (such as Shift+Tab) is never a bare double-Shift.
+  if(e.key!=='Shift'||e.metaKey||e.ctrlKey||e.altKey)lastShift=0
   if(!S.active||e.defaultPrevented||e.isComposing||dialog.open)return
   if(e.key==='Escape'){
     if(!$('#menus').hidden){hideMenu();return}
@@ -138,6 +157,7 @@ function keyHandler(e) {
     S.active.ink.focus();return
   }
   if(e.key==='Shift'){
+    if(e.altKey||e.metaKey||e.ctrlKey||e.repeat)return
     if(!e.repeat&&lastShift&&performance.now()-lastShift<330){e.preventDefault();dispatch('everywhere');lastShift=0}
     else lastShift=performance.now()
     return

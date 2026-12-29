@@ -106,7 +106,7 @@ final class JVMJob: @unchecked Sendable {
         action = try args.string("action")
         engine = try args.string("engine")
         guard UUID(uuidString: id) != nil, root.isEmpty || root == activeRoot,
-              ["run","check","test","debug","build","gradle","tasks"].contains(action),
+              ["run","check","test","debug","build","gradle","tasks","sync"].contains(action),
               ["gradle","javac","kotlinc"].contains(engine) else {
             throw IDEError("This JVM request no longer matches the open project.")
         }
@@ -153,6 +153,14 @@ final class JVMJob: @unchecked Sendable {
             let text = try info.string("text")
             guard text.utf8.count <= 65536 else { throw IDEError("Send up to 64 KB of input at a time.") }
             write(debug ? "input\t" + Self.encode(text) + "\n" : text, to: input)
+        } else if debug && op == "runToCursor" {
+            let path = try info.string("path")
+            _ = try Workspace.parts(path)
+            guard path.utf8.count <= 4096, path.hasSuffix(".java") || path.hasSuffix(".kt"),
+                  let line = info["line"] as? Int, (1...10000000).contains(line) else {
+                throw IDEError("Choose a Java or Kotlin source line.")
+            }
+            write("runToCursor\t" + Self.encode(path) + "\t" + String(line) + "\n", to: input)
         } else if debug && ["resume","stepOver","stepInto","stepOut"].contains(op) {
             write(op + "\n", to: input)
         } else { throw IDEError("This process cannot accept that debugger action.") }
@@ -196,7 +204,9 @@ final class JVMJob: @unchecked Sendable {
     }
     private func debugLine(_ row: Data) {
         if let info = (try? JSONSerialization.jsonObject(with: row)) as? Payload {
-            if info["event"] as? String == "paused" { flush(); event(info); return }
+            if let name = info["event"] as? String, ["paused","cursorRunning","cursorRejected"].contains(name) {
+                flush(); event(info); return
+            }
             if let text = info["text"] as? String { output(text); return }
         }
         output(String(decoding: row, as: UTF8.self) + "\n")
@@ -317,13 +327,13 @@ final class JVMJob: @unchecked Sendable {
         }
         try workspace.checkRoot()
         let java = try tools.require("java")
-        if engine == "gradle" { return try gradle(cwd) }
-        guard ["check","build","test","debug","run"].contains(action) else { throw IDEError("Select the Gradle build system.") }
+        if engine == "gradle" { return try gradle(cwd, base, paths) }
+        guard ["check","build","test","debug","run","sync"].contains(action) else { throw IDEError("Select the Gradle build system.") }
         let out = base.appendingPathComponent("classes")
         try fm.createDirectory(at: out, withIntermediateDirectories: false)
         let sources = paths.filter { p in
             (p.hasSuffix(".java") || p.hasSuffix(".kt")) &&
-                (action == "test" || p.range(of: #"(?i)(^|/)(tests?)/|Tests?\.(java|kt)$"#,options: .regularExpression) == nil)
+                (action == "test" || action == "sync" || p.range(of: #"(?i)(^|/)(tests?)/|Tests?\.(java|kt)$"#,options: .regularExpression) == nil)
         }.map { cwd.appendingPathComponent($0).path }
         guard !sources.isEmpty else { throw IDEError("Add a Java or Kotlin source file.") }
         let kotlin = sources.contains { $0.hasSuffix(".kt") }
@@ -336,15 +346,13 @@ final class JVMJob: @unchecked Sendable {
             let status = try execute(kotlinc, ["-java-parameters","-d",out.path] + sources, cwd)
             if status != 0 { return status }
         }
+        if action == "sync" { return try indexJava(cwd,base,paths,classpath) }
         if !javaSources.isEmpty {
             output("Compiling Java…\n")
             let status = try execute(tools.require("javac"), ["-g","-encoding","UTF-8","-proc:none","-cp",classpath,"-d",out.path] + javaSources, cwd)
             if status != 0 { return status }
         }
         if action == "check" || action == "build" { output("Compiled \(sources.count) files.\n"); return 0 }
-        func valid(_ name: String) -> Bool {
-            name.utf8.count <= 512 && name.range(of: #"^[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*\z"#, options: .regularExpression) != nil
-        }
         if action == "test" {
             guard let tests = args["tests"] as? [String], (1...512).contains(tests.count), tests.allSatisfy(valid) else {
                 throw IDEError("Choose a test main or use Gradle for JUnit.")
@@ -360,7 +368,12 @@ final class JVMJob: @unchecked Sendable {
             }
             return result
         }
-        let entry = try args.string("entry")
+        return try launch(java, classpath, cwd, entry:args.string("entry"))
+    }
+    private func valid(_ name: String) -> Bool {
+        name.utf8.count <= 512 && name.range(of: #"^[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*\z"#, options: .regularExpression) != nil
+    }
+    private func launch(_ java: String, _ classpath: String, _ cwd: URL, entry: String) throws -> Int32 {
         let argv = args["args"] as? [String] ?? []
         guard valid(entry), argv.count <= 512, argv.allSatisfy({ !$0.contains("\0") }),
               argv.reduce(0, { $0 + $1.utf8.count }) <= 65536 else { throw IDEError("Check the main class and program arguments.") }
@@ -373,7 +386,75 @@ final class JVMJob: @unchecked Sendable {
         output("Running \(entry)…\n")
         return try execute(java, ["-ea","-cp"] + parameters, cwd, interactive: true)
     }
-    private func gradle(_ cwd: URL) throws -> Int32 {
+    private func indexJava(_ cwd: URL, _ base: URL, _ paths: [String], _ classpath: String) throws -> Int32 {
+        let files = paths.filter { $0.hasSuffix(".java") }
+        if files.isEmpty { output("No Java methods. Kotlin uses the editor source index.\n"); return 0 }
+        guard let helper = probe?.deletingLastPathComponent().appendingPathComponent("ImpulseSymbols.java"),
+              fm.fileExists(atPath: helper.path) else { throw IDEError("The Java symbol resolver is missing.") }
+        let workspace = try Workspace(selection:cwd)
+        let versions = args["versions"] as? [String:String] ?? [:]
+        let input = base.appendingPathComponent("sources.txt"), outputFile = base.appendingPathComponent("symbols.json")
+        func encode(_ value: String) -> String { Data(value.utf8).base64EncodedString() }
+        var manifest = encode(classpath) + "\n"
+        for path in files {
+            if cancelled { return 130 }
+            let file = try workspace.read(path)
+            if let version = versions[path], version != (file["version"] as? String) {
+                throw IDEError("Source changed on disk. Refresh \(path) and sync again.")
+            }
+            manifest += encode(path) + "\t" + encode(try file.string("text")) + "\n"
+            if manifest.utf8.count > 48 * 1024 * 1024 { throw IDEError("Open a smaller Java source root.") }
+        }
+        try Data(manifest.utf8).write(to:input,options:.withoutOverwriting)
+        output("Resolving Java method calls with javac…\n")
+        let status = try execute(tools.require("java"), ["--add-modules","jdk.compiler","-Xmx512m",helper.path,input.path,outputFile.path], cwd)
+        guard status == 0, !cancelled else { return cancelled ? 130 : status }
+        let attrs = try outputFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+        guard attrs.isRegularFile == true, attrs.isSymbolicLink != true, (attrs.fileSize ?? Int.max) <= 8 * 1024 * 1024,
+              let methods = try JSONSerialization.jsonObject(with:Data(contentsOf:outputFile)) as? [[Any]] else {
+            throw IDEError("Java symbol results are too large or unreadable.")
+        }
+        output("Resolved \(methods.count) Java methods across \(files.count) sources.\n")
+        flush()
+        event(["event":"symbols","files":files,"methods":methods])
+        return 0
+    }
+    /// Resolve the actual Gradle file collection including subproject outputs and
+    /// resources. Keep dependency paths private to the local process.
+    private func resolveGradle(_ command: String, _ argv: [String], _ cwd: URL,
+                               _ base: URL, _ task: String, _ paths: [String]) throws -> Int32 {
+        guard let script = probe?.deletingLastPathComponent().appendingPathComponent("ImpulseModel.gradle"),
+              fm.fileExists(atPath: script.path) else { throw IDEError("The Gradle model reader is missing.") }
+        let destination = base.appendingPathComponent("model.json")
+        var options = argv + ["--no-configuration-cache","--init-script",script.path,
+                              "-Dimpulse.model=" + destination.path]
+        let debugging = action == "debug"
+        if debugging { options.append("-Dimpulse.debugTask=" + task) }
+        output(debugging ? "Resolving Gradle launch · \(task)…\n" : "Syncing Gradle sources and classpaths…\n")
+        let status = try execute(command, options + [":impulseResolveWorkspace"], cwd)
+        guard status == 0, !cancelled else { return cancelled ? 130 : status }
+        guard let attributes = try? destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              (attributes.fileSize ?? Int.max) <= 4 * 1024 * 1024,
+              let model = try JSONSerialization.jsonObject(with: Data(contentsOf: destination)) as? Payload,
+              let entries = model["classpath"] as? [String], let modules = model["modules"] as? [Payload],
+              let entry = model["entry"] as? String, entries.count <= 16384, modules.count <= 2048,
+              entries.allSatisfy({ $0.hasPrefix("/") && !$0.contains(":") && !$0.contains("\0") }),
+              modules.allSatisfy({ $0["name"] is String && $0["links"] is [String] && $0["roots"] is [String] }) else {
+            throw IDEError("Gradle did not return a usable project model. Check the wrapper and Java plugin.")
+        }
+        guard !entries.isEmpty else { throw IDEError("No JVM outputs found. Check the source sets or JavaExec classpath.") }
+        let classpath = entries.joined(separator: ":")
+        let jars = entries.filter { $0.hasSuffix(".jar") }.map { ($0 as NSString).lastPathComponent }
+        output("Resolved \(modules.count) modules, \(entries.count) classpath entries and \(jars.count) JARs.\n")
+        flush()
+        event(["event":"model", "modules":modules, "jars":jars, "entries":entries.count, "main":entry])
+        guard debugging else { return try indexJava(cwd,base,paths,classpath) }
+        guard valid(entry) else { throw IDEError("Configure mainClass on Gradle task \(task) or select a Direct entry point.") }
+        guard classpath.utf8.count <= 128 * 1024 else { throw IDEError("This runtime classpath is too long for the debugger.") }
+        return try launch(tools.require("java"), classpath, cwd, entry:entry)
+    }
+    private func gradle(_ cwd: URL, _ base: URL, _ paths: [String]) throws -> Int32 {
         let task = try args.string("task")
         let filter = args["filter"] as? String ?? ""
         guard task.utf8.count <= 255, !task.contains(".."),
@@ -394,6 +475,9 @@ final class JVMJob: @unchecked Sendable {
             argv.insert(wrapper.path, at: 0)
         } else { command = try tools.require("gradle") }
         if args["offline"] as? Bool == true { argv.append("--offline") }
+        if action == "debug" || action == "sync" {
+            return try resolveGradle(command, argv, cwd, base, task, paths)
+        }
         argv.append(task)
         if action == "tasks" { argv.append("--all") }
         if action == "test" && !filter.isEmpty { argv += ["--tests",filter] }
@@ -417,6 +501,9 @@ private final class JVMReports: NSObject, XMLParserDelegate {
     private var failed = false
     private var skipped = false
     private var message = ""
+    private var inFailure = false
+    private var failureBody = ""
+    private var remaining = 0
     static func collect(_ root: URL, since: Date) -> [Payload] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey,.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey,.contentModificationDateKey]
         let reader = JVMReports()
@@ -456,16 +543,34 @@ private final class JVMReports: NSObject, XMLParserDelegate {
             let name = [attributeDict["classname"],attributeDict["name"]].compactMap { $0 }.joined(separator: ".")
             test = ["event":"test","name":String(name.prefix(512))]
             failed = false; skipped = false; message = ""
+            inFailure = false; failureBody = ""; remaining = 8192
         } else if elementName == "failure" || elementName == "error" {
             failed = true
+            inFailure = true
             message = String((attributeDict["message"] ?? "Test failed").prefix(2048))
         } else if elementName == "skipped" { skipped = true }
     }
+    // Ignore system-out and system-err. Keep the first part of a failure
+    // (including source frames) even when a runner emits it as CDATA.
+    private func appendDetail(_ text: String) {
+        guard test != nil, inFailure, remaining > 0 else { return }
+        let bytes = text.utf8.prefix(remaining)
+        failureBody += String(decoding: bytes, as: UTF8.self)
+        remaining -= bytes.count
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { appendDetail(string) }
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if inFailure && remaining > 0 {
+            appendDetail(String(decoding: CDATABlock.prefix(remaining), as: UTF8.self))
+        }
+    }
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "failure" || elementName == "error" { inFailure = false }
         if elementName == "testcase", var result = test, tests.count < 5000 {
             result["passed"] = !failed
             result["skipped"] = skipped
-            result["message"] = message
+            let detail = failureBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            result["message"] = detail.isEmpty ? message : detail.hasPrefix(message) ? detail : message + "\n" + detail
             tests.append(result)
             test = nil
         }

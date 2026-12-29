@@ -35,6 +35,21 @@ try{
     await call('jvm')
     assert.match(await loc('#dock').innerText(),/Browser · local source index/)
     assert.ok(await p.locator('.sourceLine .tok-kw').count()>0)
+    await call('jvmTrace')
+    const trace=dialog.getByLabel('JVM stack trace',{exact:true})
+    const file=lang==='kotlin'?'Main.kt':'Main.java',line=lang==='kotlin'?4:5
+    const method=lang==='kotlin'?'MainKt.main':'Main.main'
+    await trace.fill('at wrong.'+method+'('+file+':1)\nat relay.'+method+'('+file+':99999)\nat java.util.List.get(List.java:47)')
+    assert.equal(await dialog.locator('.navOption').count(),0)
+    assert.equal(await dialog.getByRole('button',{name:'Open source'}).isDisabled(),true)
+    await trace.fill((await trace.inputValue())+'\n\tat my.module/relay.'+method+'('+file+':'+line+')')
+    assert.equal(await dialog.locator('.navOption').count(),1)
+    assert.ok((await dialog.locator('.navPreview').innerText()).includes(file))
+    if(lang==='gradle')await dismiss()
+    else{
+      await dialog.getByRole('button',{name:'Open source'}).click()
+      await p.waitForFunction(n=>{const d=document.querySelector('.ink');return d.value.slice(0,d.selectionStart).split('\n').length===n},line)
+    }
     await call('jvmSetup')
     assert.match(await text(),/JVM toolchains/)
     await dismiss()
@@ -45,13 +60,20 @@ try{
     assert.match(await text(),lang==='java'?/relay\.MomentumTest/:lang==='kotlin'?/relay\.RelayTestKt/:/gradle test/)
     await dismiss()
     if(lang==='gradle'){
+      await call('jvmSync')
+      assert.match(await text(),/gradle classes/)
+      await dismiss()
       await call('jvmTasks')
       assert.match(await text(),/gradle tasks/)
       await dismiss()
       await call('configure')
       await dialog.getByLabel('Offline',{exact:true}).check()
+      await dialog.getByLabel('Run task',{exact:true}).fill(':app:run')
       await dialog.getByLabel('Test filter',{exact:true}).fill('relay.*')
       await dialog.getByRole('button',{name:'Apply'}).click()
+      await call('debug')
+      assert.match(await text(),/gradle --offline :app:run --debug-jvm/)
+      await dismiss()
       await call('test')
       assert.match(await text(),/gradle --offline test --tests 'relay\.\*'/)
     }else{

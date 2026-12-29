@@ -85,6 +85,7 @@ function remapPaths(space,rename){
   space.path=rename(space.path||'')||''
   for(const pane of S.panes){
     pane.tabs=pane.tabs.map(rename).filter(Boolean)
+    pane.pins=new Set([...pane.pins].map(rename).filter(Boolean))
     pane.views=new Map([...pane.views].map(([k,v])=>[rename(k),v]).filter(([k])=>k))
     if(pane.doc&&!space.docs.has(pane.doc.path))pane.mount(null)
     if(pane.doc)pane.ink.setAttribute('aria-label','Edit '+pane.doc.path)

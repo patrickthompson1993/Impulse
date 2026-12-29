@@ -28,6 +28,9 @@ struct MenuFixtures {
             ("f", option, 3, "replace"), ("H", shift, 4, "replaceAll"), ("o", option, 31, "symbol"),
             ("1", cmd, 18, "explorer"), ("9", cmd, 25, "git"), ("j", cmd, 38, "repl"),
             ("M", shift, 46, "problems"), ("i", option, 34, "inspector"), ("z", option, 6, "zen"),
+            ("e", cmd, 14, "recents"), ("e", option, 14, "locations"), ("k", option, 40, "hierarchy"),
+            ("p", option, 35, "pinTab"), ("b", option, 11, "snapshot"), ("l", option, 37, "liveTemplates"),
+            ("w", option, 13, "surround"), ("Y", shift, 16, "affectedTests"), ("U", shift, 32, "jvmTrace"),
             ("4", cmd, 21, "output"), ("E", shift, 14, "toggleSidebar"), ("J", shift, 38, "toggleBottom"),
             ("\r", cmd, 36, "run"), ("\r", shift, 36, "test"), ("B", shift, 11, "check"), ("r", cmd, 15, "build")
         ]

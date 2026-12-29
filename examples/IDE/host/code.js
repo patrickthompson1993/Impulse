@@ -36,6 +36,66 @@ async function fillTypes(){
   }
   await previewFiles('Write '+edits.length+' inferred type'+(edits.length===1?'':'s'),updates)
 }
+function signatureEditor(ctx,ref,request){
+  const info=ref.signature(ctx.sources,request.path,request.start)
+  if(!info.ok)throw Error(info.message)
+  const rows=box('signatureRows'),sample=el('code','signatureSample')
+  const error=span('danger'),status=span('muted')
+  error.setAttribute('role','alert')
+  const items=info.parameters.map(p=>({...p,input:field('Name for '+p.name,p.name)}))
+  const preview=button('Preview changes',review,'primary','diff')
+  const reset=button('Reset',()=>{items.sort((a,b)=>a.index-b.index);for(const p of items)p.input.value=p.name;render()},'textBtn')
+  const describe=()=>{
+    error.textContent=''
+    sample.textContent=info.name+'('+items.map(p=>(p.input.value.trim()||'…')+(p.type?': '+p.type:'')).join(', ')+')'
+    preview.disabled=!items.some((p,i)=>p.index!==i||p.input.value.trim()!==p.name)
+  }
+  function move(i,delta){
+    const dest=i+delta
+    if(dest<0||dest>=items.length)return
+    const [moved]=items.splice(i,1)
+    items.splice(dest,0,moved)
+    render()
+    moved.input.focus()
+  }
+  function render(){
+    rows.replaceChildren()
+    items.forEach((p,i)=>{
+      const up=ib('Move '+p.name+' up','up',()=>move(i,-1))
+      const down=ib('Move '+p.name+' down','down',()=>move(i,1))
+      up.disabled=!i;down.disabled=i===items.length-1
+      const position=span('muted',String(i+1))
+      p.input.oninput=describe
+      p.input.onkeydown=e=>{
+        if(e.altKey&&['ArrowUp','ArrowDown'].includes(e.key)){
+          e.preventDefault();move(i,e.key==='ArrowUp'?-1:1)
+        }else if(e.key==='Enter'&&!preview.disabled&&!e.isComposing){e.preventDefault();preview.click()}
+      }
+      rows.append(box('signatureRow',position,p.input,el('code','muted',p.type||'inferred'),up,down))
+    })
+    describe()
+  }
+  async function review(){
+    if(ctx!==S.context||ctx.generation!==S.generation){
+      error.textContent='The file changed. Reopen Change Signature to use the latest code.'
+      preview.disabled=true
+      return
+    }
+    const parameters=items.map(p=>({name:p.input.value.trim(),index:p.index}))
+    const change=ref.plan(ctx.sources,{...request,parameters})
+    if(!change.ok){error.textContent=change.message;return}
+    await previewFiles('Change signature · '+info.name,change.files)
+  }
+  status.textContent=info.uses+' use'+(info.uses===1?'':'s')+' across '+info.files+' file'+(info.files===1?'':'s')
+  render()
+  modal('Change signature · '+info.name,box('modalBody signatureBody',
+    box('row',span('muted',info.path),grow(),status),sample,rows,
+    span('muted',keys('Alt ArrowUp')+' / '+keys('Alt ArrowDown')+' to reorder. Names update in the function body.'),
+    info.linked&&span('signatureWarning','This function is shared. Check callers outside the workspace before saving.'),error),
+    box('modalFoot',reset,grow(),button('Cancel',closeDialog,'secondary'),preview),'signatureDialog')
+  items[0].input.select()
+}
+
 async function refactorCommand(kind){
   const doc=current()
   if(!doc||!isSource(doc.path))return notify('Open a Cradle source file to refactor.')
@@ -46,6 +106,7 @@ async function refactorCommand(kind){
   const ref=createRefactor(cr,ctx.byName)
   const request={path:doc.path,start,end,kind}
   let title=actionItem(kind)[0].replace(/(?:…|\.{3})$/,'')
+  if(kind==='changeSignature')return signatureEditor(ctx,ref,request)
   if(kind==='rename'){
     const found=ref.analyze(ctx.sources,doc.path,start)
     if(!found.can.includes('rename'))throw Error(found.message)
@@ -92,7 +153,8 @@ async function symbolAction(id){
   const symbol=S.symbols.find(s=>s.path===place?.path&&shortName(s.name)===name&&place.start>=s.start&&place.start<=s.end)
   const target=place&&S.space.docs.get(place.path)
   const text=symbol?target.source.slice(symbol.start,symbol.end):target?target.line(target.row(place.start)):''
-  if(!text&&!hover)return notify('No documentation found. Select a function, type or parameter.')
+  if(!text&&!hover&&id==='documentation')return guideAtCaret()
+  if(!text&&!hover)return notify('Select a function, type or parameter.')
   const view=box('modalBody stack symbolView')
   if(target)view.append(row(token(found.kind||hover?.kind||'symbol'),small(place.path+' · '+(target.row(place.start)+1)),grow(),small(found.usages.length+' uses')))
   if(id==='documentation'&&hover){
@@ -115,6 +177,8 @@ async function symbolAction(id){
     }
   }
   const foot=box('modalFoot',button('Close',closeDialog,'secondary'))
+  if(id==='documentation')foot.prepend(button('Language guide',guideAtCaret,'textBtn','book'),grow())
+  if(symbol)foot.prepend(button('Call hierarchy',()=>showHierarchy('callers',symbol.name),'textBtn','branch'))
   if(place)foot.append(button('Go to definition',()=>{closeDialog();return navigate(place)},'primary','link'))
   modal((id==='peek'?'Peek · ':'Documentation · ')+name,view,foot)
 }

@@ -57,3 +57,12 @@
 .detail{flex-flow:column;max-height:130px;overflow:auto}.expected{border-top:0;border-bottom:1px solid var(--line);padding-block:5px}
 .signature,.fragment{font:12.5px/1.65 var(--mono)}.signature strong{color:var(--accent)}
 @media(max-width:660px){.crumb{padding:0 3px}.crumb .crumbPart:first-child,.crumb .i-right:nth-child(2){display:none}.tabLabel{padding:0 3px 0 8px}.pane{--lh:inherit}.minimap{display:none}}
+
+#editors.split.stacked{flex-direction:column}
+#editors.split.stacked>.pane:first-child{width:auto;height:var(--split)}
+.tab.pinned{background:color-mix(in srgb,var(--accent) 4%,var(--panel))}
+.tab.pinned.active{background:var(--bg)}
+.tab.pinned .tabPin{color:var(--accent);height:19px;width:19px}
+.tabPin .ico{width:14px;height:14px}
+.tab.pinned+.tab:not(.pinned){border-left:1px solid var(--muted)}
+.tab.pinned.dirty .tabLabel::after{content:'';display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--accent);margin-left:3px}

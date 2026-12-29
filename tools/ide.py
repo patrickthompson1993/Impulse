@@ -125,8 +125,8 @@ def build(root, dist, cli, compiler=None):
     css = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(host.glob('*.css')))
     css = css.replace('__FONT__', b64((web / 'fonts/SpaceGrotesk.ttf').read_bytes()))
     scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'buffer',
-               'editor', 'completion', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
-               'search', 'code', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
+               'editor', 'completion', 'templates', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
+               'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
                'preview', 'site', 'jvm-index', 'jvm', 'terminal-buffer', 'terminal', 'start']
     js = '\n;\n'.join(['"use strict";', 'const EMBED=' + pack(data), (web / 'zip.js').read_text(encoding='utf-8'),
                         'const relayEvidence=(()=>{\n' + evidence + '\nreturn {summary,impact,comparison}})()',

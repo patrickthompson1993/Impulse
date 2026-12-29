@@ -143,19 +143,29 @@ async function savedProjects(op='getAll',key) {
     tx.onerror=()=>reject(tx.error)
   })
 }
-async function storeLocal(space,pairs) {
+async function storeLocal(space,pairs,announce=true) {
+  const labels=space.changedLabels
   const changes=new Map(pairs.map(([d,text])=>[d.path,text]))
   const files=Object.fromEntries([...space.docs].filter(([path,d])=>d.loaded&&(!d.fresh||changes.has(path)))
     .map(([path,d])=>[path,changes.get(path)??d.saved]))
   const history=Object.fromEntries([...space.docs].filter(([path])=>files[path]!=null)
-    .map(([path,d])=>[path,d.history.slice(0,10)]))
+    .map(([path,d])=>{
+      // Include the exact bytes being saved, even if editing continues while
+      // IndexedDB writes the project. Do not label a failed save in memory.
+      let snapshots=d.history
+      if(changes.has(path)&&snapshots[0]?.text!==changes.get(path))
+        snapshots=[{title:'Saved',text:changes.get(path),time:Date.now()},...snapshots]
+      return [path,snapshots.slice(0,d.source.length>200000?8:10)]
+    }))
   await savedProjects('put',{id:space.id,name:space.name,path:space===S.space?activePath():initialPath(space),folders:[...foldersOf(space)],files,history,at:Date.now()})
+  space.persisted=true
   storage.set('recent',space.id)
-  if(typeof browserRelay!=='undefined')browserRelay.saved(space.id)
+  if(labels===space.changedLabels)space.changedLabels=null
+  if(announce&&typeof browserRelay!=='undefined')browserRelay.saved(space.id)
 }
 function restoreProject(data) {
   const next=sampleSpace(data.name,data.files)
-  next.id=data.id;next.folders=new Set(data.folders||[])
+  next.id=data.id;next.persisted=true;next.folders=new Set(data.folders||[])
   if(next.docs.has(data.path))next.path=data.path
   for(const [p,d] of next.docs)d.history=data.history?.[p]||[]
   return next
@@ -186,7 +196,14 @@ async function saveBrowser(space,doc,text) {
 }
 async function saveDocs(list,quiet=false) {
   const space=S.space,selected=list.filter(d=>d?.loaded&&d.dirty)
-  if(!selected.length){if(!quiet)notify('Already saved');return true}
+  if(!selected.length){
+    if(space.kind==='local'&&(space.changedLabels||!space.persisted)){
+      const first=!space.persisted
+      await storeLocal(space,[],first)
+      if(!quiet)notify(first?'Project saved on this device':'Snapshot history saved','ok')
+    }else if(!quiet)notify('Already saved')
+    return true
+  }
   if(space.editing&&space.kind==='native')throw Error('A folder operation is in progress.')
   if(S.saving){notify('Saving changes…');return false}
   S.saving=true
@@ -345,6 +362,7 @@ function locationNow() {
   return {path:activePath(),...S.active.range(),x:S.active.ink.scrollLeft,y:S.active.ink.scrollTop}
 }
 function remember() {
+  trackVisit(S.active)
   const loc=locationNow(),prior=S.history.at(-1)
   if(!loc||loc.path===prior?.path&&loc.start===prior.start)return
   S.history.push(loc);if(S.history.length>180)S.history.shift()
@@ -369,6 +387,7 @@ async function navigate(location,memorize=true) {
   if(pane.doc?.path!==target)return
   const from=start??pane.doc.range(line||1,column||1)
   pane.select(from,end??from,true)
+  trackVisit(pane)
   if(innerWidth<740&&S.layout.side)showPanel('left','')
 }
 async function openDoc(path,pane=S.active,memorize=true) {
@@ -378,6 +397,7 @@ async function openDoc(path,pane=S.active,memorize=true) {
   if(ticket!==pane.ticket||space!==S.space||!S.panes.includes(pane))return
   if(memorize&&current()?.path!==path)remember()
   const changed=doc!==pane.doc || S.active!==pane
+  if(changed)trackVisit(S.active)
   S.active=pane
   if(doc) {
     pane.tabs=cr('workbench.open',pane.tabs,path).paths
@@ -385,12 +405,12 @@ async function openDoc(path,pane=S.active,memorize=true) {
     for(let folder=dirname(path);folder;folder=dirname(folder.slice(0,-1)))S.expanded.add(folder)
     if(!doc.history.length)doc.snapshot('Opened')
   }
-  if(changed)pane.mount(doc)
+  if(changed){pane.mount(doc);trackVisit(pane)}
   else if(doc)pane.ink.focus({preventScroll:true})
   renderTabs();renderSide();statusBar()
   if(changed)await checkProject()
 }
-async function closeTab(pane,path) {
+async function closeTab(pane,path,record=true) {
   if(!path)return
   const doc=S.space.docs.get(path)
   const elsewhere=S.panes.some(other=>other!==pane&&other.tabs.includes(path))
@@ -400,10 +420,12 @@ async function closeTab(pane,path) {
   }
   const next=cr('workbench.close',pane.tabs,pane.doc?.path||'',path)
   pane.tabs=next.paths
-  S.closed.unshift(path)
-  if(!pane.tabs.length&&S.panes.length===2){removeSplit(pane);return}
+  pane.pins.delete(path)
+  if(record)S.closed.unshift(path)
+  if(!pane.tabs.length&&S.panes.length===2){removeSplit(pane);return true}
   if(pane.doc?.path===path)await openDoc(next.active||'',pane,false)
   else renderTabs()
+  return true
 }
 async function mountWorkspace(space,first=false){
   if(!space)return
@@ -418,6 +440,8 @@ async function mountWorkspace(space,first=false){
   pinnedRun=null
   S.generation++;S.checkToken++
   Object.assign(S,{space,history:[],forward:[],closed:[],expanded:new Set(['']),symbols:[],tests:[],problems:[],repl:[],console:[],logs:[],context:null,checked:null,lastGood:null,selected:'',trace:null,currentLine:null,usages:[],pending:null,git:null,runArgs:{},result:null,debugger:null,secondary:null,maximizing:false,zen:false,replKey:null,filter:'',changes:[],selectedTest:null})
+  resetVisits()
+  $('#editors').classList.remove('stacked')
   $('#editors').replaceChildren()
   S.layout=cr('frame.initial',innerWidth,innerHeight)
   S.active=new Pane()

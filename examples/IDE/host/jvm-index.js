@@ -237,8 +237,40 @@ const jvmIndex=(()=>{
     return {files,symbols,names,problems,entries,tests,gradle:[...files.keys()].some(p=>/(^|\/)(settings|build)\.gradle(\.kts)?$/.test(p)),
       kotlin:[...files.keys()].some(p=>p.endsWith('.kt'))}
   }
+  // Join javac offsets onto existing tokens. A partially matched group never
+  // supplies rename edits. A changed generation invalidates the whole table.
+  function bindMethods(db,packet,current){
+    const byFile=new Map(),byMethod=new Map()
+    const files=packet.files.map(path=>db.files.get(path))
+    if(files.some(f=>!f||!f.style.java)||files.length!==[...db.files.values()].filter(f=>f.style.java).length)return
+    for(const [flag,...points] of packet.methods){
+      let target
+      const sites=[]
+      for(const [index,start] of points){
+        const f=files[index],token=f&&at(f,start)
+        if(!token||token.start!==start)break
+        if(!sites.length)target=token.declaration
+        if(target?.kind!=='method'||token.v!==target.word)break
+        sites.push({path:f.path,start,end:token.end,line:token.line})
+      }
+      if(!sites.length||sites.length!==points.length)continue
+      sites.sort((a,b)=>a.path.localeCompare(b.path)||a.start-b.start)
+      const binding={target,sites,rename:flag===1&&!db.kotlin}
+      byMethod.set(target,binding)
+      for(const s of sites){
+        if(!byFile.has(s.path))byFile.set(s.path,new Map())
+        byFile.get(s.path).set(s.start,binding)
+      }
+    }
+    db.javac={byFile,byMethod,current}
+  }
+  function binding(db,file,token){
+    return token&&db.javac?.current()?db.javac.byFile.get(file.path)?.get(token.start):undefined
+  }
   function resolve(db,file,t,includePossible=false){
     if(!t)return []
+    const resolved=binding(db,file,t)
+    if(resolved)return [resolved.target]
     if(t.declaration)return [t.declaration]
     const all=db.names.get(t.v)||[]
     const local=all.filter(d=>d.path===file.path&&d.scopeEnd&&d.start<=t.start&&d.scopeEnd>=t.end)
@@ -268,6 +300,8 @@ const jvmIndex=(()=>{
     return list
   }
   function usages(db,definition){
+    const resolved=db.javac?.current()&&db.javac.byMethod.get(definition)
+    if(resolved)return resolved.sites.slice()
     const sites=[]
     for(const file of db.files.values()){
       if(definition.scopeEnd&&definition.path!==file.path)continue
@@ -280,7 +314,7 @@ const jvmIndex=(()=>{
   }
   function locate(db,file,offset){
     const token=at(file,offset)
-    return {token,locations:resolve(db,file,token,true)}
+    return {token,locations:resolve(db,file,token,true),resolved:binding(db,file,token)}
   }
   function at(file,offset){
     const list=file.tokens
@@ -345,5 +379,5 @@ const jvmIndex=(()=>{
     }
     return {prefix,items:[...items.values()].sort((a,b)=>a.priority-b.priority||a.label.localeCompare(b.label)).slice(0,90),signature,hover}
   }
-  return {language,syntax,rowTokens,index,combine,resolve,usages,locate,complete}
+  return {language,syntax,rowTokens,index,combine,resolve,usages,locate,complete,bindMethods}
 })()
