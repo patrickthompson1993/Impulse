@@ -22,6 +22,11 @@ const timing = (batches: number[]) -> Timing -> {
     }
 }
 
+// Process CPU clocks can stay at the same tick across a very short batch.
+// A zero is a valid observation and contributes to the time per call.
+const processTime = (batches: number[]) -> number ->
+    if batches.length > 0 { batches.sum() / batches.length } else { 0 }
+
 record Reading {
     cpu: number, observations: number, resident: number, before: number,
     after: number, collections: number, pause: number, longest: number
@@ -72,6 +77,64 @@ const ranking = (rows: Hotspot[], total: number, prior: number, query: text, loc
         }).sortBy(row -> row.order)
 }
 
+// Compare the distribution of cost. A method's share can grow when its
+// callers get faster, so these shifts are leads to inspect, never timings.
+record ChangeInput {
+    id: number, name: text, before: number, after: number, local: bool,
+    added: bool, removed: bool
+}
+record Change {
+    id: number, earlier: number, current: number, shift: number, order: number
+}
+const changes = (rows: ChangeInput[], prior: number, total: number, query: text, local: bool, group: text, minimum: number, column: text, descending: bool) -> Change[] -> {
+    let filter = query.lower().trim()
+    let sign = if descending { -1 } else { 1 }
+    return rows.filter(row -> prior > 0 && total > 0 && (!local || row.local)
+            && row.name.lower().includes(filter)
+            && (group != "added" || row.added)
+            && (group != "removed" || row.removed))
+        .map(row -> {
+            let earlier = percent(row.before, prior)
+            let current = percent(row.after, total)
+            let shift = current - earlier
+            let order = if column == "earlier" { earlier }
+                else if column == "current" { current }
+                else if column == "shift" { shift }
+                else { abs(shift) }
+            return Change { id: row.id, earlier, current, shift, order: sign * order }
+        }).filter(row -> abs(row.shift) >= minimum
+            && (group != "rise" || row.shift > 0)
+            && (group != "fall" || row.shift < 0))
+        .sortBy(row -> row.order)
+}
+
+// Compare the warmed batch means from two runs. The middle halves must
+// separate before raising a timing lead. This is an exploratory rule, not a
+// statistical test. Re-run against a matching workload before acting on it.
+record TimingReview {
+    beforeLow: number, beforeHigh: number, afterLow: number, afterHigh: number,
+    shift: number, outcome: text
+}
+const review = (before: number[], after: number[], minimum: number) -> TimingReview -> {
+    let a = before.filter(x -> x > 0).sortBy(x -> x)
+    let b = after.filter(x -> x > 0).sortBy(x -> x)
+    let m = timing(a).median
+    let shift = if m > 0 && b.length > 0 { 100 * (timing(b).median - m) / m } else { 0 }
+    return if min(a.length, b.length) < 8 {
+        TimingReview { beforeLow: 0, beforeHigh: 0, afterLow: 0, afterHigh: 0, shift, outcome: "short" }
+    } else {
+        let beforeLow = a[ceil(a.length * 0.25) - 1]
+        let beforeHigh = a[ceil(a.length * 0.75) - 1]
+        let afterLow = b[ceil(b.length * 0.25) - 1]
+        let afterHigh = b[ceil(b.length * 0.75) - 1]
+        let outcome = if abs(shift) < minimum { "stable" }
+            else if afterLow > beforeHigh { "slower" }
+            else if afterHigh < beforeLow { "faster" }
+            else { "overlap" }
+        TimingReview { beforeLow, beforeHigh, afterLow, afterHigh, shift, outcome }
+    }
+}
+
 // Times are integer nanoseconds relative to the start of the first bin.
 // An event crossing a boundary contributes only the portion inside the
 // selection. Concurrent waits on different threads remain independent.
@@ -88,7 +151,113 @@ const blocked = (events: WaitEvent[], start: number, end: number, kind: number, 
         .sortBy(w -> -w.weight)
 }
 
-export { timing, memory, ranking, blocked }
+// Keep an I/O event whole at completion. Dividing a read between time
+// bins would incorrectly imply that we know when each byte arrived.
+record Transfer {
+    id: number, finish: number, duration: number, kind: number, thread: number, size: number
+}
+record TransferRank { id: number, amount: number }
+const transfers = (events: Transfer[], kind: number, thread: number, measure: text, order: text) -> TransferRank[] -> {
+    return events.filter(e -> (kind < 0 || e.kind == kind) && (thread == -2 || e.thread == thread))
+        .sortBy(e -> if order == "time" { e.finish }
+            else if order == "size" { -e.size } else { -e.duration })
+        .map(e -> TransferRank {
+            id: e.id, amount: if measure == "size" { e.size }
+                else if measure == "count" { 1 } else { e.duration }
+        })
+}
+
+// Do not combine samples, estimated bytes and measured wait durations into
+// one score. Entry time is a subset of waiting time and is never added twice.
+record Activity {
+    id: number, javaSamples: number, nativeSamples: number, allocated: number,
+    waiting: number, entering: number
+}
+record ActivityRank { id: number, amount: number, share: number }
+const threadRanking = (rows: Activity[], total: number, signal: number) -> ActivityRank[] -> {
+    return rows.map(row -> {
+        let amount = if signal == 0 { row.javaSamples }
+            else if signal == 1 { row.nativeSamples }
+            else if signal == 2 { row.allocated }
+            else if signal == 3 { row.waiting }
+            else { row.entering }
+        return ActivityRank { id: row.id, amount, share: percent(amount, total) }
+    }).sortBy(row -> -row.amount)
+}
+
+// A heap count is a shallow snapshot, so compare absolute changes instead
+// of normalizing by sample count. Keep removed classes in the comparison.
+record HeapClass {
+    id: number, name: text, count: number, size: number, priorCount: number,
+    priorSize: number, local: bool
+}
+record HeapRank {
+    id: number, share: number, countDelta: number, sizeDelta: number, order: number
+}
+const heapRanking = (rows: HeapClass[], total: number, query: text, local: bool, group: text, column: text, descending: bool) -> HeapRank[] -> {
+    let filter = query.lower().trim()
+    let sign = if descending { -1 } else { 1 }
+    return rows.filter(row -> (!local || row.local) && row.name.lower().includes(filter)
+            && (group != "larger" || row.size > row.priorSize)
+            && (group != "smaller" || row.size < row.priorSize)
+            && (group != "new" || row.priorCount == 0)
+            && (group != "removed" || row.count == 0))
+        .map(row -> {
+            let sizeDelta = row.size - row.priorSize
+            let countDelta = row.count - row.priorCount
+            let order = if column == "count" { row.count }
+                else if column == "countDelta" { countDelta }
+                else if column == "sizeDelta" { sizeDelta }
+                else { row.size }
+            return HeapRank {
+                id: row.id, share: percent(row.size, total), countDelta, sizeDelta, order: sign * order
+            }
+        }).sortBy(row -> row.order)
+}
+
+// A node's retained payload includes its descendants. The class view supplies
+// the union of those subtrees, so recursive ownership is counted once.
+record Retainer {
+    id: number, name: text, payload: number, retained: number, covered: number,
+    objects: number, prior: number, local: bool
+}
+record RetainedRank {
+    id: number, share: number, change: number, order: number
+}
+const retainedRanking = (rows: Retainer[], total: number, query: text, local: bool, column: text, descending: bool) -> RetainedRank[] -> {
+    let filter = query.lower().trim()
+    let sign = if descending { -1 } else { 1 }
+    return rows.filter(row -> (!local || row.local) && row.name.lower().includes(filter))
+        .map(row -> {
+            let change = row.retained - row.prior
+            let order = if column == "payload" { row.payload }
+                else if column == "objects" { row.objects }
+                else if column == "covered" { row.covered }
+                else if column == "change" { change }
+                else { row.retained }
+            return RetainedRank {
+                id: row.id, share: percent(row.retained, total), change, order: sign * order
+            }
+        }).sortBy(row -> row.order)
+}
+
+export { timing, processTime, memory, ranking, changes, review, blocked, transfers, threadRanking, heapRanking, retainedRanking }
+
+test "process CPU averages include zero ticks" {
+    processTime([0, 2, 4]) == 2 && processTime([]) == 0
+}
+
+test "dominators rank retained, own and covered payload independently" {
+    let rows = [
+        Retainer { id: 0, name: "Root", payload: 8, retained: 500, covered: 11, objects: 1, prior: 90, local: true },
+        Retainer { id: 1, name: "byte[]", payload: 300, retained: 300, covered: 10, objects: 10, prior: 600, local: false }
+    ]
+    retainedRanking(rows, 1000, "", false, "retained", true)[0].share == 50 &&
+        retainedRanking(rows, 1000, "", false, "change", false)[0].change == -300 &&
+        retainedRanking(rows, 1000, "", false, "payload", true)[0].id == 1 &&
+        retainedRanking(rows, 1000, "roOt", true, "covered", true)[0].id == 0 &&
+        retainedRanking(rows, 0, "", false, "objects", true)[0].share == 0
+}
 
 test "time per batch handles unsorted data and empty timer ticks" {
     let t = timing([5, 1, 2, 0, 4])
@@ -98,6 +267,18 @@ test "time per batch handles unsorted data and empty timer ticks" {
 test "missing heap values are never converted to a measured zero" {
     let empty = memory([])
     empty.resident == -1 && empty.cpu == -1 && empty.heap == -1 && empty.collections == 0
+}
+test "class snapshots preserve new and removed classes and compare shallow bytes" {
+    let rows = [
+        HeapClass { id: 1, name: "Compute", count: 3, size: 48, priorCount: 1, priorSize: 16, local: true },
+        HeapClass { id: 2, name: "byte[]", count: 0, size: 0, priorCount: 10, priorSize: 240, local: false },
+        HeapClass { id: 3, name: "New", count: 1, size: 16, priorCount: 0, priorSize: 0, local: true }
+    ]
+    let ranked = heapRanking(rows, 64, "", false, "all", "sizeDelta", true)
+    ranked[0].id == 1 && ranked[0].share == 75 && ranked[0].countDelta == 2 &&
+        ranked[2].sizeDelta == -240 && heapRanking(rows, 64, "", true, "new", "size", true)[0].id == 3 &&
+        heapRanking(rows, 64, "ByTe", false, "removed", "count", false)[0].countDelta == -10 &&
+        heapRanking(rows, 64, "", false, "larger", "count", true).length == 2
 }
 test "load is weighted by samples and GC pauses by observed time" {
     let m = memory([
@@ -125,4 +306,45 @@ test "waits use half-open windows and keep overlapping threads separate" {
     let slice = blocked(waits, 20, 40, -1, -2)
     slice.length == 2 && slice[0].id == 1 && slice[0].weight == 20 && slice[1].weight == 10 &&
         blocked(waits, 20, 40, 0, -2).length == 1 && blocked(waits, 20, 40, 1, 5).length == 0
+}
+test "comparison ranks normalized share shifts, including new and missing paths" {
+    let rows = [
+        ChangeInput { id: 1, name: "a", before: 5, after: 2, local: true, added: false, removed: false },
+        ChangeInput { id: 2, name: "b", before: 0, after: 6, local: true, added: true, removed: false },
+        ChangeInput { id: 3, name: "c", before: 5, after: 0, local: false, added: false, removed: true }
+    ]
+    let ranked = changes(rows, 10, 8, "", false, "all", 0, "magnitude", true)
+    ranked[0].id == 2 && ranked[0].shift == 75 && ranked[1].id == 3 && ranked[1].shift == -50 &&
+        changes(rows, 10, 8, "A", true, "fall", 20, "shift", false)[0].shift == -25 &&
+        changes(rows, 10, 8, "", false, "removed", 50, "earlier", false).length == 1 &&
+        changes(rows, 10, 8, "", true, "fall", 40, "current", true).length == 0 &&
+        changes(rows, 0, 8, "", false, "all", 0, "shift", true).length == 0
+}
+test "timing review distinguishes noisy ranges and too few warmed batches" {
+    let a = [5, 6, 5, 4, 4, 5, 7, 4]
+    let b = [9, 10, 9, 9, 10, 10, 11, 12]
+    let c = [4, 4, 5, 5, 7, 7, 7, 7]
+    review(a, b, 10).outcome == "slower" && review(b, a, 10).outcome == "faster" &&
+        review(a, c, 10).outcome == "overlap" && review(a, c, 50).outcome == "stable" &&
+        review(a, [], 10).outcome == "short" && review([0, 1, 2], b, 10).outcome == "short"
+}
+test "I/O keeps EOF events and separates size, latency and operation count" {
+    let rows = [
+        Transfer { id: 1, finish: 90, duration: 80, kind: 0, thread: 3, size: 10 },
+        Transfer { id: 2, finish: 40, duration: 1, kind: 2, thread: 4, size: 100 },
+        Transfer { id: 3, finish: 45, duration: 10, kind: 2, thread: 4, size: 0 }
+    ]
+    transfers(rows, -1, -2, "size", "duration")[0].amount == 10 &&
+        transfers(rows, 2, -2, "count", "time")[1].amount == 1 &&
+        transfers(rows, -1, 4, "duration", "size")[0].amount == 1 &&
+        transfers(rows, 2, 3, "duration", "time").length == 0
+}
+test "thread activity ranks each signal independently and keeps unobserved shares at zero" {
+    let rows = [
+        Activity { id: 8, javaSamples: 3, nativeSamples: 2, allocated: 7, waiting: 5, entering: 4 },
+        Activity { id: 2, javaSamples: 1, nativeSamples: 0, allocated: 9, waiting: 8, entering: 0 }
+    ]
+    threadRanking(rows, 4, 0)[0].share == 75 && threadRanking(rows, 2, 1)[0].id == 8 &&
+        threadRanking(rows, 16, 2)[0].id == 2 && threadRanking(rows, 13, 3)[0].amount == 8 &&
+        threadRanking(rows, 4, 4)[0].share == 100 && threadRanking(rows, 0, 3)[0].share == 0
 }

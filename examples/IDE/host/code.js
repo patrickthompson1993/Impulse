@@ -2,6 +2,7 @@
 // Keep compiler byte positions at the boundary. Both panes and the source
 // index use UTF-16 so an emoji in a comment cannot move the intended edit.
 async function quickFix(issue=null,automatic=false) {
+  if(!automatic&&isJvm(activePath())&&!issue?.plugin&&jvm.quickFix)return jvm.quickFix(issue)
   if(!issue&&S.pending)await checkProject()
   const ctx=S.context
   issue=issue||S.problems[0]

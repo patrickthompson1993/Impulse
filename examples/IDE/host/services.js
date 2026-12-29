@@ -4,15 +4,55 @@ const services = (() => {
   // This function also runs in an isolated worker. Keep it self-contained.
   // Tokens carry UTF-16 offsets, the same coordinates the editor navigates to.
   function parseFile(path,source) {
-    const output={beans:[],routes:[],properties:[],references:[],tables:[],entities:[],partial:false}
+    const output={beans:[],routes:[],requests:[],properties:[],references:[],tables:[],entities:[],shapes:[],partial:false}
     const module=path.match(/^(.*?)\/?src\/(?:main|test)\//)?.[1]||''
     const profile=path.match(/(?:^|\/)application(?:-([^.\/]+))?\.(?:ya?ml|properties)$/i)?.[1]||''
     const kotlin=/\.kt$/i.test(path)
     const loc=token=>({path,start:token.start,end:token.end,module})
+    if(/(?:^|\/)http-client\.env\.json$/i.test(path))return output
+    if(/\.(?:http|rest)$/i.test(path)) {
+      // Keep source ranges, never header/body/variable values, in the shared
+      // parse cache. Resolve the selected document only when opened.
+      const vars=new Map()
+      let offset=0,row=0,request=null,title='',unsupported=false,checks=[]
+      const heading=value=>/^[\p{L}\d][\p{L}\d ._/-]{0,63}$/u.test(value)&&
+        !/(?:\b(?:bearer|basic)\s|token|password|credential|secret|api[_-]?key|\b[A-Za-z0-9_-]{28})/i.test(value)?value:''
+      for(const raw of source.split('\n')) {
+        const start=offset,line=raw.trim()
+        offset+=raw.length+1;row++
+        if(line.startsWith('###')) {
+          if(request)request.until=start
+          request=null
+          title=heading(line.slice(3).trim())
+          unsupported=false;checks=[]
+          if(output.requests.length>=500){output.partial=true;break}
+        } else if(!line||request)continue
+        else if(line.startsWith('#')||line.startsWith('//')) {
+          const name=/^(?:#|\/\/)\s*@name\s+(.+)$/.exec(line)
+          if(name)title=heading(name[1])
+          if(/^(?:#|\/\/)\s*@expect\b/.test(line)) {
+            if(checks.length>=16)unsupported=true
+            else checks.push({start,end:start+raw.length,row})
+          }
+        } else if(line.startsWith('@')) {
+          const declared=/^@([A-Za-z_][\w-]{0,47})\s*=\s*/.exec(line)
+          if(!declared||vars.size>=64)unsupported=true
+          else vars.set(declared[1],{name:declared[1],start:start+raw.indexOf('@')+declared[0].length,end:start+raw.length})
+        } else {
+          const verb=/^([A-Z]{2,12})\s+/i.exec(line)?.[1]
+          if(!verb){unsupported=true;continue}
+          const at=start+raw.indexOf(verb)
+          request={...loc({start:at,end:at+verb.length}),until:source.length,row,verb:verb.toUpperCase(),
+            name:title||'Request '+(output.requests.length+1),variables:Array.from(vars.values()),unsupported,checks}
+          output.requests.push(request)
+        }
+      }
+      return output
+    }
     if(/\.(?:properties|ya?ml)$/i.test(path)) {
       const yaml=/\.ya?ml$/i.test(path)
       const parents=[], documents=[[]]
-      const safe=/^(?:server\.port|server\.servlet\.context-path|spring\.webflux\.base-path|spring\.mvc\.servlet\.path|spring\.application\.name|spring\.profiles\.active|spring\.config\.activate\.on-profile|management\.server\.port)$/
+      const safe=/^(?:server\.port|server\.servlet\.context-path|spring\.webflux\.base-path|spring\.mvc\.servlet\.path|spring\.application\.name|spring\.profiles\.active|spring\.config\.activate\.on-profile|management\.server\.port|management\.endpoints\.web\.base-path)$/
       let offset=0
       for(const line of source.split('\n')) {
         const start=offset
@@ -31,7 +71,8 @@ const services = (() => {
         const key=[...parents.map(item=>item.name),name].join('.')
         const value=raw.replace(/\s+#.*$/,'').replace(/^["']|["']$/g,'')
         // Only known non-secret routing literals are eligible for the UI.
-        const literal=safe.test(key)&&/^[\w.,/ -]{1,160}$/.test(value)?value:''
+        const literal=safe.test(key)&&/^[\w.,/ -]{1,160}$/.test(value)?value:
+          key==='spring.config.activate.on-profile'&&/^[\w.!()&| -]{1,160}$/.test(value)?value:''
         const position=start+line.indexOf(name)
         documents.at(-1).push({key,literal,path,profile,module,start:position,end:position+name.length})
         if(documents.at(-1).length>=2500){output.partial=true;break}
@@ -65,7 +106,7 @@ const services = (() => {
         if(key(j+1)==='.')j+=2
         const table=tokens[j++]
         if(!table?.text)continue
-        const columns=[]
+        const columns=[],constraints=[]
         if(key(j)==='(') {
           let depth=1, start=++j
           for(;j<tokens.length&&depth;j++) {
@@ -76,12 +117,39 @@ const services = (() => {
               if(j>start&&!['CONSTRAINT','PRIMARY','UNIQUE','CHECK','FOREIGN'].includes(first.key)) {
                 const attributes=tokens.slice(start+1,j).map(t=>t.key)
                 const fk=attributes.indexOf('REFERENCES')
+                const relation=start+fk+2+(key(start+fk+3)==='.'?2:0)
                 columns.push({name:first.text,type:attributes[0]||'',primary:attributes.includes('PRIMARY'),
-                  target:fk>=0?tokens[start+fk+2]?.text||'':'',...loc(first)})
+                  required:attributes.some((a,index)=>a==='NOT'&&attributes[index+1]==='NULL'),unique:attributes.includes('UNIQUE'),
+                  target:fk>=0?tokens[relation]?.text||'':'',reference:fk>=0&&key(relation+1)==='('?tokens[relation+2]?.text||'':'',...loc(first)})
+              } else if(j>start) {
+                const at=first.key==='CONSTRAINT'?start+2:start, rule=key(at)
+                const left=at+(rule==='UNIQUE'?1:2)
+                if(['PRIMARY','FOREIGN','UNIQUE'].includes(rule)&&key(left)==='(') {
+                  let next=left+1,names=[]
+                  while(next<j&&key(next)!==')') {
+                    if(next===left+1||key(next-1)===',')names.push(tokens[next].text)
+                    next++
+                  }
+                  if(rule==='PRIMARY')constraints.push({rule,names})
+                  if(rule==='UNIQUE'&&names.length===1)constraints.push({rule,names})
+                  if(rule==='FOREIGN'&&names.length===1&&key(next+1)==='REFERENCES') {
+                    const relation=next+2+(key(next+3)==='.'?2:0)
+                    constraints.push({rule,names,target:tokens[relation]?.text||'',
+                      reference:key(relation+1)==='('?tokens[relation+2]?.text||'':''})
+                  }
+                }
               }
               start=j+1
             }
           }
+        }
+        const byName=new Map(columns.map(col=>[col.name.toLowerCase(),col]))
+        for(const constraint of constraints)for(const item of constraint.names) {
+          const column=byName.get(item.toLowerCase())
+          if(!column)continue
+          if(constraint.rule==='PRIMARY')column.primary=true
+          if(constraint.rule==='UNIQUE')column.unique=true
+          if(constraint.rule==='FOREIGN'){column.target=constraint.target;column.reference=constraint.reference}
         }
         output.tables.push({name:table.text,type,columns,...loc(table)})
         i=j-1
@@ -89,7 +157,7 @@ const services = (() => {
       return output
     }
 
-    if(!/@|(?:Crud|Jpa|ReactiveCrud|PagingAndSorting)Repository/.test(source))return output
+    if(!/@|\brecord\s+\w+|\bdata\s+class\b|(?:Crud|Jpa|ReactiveCrud|PagingAndSorting|CoroutineCrud|Mongo|ReactiveMongo)Repository/.test(source))return output
     const tokens=[], pairs=new Map(), stack=[]
     const re=/\/\/[^\n\r]*|\/\*[\s\S]*?(?:\*\/|$)|"""[\s\S]*?(?:"""|$)|"(?:\\[\s\S]|[^"\\\r\n])*"?|'(?:\\[\s\S]|[^'\\\r\n])*'?|\x60[^\x60\n]+\x60|[a-zA-Z_$][\w$]*|\d+|[^\s]/g
     for(const match of source.matchAll(re)) {
@@ -159,7 +227,7 @@ const services = (() => {
       for(let i=start;i<end;i++) {
         const name=t(i)
         if(!isWord(name)||preposition(name)||t(i+1)==='.')continue
-        if(['Optional','Provider','ObjectProvider','Lazy','List','Set','Collection'].includes(name)&&t(i+1)==='<')continue
+        if(['Optional','Provider','ObjectProvider','Lazy','List','Set','Collection','MutableList','Array','Iterable','Mono','Flux'].includes(name)&&t(i+1)==='<')continue
         return name
       }
       return ''
@@ -171,7 +239,8 @@ const services = (() => {
         output.references.push({key,bean:bean?.name||'',path,module,start:locate>=0?locate:item.start,end:locate>=0?locate+key.length:item.end})
       }
     }
-    function parameter(start,end,bean,extra=[]) {
+    const inject=anns=>find(anns,'Autowired')||find(anns,'Inject')
+    function parameter(start,end,bean,extra=[],isField=false) {
       const anns=[...extra]
       while(start<end) {
         if(t(start)==='@'){const ann=annotation(start);anns.push(ann);start=ann.next;continue}
@@ -179,7 +248,7 @@ const services = (() => {
         break
       }
       const config=find(anns,'Value')
-      if(config)reference(config,bean)
+      if(config&&!isField)reference(config,bean)
       let split=end
       for(let i=start;i<end;i=next(i))if(t(i)==='='){split=i;break}
       let nameAt=split-1,type=''
@@ -193,9 +262,22 @@ const services = (() => {
       const binding=anns.find(item=>['PathVariable','RequestParam','RequestBody','RequestHeader','CookieValue','RequestPart','ModelAttribute'].includes(item.name))
       const required=!arg(binding,'required').some(item=>item.text==='false')&&!arg(binding,'defaultValue').length&&
         split===end&&!tokens.slice(start,end).some(item=>item.text==='?'||item.text==='Optional')
-      const multiple=tokens.slice(start,split).some(item=>['List','Set','Collection'].includes(item.text))
+      const words=tokens.slice(start,split).map(item=>item.text)
+      const multiple=words.some(item=>['List','MutableList','Set','Iterable','Collection','Array','Flux','['].includes(item))
+      if(isField) {
+        const json=find(anns,'JsonProperty')
+        if(find(anns,'JsonIgnore')||arg(json,'access').some(item=>item.text==='READ_ONLY'))return null
+        const raw=value(json,'value'),wire=/^[\w.-]{1,96}$/.test(raw)?raw:name
+        const constraints=anns.map(item=>item.name).filter(name=>['NotBlank','NotEmpty','NotNull','Email','Positive','PositiveOrZero','Negative','NegativeOrZero','Size','Min','Max'].includes(name))
+        const mandatory=constraints.some(name=>['NotBlank','NotEmpty','NotNull'].includes(name))||
+          arg(json,'required').some(item=>item.text==='true')||kotlin&&required
+        return {name,type,wire,multiple,constraints,mandatory,...loc(tokens[nameAt])}
+      }
+      const lazy=!!find(anns,'Lazy')||words.some(name=>['ObjectProvider','Provider','Lazy'].includes(name))
+      const optional=arg(inject(anns),'required').some(item=>item.text==='false')||!!find(anns,'Nullable')
       return {name,type,multiple,wire:value(binding,'name','value')||name,kind:config?'Value':binding?.name||'',
-        qualifier:value(find(anns,'Qualifier'),'value'),required,...loc(tokens[nameAt])}
+        qualifier:value(find(anns,'Qualifier')||find(anns,'Named'),'value'),
+        lazy,required:required&&!optional,...loc(tokens[nameAt])}
     }
     function params(open,bean) {
       if(!pairs.has(open))return []
@@ -203,8 +285,11 @@ const services = (() => {
     }
     function addBean(token,role,ann,anns,types) {
       const inferred=token.text.match(/^[A-Z]{2}/)?token.text:token.text[0].toLowerCase()+token.text.slice(1)
-      const name=(role==='ConfigurationProperties'?'':value(ann,'value','name'))||inferred
-      const bean={name,role,types:[...new Set(types.filter(Boolean))],type:types[0]||token.text,
+      const declared=role==='ConfigurationProperties'?[]:literals(ann,'value','name').filter(Boolean)
+      const name=declared[0]||(role==='Bean'?token.text:inferred)
+      const aliases=[...new Set(declared.slice(1))],qualifiers=literals(find(anns,'Qualifier'),'value')
+      const conditions=anns.map(item=>item.name).filter(name=>name.startsWith('Conditional'))
+      const bean={name,aliases,qualifiers,conditions,role,types:[...new Set(types.filter(Boolean))],type:types[0]||token.text,
         primary:!!find(anns,'Primary'),profile:literals(find(anns,'Profile'),'value').join(', '),
         prefix:value(find(anns,'ConfigurationProperties'),'prefix','value'),inputs:[],...loc(token)}
       output.beans.push(bean)
@@ -224,6 +309,97 @@ const services = (() => {
           owner:parent.type,handler:method.text,bean:parent.bean?.name||'',parameters,constraints,...loc(method)})
       }
     }
+    // JPA supports both fields and properties. Use the placement of @Id unless
+    // @Access is explicit. Skip mappings whose physical layout needs a provider.
+    function entityFor(name,anns,primary,body) {
+      const snake=name=>name.replace(/([A-Z])([A-Z][a-z])/g,'$1_$2').replace(/([a-z0-9])([A-Z])/g,'$1_$2').toLowerCase()
+      const table=find(anns,'Table'), explicit=value(table,'name')
+      const entity={name:name.text,table:explicit||snake(name.text),schema:value(table,'schema'),
+        inferred:!explicit,fields:[],skipped:0,...loc(name)}
+      const candidates=[]
+      const access=anns=>arg(find(anns,'Access'),'value').some(token=>token.text==='PROPERTY')?'property':
+        arg(find(anns,'Access'),'value').some(token=>token.text==='FIELD')?'field':''
+      const isFalse=(ann,key)=>arg(ann,key)[0]?.text==='false'
+      const isTrue=(ann,key)=>arg(ann,key)[0]?.text==='true'
+      function member(left,right,constructor=false) {
+        let first=left,property=false
+        const annotations=[]
+        while(first<right) {
+          if(t(first)==='@') {const marker=annotation(first);annotations.push(marker);first=marker.next;continue}
+          if(!preposition(t(first)))break
+          if(['static','transient','fun'].includes(t(first)))return
+          if(['val','var'].includes(t(first)))property=true
+          first++
+        }
+        if(find(annotations,'Transient')||first>=right)return
+        let at, type, field,kind='field'
+        if(kotlin) {
+          if(!property)return
+          if(t(first+1)!==':'){entity.skipped++;return}
+          at=first
+          type=typeAt(first+2,right)
+        } else {
+          if(!constructor&&t(right)==='(') {
+            at=right-1
+            if(!/^(get|is)[A-Z]/.test(t(at))||t(right+1)!==')'||t(first)==='void')return
+            kind='property'
+            field=t(at).replace(/^(get|is)/,'').replace(/^[A-Z](?![A-Z])/,c=>c.toLowerCase())
+          } else {
+            at=right-1
+            while(at>first&&t(at)===']')at-=2
+            if(at<=first||tokens.slice(first,at).some(token=>token.text===',')){entity.skipped++;return}
+          }
+          if(['interface','class','enum','record'].includes(t(first)))return
+          type=typeAt(first,at)
+        }
+        if(!isWord(t(at))||!type)return
+        const primary=!!find(annotations,'Id')
+        const association=find(annotations,'ManyToOne')||find(annotations,'OneToOne')
+        const special=annotations.some(a=>['Embedded','EmbeddedId','IdClass','OneToMany','ManyToMany','JoinColumns',
+          'ElementCollection','Formula','Convert','JoinTable','SecondaryTable','AttributeOverrides','MapsId'].includes(a.name))
+        const column=find(annotations,association?'JoinColumn':'Column')
+        if(special||value(column,'table')||association&&value(association,'mappedBy')||arg(column,'name').length&&!value(column,'name')) {
+          entity.skipped++;return
+        }
+        field=field||t(at)
+        const explicit=value(column,'name'),reference=association?value(column,'referencedColumnName'):''
+        const key=explicit||snake(field)+(association?'_'+(reference||'id'):'')
+        candidates.push({kind,access:access(annotations),item:{name:field,column:key,type,primary,
+          required:primary||isFalse(column,'nullable')||isFalse(association||find(annotations,'Basic'),'optional')||!!find(annotations,'NotNull'),
+          unique:isTrue(column,'unique'),generated:!!find(annotations,'GeneratedValue'),relation:association?type:'',
+          reference,inferred:!explicit,...loc(tokens[at])}})
+      }
+      if(primary>=0&&pairs.has(primary))for(const [a,b] of split(primary+1,pairs.get(primary),true))member(a,b,true)
+      if(t(body)==='{'&&pairs.has(body)) {
+        const end=pairs.get(body)
+        for(let i=body+1;i<end;) {
+          if(t(i)===';'){i++;continue}
+          const start=i
+          while(i<end&&(t(i)==='@'||preposition(t(i))))i=t(i)==='@'?annotation(i).next:i+1
+          const first=i
+          while(i<end&&!['=',';','{','(','@'].includes(t(i))) {
+            if(kotlin&&i>first&&lines(i-1,i)&&t(i-1)!==':'&&t(i-1)!=='<')break
+            i=next(i)
+          }
+          member(start,i)
+          if(t(i)==='(') {
+            i=next(i)
+            while(i<end&&!['{',';','=','@'].includes(t(i))&&(!kotlin||!lines(i-1,i)))i=next(i)
+          }
+          if(t(i)==='=') {
+            i++
+            while(i<end&&t(i)!==';'&&(!kotlin||!lines(i-1,i)))i=next(i)
+          }
+          if(t(i)==='{'||t(i)===';')i=next(i)
+          if(i<=start)i++
+        }
+      }
+      entity.access=access(anns)||candidates.find(c=>c.item.primary)?.kind||'field'
+      const selected=candidates.filter(c=>(c.access||entity.access)===c.kind)
+      if(selected.length>128){entity.skipped+=selected.length-128;output.partial=true}
+      entity.fields=selected.slice(0,128).map(c=>c.item)
+      return entity
+    }
     // Skip method bodies as a single balanced range. Annotations and strings
     // inside a method must never manufacture another handler or provider.
     function scope(start,end,parent,depth=0) {
@@ -242,7 +418,7 @@ const services = (() => {
           let j=i+2, primary=-1, inherit=false, angle=0, constructor=false
           while(j<end&&t(j)!=='{'&&t(j)!==';') {
             if(t(j)==='@'&&(!kotlin||lines(j-1,j)))break
-            if(kotlin&&['class','interface','fun','object','val','var'].includes(t(j))&&lines(j-1,j))break
+            if(kotlin&&['class','interface','fun','object','val','var','data','sealed','open','internal','private','public','abstract','enum','typealias'].includes(t(j))&&lines(j-1,j))break
             if(t(j)==='('&&!inherit&&pairs.has(j)&&primary<0)primary=j
             if(t(j)==='constructor')constructor=true
             if(t(j)==='<')angle++
@@ -251,13 +427,18 @@ const services = (() => {
             if(!angle&&inherit&&isWord(t(j))&&!['implements','extends','where','by'].includes(t(j))&&t(j+1)!=='.')types.push(t(j))
             j=next(j)
           }
-          const role=anns.find(item=>['SpringBootApplication','RestController','Controller','Service','Repository','Configuration','Component','ControllerAdvice','RestControllerAdvice','ConfigurationProperties'].includes(item.name))
+          const role=anns.find(item=>['SpringBootApplication','RestController','Controller','Service','Repository','Configuration','Component','Named','ControllerAdvice','RestControllerAdvice','ConfigurationProperties'].includes(item.name))
           const repo=word==='interface'&&types.some(name=>/^(?:Jpa|Crud|ReactiveCrud|PagingAndSorting|CoroutineCrud|Mongo|ReactiveMongo)Repository$/.test(name))
           const bean=role||repo?addBean(name,role?.name||'Spring Data',role,anns,types):null
           if(bean&&primary>=0&&(kotlin||word==='record'||constructor)&&!bean.prefix)bean.inputs=params(primary,bean).filter(item=>!item.kind)
-          if(find(anns,'Entity')) {
-            const table=value(find(anns,'Table'),'name')||name.text.replace(/([a-z])([A-Z])/g,'$1_$2').toLowerCase()
-            output.entities.push({name:name.text,table,...loc(name)})
+          if(primary>=0&&(word==='record'||kotlin&&t(i-1)==='data')) {
+            const fields=split(primary+1,pairs.get(primary),true)
+            if(fields.length>128)output.partial=true
+            output.shapes.push({name:name.text,fields:fields.slice(0,128).map(([a,b])=>parameter(a,b,null,[],true)).filter(Boolean),...loc(name)})
+          }
+          if(find(anns,'Entity'))output.entities.push(entityFor(name,anns,primary,j))
+          if(bean&&repo)for(let n=i+2;n<j;n++)if(/Repository$/.test(t(n))&&t(n+1)==='<') {
+            bean.domain=typeAt(n+2,Math.min(n+10,j));break
           }
           const controller=!!find(anns,'RestController')||!!find(anns,'Controller')
           const node={type:name.text,bean,controller,base:mapped(anns)}
@@ -275,20 +456,20 @@ const services = (() => {
             if(factory) {
               const type=kotlin?typeAt(after+1,Math.min(after+8,end)):typeAt(declaration,i-1)
               const bean=addBean(method,'Bean',factory,anns,[type||method.text])
-              bean.inputs=parameters.filter(item=>!item.kind)
+              bean.inputs=parameters.filter(item=>!item.kind).map(item=>({...item,mode:'factory'}))
             }
-            if(parent.bean&&method.text===parent.type)constructors.push({inputs:parameters.filter(item=>!item.kind),explicit:!!find(anns,'Autowired')})
-            else if(parent.bean&&find(anns,'Autowired'))parent.bean.inputs.push(...parameters.filter(item=>!item.kind))
+            if(parent.bean&&method.text===parent.type)constructors.push({inputs:parameters.filter(item=>!item.kind),explicit:!!inject(anns)})
+            else if(parent.bean&&inject(anns))parent.bean.inputs.push(...parameters.filter(item=>!item.kind).map(item=>({...item,mode:'method'})))
             addRoutes(anns,parent,method,parameters)
           }
           i=after;declaration=i;anns=[];continue
         }
-        if(parent?.bean&&find(anns,'Autowired')&&(!preposition(word)||['val','var'].includes(word))) {
+        if(parent?.bean&&inject(anns)&&(!preposition(word)||['val','var'].includes(word))) {
           let j=i
           while(j<end&&![';','(','=','{','@'].includes(t(j))&&!(kotlin&&j>i&&lines(j-1,j)))j++
           if(t(j)!=='(') {
             const input=parameter(i,j,null,anns)
-            if(input&&!input.kind)parent.bean.inputs.push(input)
+            if(input&&!input.kind)parent.bean.inputs.push({...input,mode:'field'})
             i=j;declaration=i;anns=[];continue
           }
         }
@@ -306,8 +487,8 @@ const services = (() => {
   }
 
   const cache=new WeakMap()
-  const supported=path=>/\.(?:java|kt|sql)$/i.test(path)||/(?:^|\/)application(?:-[^/.]+)?\.(?:ya?ml|properties)$/i.test(path)
-  const priority=path=>/application[^/]*\.(?:ya?ml|properties)$|\.sql$/i.test(path)?0:
+  const supported=path=>/\.(?:java|kt|sql|http|rest)$/i.test(path)||/(?:^|\/)http-client\.env\.json$/.test(path)||/(?:^|\/)application(?:-[^/.]+)?\.(?:ya?ml|properties)$/i.test(path)
+  const priority=path=>/application[^/]*\.(?:ya?ml|properties)$|\.(?:sql|http|rest)$/i.test(path)?0:
     /(?:Application|Controller|Config|Resource|Service|Repository|Endpoint|Main)\.(?:java|kt)$/i.test(path)?1:2
   const nextTurn=()=>new Promise(resolve=>setTimeout(resolve,0))
   const byName=(a,b)=>a.name.localeCompare(b.name)
@@ -350,18 +531,20 @@ const services = (() => {
   }
 
   function createIndex() {
-    return {routes:[],beans:[],references:[],properties:[],entities:[],tables:[],
-      byType:new Map(),byBean:new Map(),byPath:new Map(),byKey:new Map(),byInput:new Map(),byReference:new Map(),
+    return {routes:[],requests:[],beans:[],references:[],properties:[],entities:[],tables:[],
+      byType:new Map(),shapes:new Map(),byBean:new Map(),byPath:new Map(),byKey:new Map(),byInput:new Map(),byReference:new Map(),
       files:0,omitted:0,partial:false,profiles:new Set(),active:'',ready:false}
   }
 
   function indexFile(index,result) {
     if(!result){index.omitted++;return}
     if(result.partial)index.partial=true
+    for(const shape of result.shapes)add(index.shapes,shape.name,shape)
     for(const bean of result.beans) {
       const entry={...bean,id:index.beans.length}
       index.beans.push(entry)
-      add(index.byBean,bean.name,entry)
+      for(const name of [bean.name,...bean.aliases])add(index.byBean,name,entry)
+      if(bean.profile)for(const term of bean.profile.match(/[\w.-]+/g)||[])if(term!=='default')index.profiles.add(term)
       for(const type of bean.types)add(index.byType,type,entry)
       for(const input of bean.inputs)add(index.byInput,input.type,{input,entry})
     }
@@ -372,9 +555,12 @@ const services = (() => {
     for(const property of result.properties) {
       index.properties.push(property)
       add(index.byKey,property.key,property)
-      if(property.profile)index.profiles.add(property.profile)
+      if(property.profile) {
+        for(const term of property.profile.match(/[\w.-]+/g)||[])if(term!=='default')index.profiles.add(term)
+      }
       else if(property.key==='spring.profiles.active'&&property.literal)index.active=property.literal
     }
+    index.requests.push(...result.requests)
     index.tables.push(...result.tables)
     index.entities.push(...result.entities)
     if(result.routes.length) {
@@ -432,36 +618,218 @@ const services = (() => {
     } finally {ctx.scanner.stop()}
     if(!ctx.alive())return
     index.partial=index.partial||!!space.truncated
+    if(index.requests.length) {
+      const modules=new Set(index.properties.map(item=>item.module))
+      index.requests=index.requests.map(item=>{
+        if(item.module)return item
+        // Requests often live beside the build file, outside src/main.
+        const folders=item.path.split('/')
+        while(folders.length>1) {
+          folders.pop()
+          const module=folders.join('/')
+          if(modules.has(module))return {...item,module}
+        }
+        return item
+      })
+    }
     index.routes.sort((a,b)=>compare(a.endpoint,b.endpoint)||compare(a.verb,b.verb))
     index.beans.sort(byName)
     index.properties.sort((a,b)=>compare(a.key,b.key)||compare(a.profile,b.profile))
     index.tables.sort(byName)
     index.ready=true
+    if(index.active&&/^[\w.-]+$/.test(index.active))index.profiles.add(index.active)
     ctx.profile=index.profiles.has(index.active)?index.active:''
   }
 
   function provider(index,source) {
     return (index.byBean.get(source.bean)||[]).find(bean=>bean.path===source.path)
   }
+  // Spring profile expressions permit a single operator at each nesting level.
+  // For unknown syntax keep the candidate visible and label the declared profile.
+  function profileMatch(expression,profile) {
+    if(!expression)return true
+    const active=profile||'default'
+    if(/^!?[\w.-]+$/.test(expression))return expression[0]==='!'?active!==expression.slice(1):active===expression
+    if(expression.length>256)return null
+    const tokens=expression.match(/[\w.-]+|[^\s]/g)||[]
+    let cursor=0
+    function group(depth) {
+      if(depth>24)return null
+      let result=null,op=null
+      for(;;) {
+        const negate=tokens[cursor]==='!'
+        if(negate)cursor++
+        const name=tokens[cursor++]
+        let value
+        if(name==='(') {
+          value=group(depth+1)
+          if(value===null||tokens[cursor++]!==')')return null
+        } else if(name&&/^[\w.-]+$/.test(name))value=active===name
+        else return null
+        if(negate)value=!value
+        result=op==='&'?result&&value:op==='|'?result||value:value
+        if(cursor===tokens.length||tokens[cursor]===')')return result
+        if(!['&','|'].includes(tokens[cursor])||op&&op!==tokens[cursor])return null
+        op=tokens[cursor++]
+      }
+    }
+    const value=group(0)
+    return cursor===tokens.length?value:null
+  }
   function applicable(bean,profile) {
-    if(!bean.profile)return true
-    return bean.profile.split(', ').some(value=>!/^!?[\w.-]+$/.test(value)||
-      (value.startsWith('!')?value.slice(1)!==(profile||'default'):value===(profile||'default')))
+    return !bean.profile||bean.profile.split(', ').some(value=>profileMatch(value,profile)!==false)
   }
   function binding(index,input,profile) {
-    const providers=(index.byType.get(input.type)||[]).filter(item=>applicable(item,profile))
-    if(providers.length>256||input.multiple)return {items:providers.filter(item=>!input.qualifier||item.name===input.qualifier),evidence:'Several candidates'}
-    const available=providers.map(({id,name,types,primary})=>({id,name,types,primary}))
+    if(index.activeTypes?.profile!==profile)index.activeTypes={profile,byType:new Map(),resolved:new WeakMap()}
+    const {byType,resolved}=index.activeTypes
+    if(resolved.has(input))return resolved.get(input)
+    if(!byType.has(input.type))byType.set(input.type,(index.byType.get(input.type)||[]).filter(item=>applicable(item,profile)))
+    const providers=byType.get(input.type)
+    if(!providers.length)return {items:providers,evidence:'External or unresolved'}
+    if(providers.length>256||input.multiple) {
+      const items=input.qualifier?providers.filter(item=>item.name===input.qualifier||item.aliases.includes(input.qualifier)||
+        item.qualifiers.includes(input.qualifier)):providers
+      return {items,evidence:items.length?'Several candidates':'External or unresolved'}
+    }
+    const available=providers.map(({id,name,aliases,qualifiers,types,primary})=>({id,name,aliases,qualifiers,types,primary}))
     const {type,qualifier,name}=input
     const selected=cr('services.bindings',available,[{type,qualifier,name}])[0]
     const ids=new Set(selected.candidates)
-    return {items:providers.filter(item=>ids.has(item.id)),evidence:selected.evidence}
+    const result={items:providers.filter(item=>ids.has(item.id)),evidence:selected.evidence}
+    resolved.set(input,result)
+    return result
+  }
+  // Resolve only the active profile. Trace loops through unambiguous, eager
+  // constructor and factory parameters. Setter injection and lazy providers
+  // have different lifecycle rules. Do not predict startup failures from them.
+  function nameConflicts(index,entry,profile) {
+    if(!applicable(entry,profile))return []
+    const matches=new Set()
+    for(const name of [entry.name,...entry.aliases]) {
+      for(const other of index.byBean.get(name)||[]) {
+        if(other!==entry&&other.module===entry.module&&applicable(other,profile))matches.add(other)
+        if(matches.size>=16)break
+      }
+    }
+    return Array.from(matches)
+  }
+  async function auditWiring(ctx) {
+    const {index,profile}=ctx
+    if(ctx.audit)return
+    const audit={label:'Checking…'}
+    ctx.audit=audit
+    render(ctx)
+    const active=()=>ctx.alive()&&ctx.audit===audit
+    const issues=new Map(),loops=new Map(),edges=new Map()
+    const report=(bean,issue)=>{
+      if(!issues.has(bean))issues.set(bean,new Set())
+      issues.get(bean).add(issue)
+    }
+    const yieldView=async progress=>{
+      audit.label=progress
+      const current=ctx.frame.querySelector('.svc-audit-progress')
+      if(current)current.textContent=progress
+      await nextTurn()
+    }
+    try {
+      let last=performance.now(),done=0,limited=false
+      for(const entry of index.beans) {
+        if(performance.now()-last>10) {
+          await yieldView(Math.round(100*done/index.beans.length)+'%')
+          if(!active())return
+          last=performance.now()
+        }
+        done++
+        if(!applicable(entry,profile))continue
+        const links=[]
+        edges.set(entry,links)
+        if(nameConflicts(index,entry,profile).length)report(entry,'Shared name')
+        const inputs=entry.inputs.slice(0,256)
+        if(inputs.length<entry.inputs.length)limited=true
+        for(const input of inputs) {
+          const {items}=binding(index,input,profile)
+          if(!items.length&&input.required&&!input.multiple&&!input.lazy)report(entry,'Unresolved')
+          else if(items.length>1&&!input.multiple)report(entry,'Ambiguous')
+          else if(items.length===1&&items[0].module===entry.module&&input.required&&!input.lazy&&!input.multiple&&
+            (!input.mode||input.mode==='factory'))links.push(items[0])
+        }
+      }
+      // Use an explicit stack. A large chain of constructor references must not
+      // overflow the JS stack. Store a path once and share it between members.
+      const seen=new Set(),path=new Map(),stack=[]
+      const push=bean=>{
+        seen.add(bean)
+        path.set(bean,stack.length)
+        stack.push({bean,children:edges.get(bean)||[],next:0})
+      }
+      for(const bean of edges.keys()) {
+        if(seen.has(bean))continue
+        push(bean)
+        while(stack.length) {
+          if(performance.now()-last>10) {
+            await yieldView('Checking loops…')
+            if(!active())return
+            last=performance.now()
+          }
+          const frame=stack.at(-1)
+          if(frame.next===frame.children.length) {
+            path.delete(frame.bean)
+            stack.pop()
+            continue
+          }
+          const child=frame.children[frame.next++]
+          if(path.has(child)) {
+            if(loops.has(frame.bean)&&loops.has(child))continue
+            const members=stack.slice(path.get(child)).map(frame=>frame.bean)
+            for(const member of members) {
+              if(!loops.has(member))loops.set(member,members)
+              report(member,'Cycle')
+            }
+          }else if(!seen.has(child))push(child)
+        }
+      }
+      if(!active())return
+      ctx.review={profile,issues,loops,limited}
+      if(ctx.tab==='beans'&&issues.size) {
+        ctx.issuesOnly=true
+        ctx.filters.beans=''
+        if(!issues.has(ctx.entry))ctx.entry=issues.keys().next().value
+      }
+    } catch(err) {
+      if(active())ctx.error='Could not finish the wiring check. '+errorText(err)
+    } finally {
+      if(active()){ctx.audit=null;render(ctx)}
+    }
+  }
+  function auditActions(ctx) {
+    if(ctx.audit)return actions(span('svc-audit-progress',ctx.audit.label),
+      button('Cancel check',()=>{ctx.audit=null;render(ctx)},'soft'))
+    if(!ctx.review)return button('Check wiring',()=>auditWiring(ctx),'soft','link')
+    const n=ctx.review.issues.size
+    const switchView=button(ctx.issuesOnly?'Show all beans':'Review '+n+' flagged',()=>{
+      ctx.issuesOnly=!ctx.issuesOnly
+      ctx.filters.beans=''
+      if(ctx.issuesOnly&&!ctx.review.issues.has(ctx.entry))ctx.entry=ctx.review.issues.keys().next().value
+      render(ctx)
+    },'soft')
+    return actions(n?badge(n+' flagged','warn'):badge('No issues found','ok'),n?switchView:null,
+      ctx.review.limited?badge('Partial','warn'):null)
+  }
+  function loopView(ctx,entry) {
+    const loop=ctx.review?.loops.get(entry)
+    if(!loop)return null
+    const start=loop.indexOf(entry),visible=[]
+    for(let step=0;step<Math.min(16,loop.length);step++)visible.push(loop[(start+step)%loop.length])
+    return group('Dependency cycle',note('This source path returns to the same bean through constructor or factory inputs. Check active conditions and consider separating shared work.','warn'),
+      visible.map((bean,index)=>beanLink(ctx,bean,'Step '+(index+1))),
+      loop.length>visible.length?small('Showing 16 of '+loop.length+' steps.'):beanLink(ctx,entry,'Returns here'))
   }
   function propertyFor(ctx,key,module) {
     const entries=(ctx.index.byKey.get(key)||[]).filter(item=>item.module===module||!item.module)
-    return entries.findLast(item=>item.module===module&&item.profile===ctx.profile)||
+    const active=item=>item.profile&&profileMatch(item.profile,ctx.profile)===true
+    return entries.findLast(item=>item.module===module&&active(item))||
       entries.findLast(item=>item.module===module&&!item.profile)||
-      entries.findLast(item=>item.profile===ctx.profile)||entries.findLast(item=>!item.profile)
+      entries.findLast(active)||entries.findLast(item=>!item.profile)
   }
   function settings(ctx,module) {
     const get=key=>propertyFor(ctx,key,module)?.literal||''
@@ -473,9 +841,9 @@ const services = (() => {
   }
 
   async function reveal(ctx,item) {
-    if(!ctx.alive()||!item?.path)return
-    closeDialog()
+    if(!ctx.alive()||!item?.path||!await ctx.leave())return false
     await navigate(item)
+    return activePath()===item.path
   }
   function sourceButton(ctx,item,label='Open source',cls='soft',symbol='code') {
     const node=button(label,()=>reveal(ctx,item),cls,symbol)
@@ -507,6 +875,7 @@ const services = (() => {
       if(ctx.back.length>80)ctx.back.shift()
     }
     if(ctx.tab!==tab&&item)ctx.filters[tab]=''
+    if(tab==='beans'&&item&&!ctx.review?.issues.has(item))ctx.issuesOnly=false
     ctx.tab=tab
     ctx.entry=item
     render(ctx)
@@ -534,21 +903,28 @@ const services = (() => {
     return node
   }
 
+  const launches=new WeakMap()
   function bootButtons(ctx,item) {
     const source=ctx.index.beans.find(bean=>bean.role==='SpringBootApplication'&&bean.module===item.module)||item
     const task=cr('services.bootTask',item.module)
     const gradle=['build.gradle','build.gradle.kts'].some(file=>ctx.space.docs.has(file)||ctx.space.docs.has(item.module+'/'+file))
     if(!gradle)return null
+    if(!launches.has(ctx.space))launches.set(ctx.space,new Map())
+    const profiles=launches.get(ctx.space)
+    const names=Array.from(ctx.index.profiles).filter(name=>/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)&&!privateField(name)).sort()
+    if(!names.includes(profiles.get(item.module)))profiles.delete(item.module)
+    const profile=names.length?dropdown('Launch profile',[['','Launch · App defaults'],...names.map(name=>[name,'Launch · '+name])],
+      profiles.get(item.module)||'',name=>{profiles.set(item.module,name)}):null
+    if(profile)profile.title='Run and debug this module with SPRING_PROFILES_ACTIVE. Preview settings stay separate.'
     const launch=async action=>{
-      await reveal(ctx,source)
-      if(S.space!==ctx.space||!isJvm(activePath()))return
-      await jvm.runGradle(action,task)
+      if(!await reveal(ctx,source)||S.space!==ctx.space||!isJvm(activePath()))return
+      await jvm.runGradle(action,task,{springProfile:profiles.get(item.module)||''})
     }
     const run=button('Run',()=>launch('run'),'soft','play')
     const debug=button('Debug',()=>launch('debug'),'soft','bug')
     run.title='Run Gradle '+task
     debug.title='Debug Gradle '+task
-    return box('svc-actions',run,debug)
+    return box('svc-actions',profile,run,debug)
   }
 
   // A dedicated worker is the entirety of a browser / Windows SQL session.
@@ -582,12 +958,13 @@ const services = (() => {
       'CREATE VIEW failures AS SELECT s.name, r.route, r.status, r.duration_ms',
       ' FROM requests r JOIN services s ON s.id=r.service_id WHERE r.status>=400;'
     ].join('\n')
-    let db,c,w,names,id,until
+    let db,c,w,names,id,until,Database,original,committed,pending,sequence=0
     async function attach(data) {
       const module=await WebAssembly.compile(data.wasm)
       const sqlite=await init({instantiateWasm(info,callback){callback(new WebAssembly.Instance(module,info))}})
       c=sqlite.capi;w=sqlite.wasm
-      db=new sqlite.oo1.DB(':memory:','c')
+      Database=sqlite.oo1.DB
+      original=db=new Database(':memory:','c')
       if(data.bytes) {
         const bytes=new Uint8Array(data.bytes),size=bytes.length
         if(size<100||decoder.decode(bytes.subarray(0,16))!=='SQLite format 3\0')fail('Choose a SQLite 3 snapshot. Encrypted databases are unsupported.')
@@ -598,12 +975,18 @@ const services = (() => {
         if(c.sqlite3_deserialize(db,'main',ptr,BigInt(size),BigInt(size),
             c.SQLITE_DESERIALIZE_READONLY|c.SQLITE_DESERIALIZE_FREEONCLOSE)!==c.SQLITE_OK)fail(invalid)
       } else db.exec(sample)
+      configure()
+      return catalog(data,sqlite)
+    }
+    function configure() {
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cell_size_check=ON; PRAGMA query_only=ON')
       const limits={LENGTH:2097152,SQL_LENGTH:65536,COLUMN:256,EXPR_DEPTH:80,COMPOUND_SELECT:10,VDBE_OP:40000,
         FUNCTION_ARG:32,ATTACHED:0,LIKE_PATTERN_LENGTH:1024,VARIABLE_NUMBER:0,TRIGGER_DEPTH:0,WORKER_THREADS:0}
       for(const [name,value] of Object.entries(limits))c.sqlite3_limit(db,c['SQLITE_LIMIT_'+name],value)
       until=performance.now()+2000
       c.sqlite3_progress_handler(db,1000,()=>performance.now()>until?1:0,0)
+    }
+    function catalog(data,sqlite) {
       const tables=db.selectObjects("SELECT name,type FROM sqlite_schema WHERE type IN ('table','view') "+
         "AND substr(name,1,7)<>'sqlite_' AND upper(substr(sql,1,20))<>'CREATE VIRTUAL TABLE' "+
         "ORDER BY type,name COLLATE NOCASE LIMIT 1025").filter(item=>item.name&&item.name.length<=1024)
@@ -613,25 +996,105 @@ const services = (() => {
     }
     function inspect(table) {
       if(!names.has(table))fail('Select a table or view in this snapshot.')
-      const read=kind=>{
-        const rows=db.selectArrays('PRAGMA main.'+kind+"('"+table.replaceAll("'","''")+"')")
+      const read=(kind,object=table)=>{
+        const rows=db.selectArrays('PRAGMA main.'+kind+"('"+object.replaceAll("'","''")+"')")
         if(rows.length>512)fail('The table exceeds this explorer’s limit of 512 entries.')
         return rows.map(row=>row.map(text=>typeof text==='string'&&text.length>1024?'':text))
       }
       const columns=read('table_xinfo').map(([,name,type,required,,primary,hidden])=>
         ({name,type,required:!!required,primary,generated:hidden>=2,sensitive:sensitive(name)}))
-      const foreignKeys=read('foreign_key_list').map(([,,table,column,target])=>({table,column,target}))
-      const indexes=read('index_list').map(([,name,unique,origin])=>({name,unique:!!unique,origin}))
+      const links=read('foreign_key_list'),counts=new Map()
+      for(const [key] of links)counts.set(key,(counts.get(key)||0)+1)
+      const foreignKeys=links.map(([key,,table,column,target,update,remove])=>
+        ({table,column,target,update,delete:remove,single:counts.get(key)===1}))
+      let terms=0
+      const indexes=read('index_list').map(([,name,unique,origin,partial])=>{
+        const fields=(name?read('index_xinfo',name):[]).filter(term=>term[5])
+          .map(([,cid,name,descending])=>({name,expression:cid===-2,descending:!!descending}))
+        terms+=fields.length
+        if(terms>1024)fail('Choose a table with fewer than 1,024 indexed terms.')
+        return {name,unique:!!unique,origin,fields,partial:!!partial}
+      })
       return {columns,foreignKeys,indexes}
     }
-    function query(sql) {
+    const stageOnly='Stage one INSERT, UPDATE or DELETE on a regular table. Omit RETURNING, triggers and sensitive fields.'
+    const schemaOnly='Use CREATE TABLE, CREATE INDEX or ALTER TABLE ADD COLUMN with simple constraints.'
+    // Allow SQLite's own catalog maintenance. Keep data changes, virtual
+    // tables, views, execution of triggers and secondary databases blocked.
+    function ddlPermission(step,op,a,b,schema,source) {
+      if(source||schema&&schema!=='main')return false
+      switch(op) {
+        case c.SQLITE_INSERT:
+        case c.SQLITE_UPDATE:return a==='sqlite_master'&&schema==='main'
+        case c.SQLITE_CREATE_TABLE:
+          if(step.kind!=='TABLE'||schema!=='main')return false
+          if(!step.table)step.table=a
+          return true
+        case c.SQLITE_CREATE_INDEX:
+          if(step.kind==='ADD'||schema!=='main')return false
+          if(step.kind==='INDEX'){step.index=a;step.table=b}
+          return true
+        case c.SQLITE_REINDEX:return step.kind==='INDEX'&&step.index===a
+        case c.SQLITE_ALTER_TABLE:
+          if(step.kind!=='ADD'||a!=='main')return false
+          step.table=b
+          return true
+        case c.SQLITE_READ:return a==='sqlite_master'||a===step.table&&!sensitive(b)
+        case c.SQLITE_FUNCTION:return step.kind==='ADD'&&['printf','substr','length'].includes(String(b).toLowerCase())
+        default:return false
+      }
+    }
+    function previewDDL(statements) {
+      if(!Array.isArray(statements)||!statements.length||statements.length>16||
+         encoder.encode(statements.join('')).length>65536)
+        fail('Select one to sixteen schema statements, up to 64 KiB in total.')
+      const start=performance.now()
+      const steps=statements.map((sql,i)=>{
+        try {
+          const kind=/^\s*CREATE\s+TABLE\b/i.test(sql)?'TABLE':
+            /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(sql)?'INDEX':
+            /^\s*ALTER\s+TABLE\s+(?:[a-z_][a-z0-9_$]*|"(?:""|[^"])+")\s+ADD\b/i.test(sql)?'ADD':''
+          if(!kind)fail(schemaOnly)
+          const step={kind,table:'',index:'',columns:[],skipped:false}
+          const before=db.selectValue('PRAGMA main.schema_version')
+          query(sql,null,step)
+          if(before===db.selectValue('PRAGMA main.schema_version')) {
+            step.skipped=true
+            step.table=step.index=''
+          } else {
+            if(!step.table||encoder.encode(step.table).length>512||encoder.encode(step.index).length>512||
+               unsafe.test(step.table)||unsafe.test(step.index))fail(schemaOnly)
+            if(kind!=='INDEX') {
+              const fields=db.selectArrays("PRAGMA main.table_xinfo('"+step.table.replace(/'/g,"''")+"')")
+              step.columns=(kind==='ADD'?fields.slice(-1):fields).map(([,name,type,required,,primary])=>
+                ({name,type,required:!!required,primary:!!primary}))
+            }
+          }
+          return step
+        } catch(e) {fail('Statement '+(i+1)+' · '+e.message+' Preview discarded.')}
+      })
+      if(db.selectValue('PRAGMA main.foreign_key_check')!==undefined)fail('Foreign key check failed. Preview discarded.')
+      db.exec('ROLLBACK')
+      return {steps,rolledBack:true,ms:performance.now()-start}
+    }
+    function query(sql,stage=null,migration=null) {
       if(sql.includes('\0')||encoder.encode(sql).length>65536)fail('Enter a query under 64 KiB without null bytes.')
       const start=performance.now()
       let masked=false,clipped=false,truncated=false,size=0
-      function authorize(_,op,a,b,schema) {
+      function authorize(_,op,a,b,schema,source) {
+        if(migration)return ddlPermission(migration,op,a,b,schema,source)?c.SQLITE_OK:c.SQLITE_DENY
+        if(stage) {
+          if(source||schema&&schema!=='main')return c.SQLITE_DENY
+          if(op===c.SQLITE_INSERT||op===c.SQLITE_UPDATE||op===c.SQLITE_DELETE) {
+            if(!names.has(a)||schema!=='main'||stage.table&&stage.table!==a||op===c.SQLITE_UPDATE&&sensitive(b))return c.SQLITE_DENY
+            stage.table=a
+            stage.kind=stage.kind||(op===c.SQLITE_INSERT?'INSERT':op===c.SQLITE_UPDATE?'UPDATE':'DELETE')
+            return op===c.SQLITE_DELETE?c.SQLITE_IGNORE:c.SQLITE_OK
+          }
+        }
         if(op===c.SQLITE_SELECT||op===c.SQLITE_RECURSIVE)return c.SQLITE_OK
         if(op===c.SQLITE_READ&&(!schema||schema==='main')) {
-          if(sensitive(b)){masked=true;return c.SQLITE_IGNORE}
+          if(sensitive(b)){masked=true;return stage?c.SQLITE_DENY:c.SQLITE_IGNORE}
           return c.SQLITE_OK
         }
         if(op===c.SQLITE_FUNCTION&&functions.has(String(b).toLowerCase()))return c.SQLITE_OK
@@ -639,7 +1102,7 @@ const services = (() => {
       }
       function failure(rc) {
         if(rc===c.SQLITE_INTERRUPT)fail(timeout)
-        if(rc===c.SQLITE_AUTH||rc===c.SQLITE_READONLY)fail(readOnly)
+        if(rc===c.SQLITE_AUTH||rc===c.SQLITE_READONLY)fail(migration?schemaOnly:stage?stageOnly:readOnly)
         if(rc===c.SQLITE_TOOBIG||rc===c.SQLITE_NOMEM)fail('Select fewer or smaller fields.')
         if(rc===c.SQLITE_CORRUPT||rc===c.SQLITE_NOTADB)fail(invalid)
         fail(c.sqlite3_errmsg(db))
@@ -685,10 +1148,30 @@ const services = (() => {
               if(status!==c.SQLITE_OK||extra)fail('Run only one SQL statement at a time. Select a query to run it separately.')
             }
             const n=c.sqlite3_column_count(stmt)
+            if(migration) {
+              if(n!==0||c.sqlite3_stmt_isexplain(stmt))fail(schemaOnly)
+              const state=c.sqlite3_step(stmt)
+              if(state!==c.SQLITE_DONE)failure(state)
+              if(c.sqlite3_get_autocommit(db))fail(schemaOnly)
+              return
+            }
+            if(stage) {
+              if(!stage.table||n!==0||c.sqlite3_stmt_isexplain(stmt)||c.sqlite3_stmt_readonly(stmt))fail(stageOnly)
+              const state=c.sqlite3_step(stmt)
+              if(state!==c.SQLITE_DONE)failure(state)
+              if(c.sqlite3_get_autocommit(db))fail('The staged transaction ended unexpectedly.')
+              stage.changes=c.sqlite3_changes(db)
+              return stage
+            }
             if(!c.sqlite3_stmt_readonly(stmt)||n===0)fail(readOnly)
             const headers=Array.from({length:n},(_,i)=>c.sqlite3_column_name(stmt,i))
             if(encoder.encode(headers.join('')).length>=16384)fail('Use shorter column names.')
             const hidden=headers.map(sensitive),columns=headers.map(name=>unsafe.test(name)?mask:name)
+            const origins=headers.map((_,i)=>{
+              const table=c.sqlite3_column_table_name(stmt,i),column=c.sqlite3_column_origin_name(stmt,i)
+              return !table||!column||hidden[i]||sensitive(column)||unsafe.test(table)||unsafe.test(column)||
+                encoder.encode(table).length>512||encoder.encode(column).length>512?{}:{table,column}
+            })
             const rows=[]
             for(;;) {
               const status=c.sqlite3_step(stmt)
@@ -698,18 +1181,97 @@ const services = (() => {
               rows.push(headers.map((_,i)=>cell(stmt,i,hidden[i])))
               size+=n*12
             }
-            return {columns,rows,truncated,clipped,masked,ms:performance.now()-start}
+            return {columns,origins,rows,truncated,clipped,masked,ms:performance.now()-start}
           } finally {c.sqlite3_finalize(stmt)}
         })
       } finally {c.sqlite3_set_authorizer(db,null,0)}
+    }
+    function stage(sql,statements=null) {
+      if(pending)fail('Commit or roll back the pending change first.')
+      const limit=32*1024*1024
+      const bytes=c.sqlite3_js_db_export(db.pointer)
+      if(bytes.length<100||bytes.length>limit)fail('Working copies support databases up to 32 MiB.')
+      const page=bytes[16]*256+bytes[17],pageSize=page===1?65536:page
+      if(pageSize<512||pageSize>65536||(pageSize&(pageSize-1)))fail('The SQLite page size is invalid.')
+      const draft=new Database(':memory:','c')
+      db=draft
+      try {
+        const ptr=c.sqlite3_malloc(bytes.length)
+        if(!ptr)fail('Not enough memory for a private working copy.')
+        w.heap8u().set(bytes,ptr)
+        if(c.sqlite3_deserialize(db,'main',ptr,BigInt(bytes.length),BigInt(bytes.length),
+            c.SQLITE_DESERIALIZE_RESIZEABLE|c.SQLITE_DESERIALIZE_FREEONCLOSE)!==c.SQLITE_OK)fail(invalid)
+        configure()
+        db.exec('PRAGMA foreign_keys=ON; PRAGMA max_page_count='+Math.floor(limit/pageSize)+'; PRAGMA query_only=OFF; BEGIN IMMEDIATE')
+        if(statements) {
+          const result=previewDDL(statements)
+          db=committed||original
+          draft.close()
+          return result
+        }
+        const change={token:String(++sequence),kind:'',table:'',rowids:[],changes:0}
+        c.sqlite3_update_hook(db,(_,op,schema,table,rowid)=>{
+          if(change.rowids.length<20&&table===change.table)change.rowids.push(String(rowid))
+        },0)
+        try {query(sql,change)}
+        finally {c.sqlite3_update_hook(db,null,0)}
+        if(db.selectValue('PRAGMA main.foreign_key_check')!==undefined)
+          fail('A foreign key check failed. The proposed change was rolled back.')
+        db.exec('PRAGMA query_only=ON')
+        pending=change
+        return change
+      } catch(e) {
+        try {if(!c.sqlite3_get_autocommit(draft))draft.exec('ROLLBACK')}catch{}
+        db=committed||original
+        draft.close()
+        throw e
+      }
+    }
+    function operate(data) {
+      if(data.id!==id||!db)fail('Reopen the selected database.')
+      switch(data.action) {
+        case 'inspect':return inspect(data.table)
+        case 'sql':{
+          const current=db
+          if(data.before)db=committed||original
+          try {return query(data.sql)}
+          finally {db=current}
+        }
+        case 'stage':return stage(data.sql)
+        case 'migration':return stage('',data.statements||[])
+        case 'commit':
+        case 'rollback':
+          if(!pending||data.token!==pending.token)fail('This change is no longer staged.')
+          if(data.action==='commit') {
+            db.exec('COMMIT')
+            committed?.close()
+            committed=db
+          } else {
+            db.exec('ROLLBACK')
+            db.close()
+            db=committed||original
+          }
+          pending=null
+          return {done:true}
+        case 'discard':
+          if(pending)fail('Roll back or commit the pending change first.')
+          committed?.close()
+          committed=null
+          db=original
+          return {done:true}
+        case 'exportCopy':
+          if(!committed||pending)fail('Commit to a working copy before exporting.')
+          return {bytes:c.sqlite3_js_db_export(committed.pointer)}
+        default:fail('Unknown database operation.')
+      }
     }
     self.onmessage=async ({data})=>{
       try {
         until=performance.now()+2000
         if(data.action==='open')self.postMessage({value:await attach(data)})
         else {
-          if(data.id!==id||!db)fail('Reopen the selected database.')
-          self.postMessage({value:data.action==='inspect'?inspect(data.table):query(data.sql)})
+          const value=operate(data)
+          self.postMessage({value},value.bytes?[value.bytes.buffer]:[])
         }
       } catch(err) {
         const reason=String(err.message||err).slice(0,240)
@@ -799,6 +1361,7 @@ repositories { mavenCentral() }
 dependencies {
     implementation platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
     implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
 }
 `,
     "src/main/java/lab/Main.java":`package lab;
@@ -882,6 +1445,39 @@ public class RelayService {
     }
 }
 `,
+    "http-client.env.json":`{
+  "dev": { "base": "http://127.0.0.1:8181" }
+}
+`,
+    "Relay.http":`@base = http://127.0.0.1:8080
+@relay = 2
+
+### Slow relays
+# @expect status = 200
+# @expect $.length >= 1
+# @expect $[0].latency > 15
+GET {{base}}/api/relays?slow=true
+Accept: application/json
+
+### Inspect one
+# @expect status = 200
+# @expect $.id = 2
+# @expect $.name = "Catalog"
+GET {{base}}/api/relays/{{relay}}
+
+### Simulate a delay
+# @expect status = 200
+# @expect $.name = "Echo"
+# @expect $.latency < 42
+POST {{base}}/api/relays/simulate
+Content-Type: application/json
+
+{
+  "id": {{relay}},
+  "name": "Echo",
+  "latency": 42
+}
+`,
     "src/main/resources/application.properties":`spring.application.name=relay-lab
 server.address=127.0.0.1
 server.port=8080
@@ -909,13 +1505,11 @@ CREATE TABLE requests (
   })
 
   async function openLab(ctx) {
-    if(!ctx.alive())return
-    closeDialog()
-    if(!await workspaceGuard())return
+    if(!ctx.alive()||!await ctx.leave()||!await workspaceGuard())return
     const space=sampleSpace('Relay Lab',starter())
     space.id+=':'+uid()
     await mountWorkspace(space)
-    await open('services')
+    await open(ctx.tab==='requests'?'httpClient':'services',false)
   }
   const labButton=ctx=>button('Open Relay Lab',()=>openLab(ctx),'soft','box')
   const tone=(status)=>status>=400?'bad':status>=300?'warn':'ok'
@@ -936,14 +1530,14 @@ CREATE TABLE requests (
   function updateStatus(ctx) {
     if(!ctx.alive())return
     const {index,status,stop}=ctx
-    stop.hidden=!ctx.busy
+    stop.hidden=!ctx.busy||ctx.db.work&&(!nativeServices||!/^Running|^Reading|^Checking/.test(ctx.busy))
     if(ctx.busy)status.textContent=ctx.busy
     else if(!index.ready)status.textContent='Reading sources…'
     else {
       const files=index.files.toLocaleString()
       status.textContent=files+' source file'+(index.files===1?'':'s')+
         (index.partial||index.omitted?' · Partial index'+(index.omitted?' · '+index.omitted+' skipped':''):'')+
-        (ctx.tab==='database'?' · Read-only snapshots':' · Source analysis')
+        (ctx.tab==='runtime'?' · One-time checks':ctx.tab==='database'?ctx.db.work?' · Closing discards your private copy':isPostgres(ctx.db)?' · Local PostgreSQL · Read only':' · Read-only snapshots':' · Source analysis')
     }
     status.title=status.textContent
   }
@@ -960,6 +1554,7 @@ CREATE TABLE requests (
       ctx.refreshRequest?.()
       if(ctx.alive()&&ctx.sqlSession&&!ctx.sqlSession.alive) {
         ctx.sqlSession=null
+        hintCache.delete(ctx.space)
         ctx.db=emptyDatabase()
         ctx.db.error='The SQLite worker closed. Choose a database to reopen a fresh snapshot.'
         if(ctx.tab==='database')render(ctx)
@@ -1000,24 +1595,436 @@ CREATE TABLE requests (
     parts.push(path.slice(start))
     return {parts,names}
   }
-  const privateField=name=>cr('services.sensitive',name)||/^(?:key|session|ssn)$/i.test(name)
+  const privateField=name=>cr('services.sensitive',name.replace(/[^a-zA-Z0-9]/g,''))||/^(?:key|session|ssn)$/i.test(name)
   const pathFor=(ctx,route)=>cr('services.pathJoin',settings(ctx,route.module).base,route.endpoint)
 
-  function httpEditor(ctx,route) {
-    const config=settings(ctx,route.module), key=ctx.profile+'\0'+ctx.index.routes.indexOf(route)
-    const model=ctx.requests.get(key)||{verb:route.verb==='ANY'?'GET':route.verb,port:config.port,
-      path:pathFor(ctx,route),values:new Map(),body:'',answer:null}
+  // Build examples from declarations. Literal source values, defaults, server
+  // responses and credentials never enter the template.
+  function requestSketch(ctx,route,input) {
+    if(!input)return null
+    const examples={UUID:'00000000-0000-4000-8000-000000000001',LocalDate:'2025-01-01',
+      LocalDateTime:'2025-01-01T12:00:00',OffsetDateTime:'2025-01-01T12:00:00Z',
+      ZonedDateTime:'2025-01-01T12:00:00Z',Instant:'2025-01-01T12:00:00Z',
+      URL:'https://example.test/',URI:'https://example.test/',char:'A',Character:'A'}
+    const fields=[],trace=new Set()
+    let partial=false,remaining=64
+    function shapeFor(name) {
+      const options=ctx.index.shapes.get(name)||[]
+      for(const choices of [options.filter(shape=>shape.path===route.path),
+        options.filter(shape=>shape.module===route.module),options]) {
+        if(choices.length)return choices.length===1?choices[0]:null
+      }
+      return null
+    }
+    function build(item,prefix,depth) {
+      const {type,wire,multiple,constraints=[]}=item
+      const name=depth?prefix+wire:prefix
+      const kind=cr('services.jsonKind',type)
+      const children=[]
+      let literal,shape
+      if(kind==='string')literal=Object.hasOwn(examples,type)?examples[type]:
+        /email/i.test(wire)||constraints.includes('Email')?'relay@example.test':'Example'
+      else if(kind==='boolean')literal=true
+      else if(kind==='integer'||kind==='number')literal=(kind==='integer'?1:41.2)*
+        (constraints.some(value=>value.startsWith('Negative'))?-1:1)
+      else {
+        shape=shapeFor(type)
+        if(!shape||trace.has(shape)||depth>=5){partial=true;return null}
+        trace.add(shape)
+        literal=Object.create(null)
+        for(const field of shape.fields) {
+          if(--remaining<0){partial=true;break}
+          if(privateField(field.wire)||privateField(field.name)){partial=true;continue}
+          const nested=build(field,name+(multiple?'[]':'')+(name||multiple?'.':''),depth+1)
+          if(!nested)continue
+          literal[field.wire]=nested.example
+          children.push(nested)
+        }
+        trace.delete(shape)
+      }
+      const entry={field:item,name,kind:kind||'object',shape,children,example:multiple?[literal]:literal}
+      if(depth)fields.push(entry)
+      return entry
+    }
+    const tree=build(input,'',0)
+    if(!tree?.shape)return null
+    return {tree,fields:fields.sort((a,b)=>compare(a.name,b.name)),partial,example:JSON.stringify(tree.example,null,2)}
+  }
+  function requestHints(sketch,value) {
+    if(!sketch)return ''
+    const issues=[]
+    function check(node,actual,label) {
+      if(issues.length>=3)return
+      if(actual==null) {
+        if(node.field.mandatory)issues.push(label+' is expected')
+        return
+      }
+      const array=node.field.multiple
+      if(array&&!Array.isArray(actual)) {issues.push(label+' expects an array');return}
+      const one=array?actual[0]:actual
+      if(array&&!actual.length)return
+      if((node.kind==='integer'?!Number.isInteger(one):typeof one!==node.kind)||one===null||Array.isArray(one)) {
+        issues.push(label+' expects '+node.field.type+(array?' items':''))
+        return
+      }
+      if(node.kind==='object')for(const child of node.children) {
+        const name=child.field.wire
+        check(child,Object.hasOwn(one,name)?one[name]:undefined,child.name)
+      }
+    }
+    check(sketch.tree,value,sketch.tree.field.type)
+    return issues.length?'Check the declared shape. '+issues.join(' · '):''
+  }
+  function sketchDetails(ctx,sketch) {
+    if(!sketch)return null
+    const {tree,fields,partial}=sketch
+    const sources=fields.map(({field,name})=>{
+      const row=sourceButton(ctx,field,'','svc-link','type')
+      row.append(span('clip',name),small(field.type+(field.multiple?'[]':'')),
+        field.mandatory?badge('Expected','info'):'',icon('right'))
+      row.title=field.path+(field.constraints.length?'\n'+field.constraints.map(c=>'@'+c).join(' '):'')
+      return row
+    })
+    return el('details','svc-shape',el('summary','','Request fields · '+tree.shape.name+(tree.field.multiple?'[]':'')),
+      ...sources,small('Example values are synthetic. Check validation rules and serialization settings before use.'),
+      partial&&small('Some fields were skipped because they are sensitive, ambiguous, recursive or unsupported.'))
+  }
+  const inlineSensitive=/(?:\b(?:bearer|basic)\s+\S+|:\/\/[^/:\s]+:[^/\s]+@|(?:auth(?:orization)?|api[_-]?key|password|passwd|credential|token|secret|cookie)["'\s]*[:=]|-----BEGIN [^\n]*PRIVATE KEY|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i
+  function payloadRestriction(object) {
+    let remaining=2048
+    function check(value,depth) {
+      if(depth>30||--remaining<0)return 'Simplify the JSON structure.'
+      if(value&&typeof value==='object') {
+        for(const [key,child] of Object.entries(value)) {
+          if(privateField(key))return 'Remove sensitive fields from the request body.'
+          const reason=check(child,depth+1)
+          if(reason)return reason
+        }
+      }else if(typeof value==='string'&&inlineSensitive.test(value))return 'Remove credentials from the request body.'
+      return ''
+    }
+    return check(object,0)
+  }
+  const requestVerbs=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS']
+  function environmentsFor(ctx,path) {
+    const known=ctx.environments.get(path)
+    if(known)return known
+    const folder=path.slice(0,path.lastIndexOf('/')+1)
+    const file=[folder+'http-client.env.json','http-client.env.json'].find(name=>ctx.space.docs.has(name))
+    const values=new Map(),key=name=>/^[a-zA-Z_][\w-]{0,47}$/.test(name)&&!privateField(name)
+    const state={values,name:'',file,error:''}
+    ctx.environments.set(path,state)
+    if(!file)return state
+    const raw=ctx.space.docs.get(file)?.source
+    if(!raw||raw.length>65536){state.error='Use a public http-client.env.json up to 64 KiB.';return state}
+    try {
+      const json=JSON.parse(raw)
+      if(!json||Array.isArray(json)||typeof json!=='object'||Object.keys(json).length>24)throw Error()
+      for(const [name,items] of Object.entries(json)) {
+        if(!key(name)||!items||Array.isArray(items)||typeof items!=='object')continue
+        const bindings=new Map()
+        for(const [name,value] of Object.entries(items)) {
+          if(!key(name)||bindings.size>=64||!['number','string','boolean'].includes(typeof value))continue
+          const text=String(value)
+          if(!text||text.length>1024||/[{}\x00-\x1f]/.test(text)||inlineSensitive.test(text))continue
+          bindings.set(name,text)
+        }
+        if(bindings.size)values.set(name,bindings)
+      }
+    } catch {
+      values.clear()
+      state.error='Check http-client.env.json. Use up to 24 named objects with simple public values.'
+    }
+    return state
+  }
+  function requestChecks(source,entry) {
+    const checks=[]
+    for(const block of entry.checks||[]) {
+      if(block.end-block.start>384)return {error:'Limit each @expect line to 384 characters.'}
+      const line=source.slice(block.start,block.end).trim()
+      const match=/^(?:#|\/\/)\s*@expect\s+(status|elapsed|\$(?:\.[a-zA-Z_][\w-]{0,63}|\[\d{1,6}\]){0,12})\s+(?:(exists)|(!=|<=|>=|=|<|>)\s+(.+))$/.exec(line)
+      const error='Check @expect on line '+block.row+'. Try status = 200, elapsed < 500 or $.items[0].id exists.'
+      if(!match)return {error}
+      const [,target,exists,test,raw]=match
+      const op=exists||test
+      const steps=Array.from(target.matchAll(/\.([a-zA-Z_][\w-]*)|\[(\d+)\]/g),part=>part[1]||Number(part[2]))
+      if(steps.some(name=>typeof name==='string'&&(privateField(name)||['__proto__','prototype','constructor'].includes(name))))
+        return {error:'Leave sensitive and reserved field names out of checks.'}
+      let expected
+      if(!exists) {
+        try{expected=JSON.parse(raw)}catch{return {error}}
+        if(typeof expected==='string'&&(expected.length>128||inlineSensitive.test(expected)||/[\x00-\x1f]/.test(expected)))
+          return {error:'Use a short, non-sensitive JSON string in a check.'}
+        if(expected!==null&&typeof expected==='object'||typeof expected==='number'&&(!Number.isFinite(expected)||
+          Number.isInteger(expected)&&!Number.isSafeInteger(expected)))return {error}
+        if(typeof expected!=='number'&&(!['=','!='].includes(op)||target[0]!=='$'))return {error}
+      }
+      const label=target+' '+op+(exists?'':' '+JSON.stringify(expected))
+      checks.push({target,steps,op,expected,label,path:entry.path,module:entry.module,start:block.start,end:block.end})
+    }
+    return {checks}
+  }
+  function evaluateChecks(checks,result) {
+    if(!checks?.length)return []
+    let body
+    try{body=JSON.parse(result.body)}catch{body=undefined}
+    const records=checks.map(({target,steps,op,expected})=>{
+      let actual=target==='status'?result.status:target==='elapsed'?result.ms:body
+      for(const step of steps) {
+        if(!actual||typeof actual!=='object'||!Object.hasOwn(actual,step)||
+           Array.isArray(actual)&&typeof step!=='number'&&step!=='length'||!Array.isArray(actual)&&typeof step==='number') {
+          actual=undefined
+          break
+        }
+        actual=actual[step]
+      }
+      const found=actual!==undefined&&actual!=='••••'&&!(typeof actual==='number'&&(!Number.isFinite(actual)||
+        Number.isInteger(actual)&&!Number.isSafeInteger(actual)))&&(op==='exists'||actual===null||typeof actual!=='object')
+      const numeric=found&&typeof actual==='number'&&typeof expected==='number'
+      return {op,found,same:actual===expected,numeric,actual:numeric?actual:0,expected:numeric?expected:0}
+    })
+    const passed=cr('services.responseChecks',records)
+    return checks.map((check,i)=>({check,passed:passed[i],found:records[i].found}))
+  }
+  function checksView(ctx,checks,result) {
+    if(!checks?.length)return null
+    const outcomes=result&&evaluateChecks(checks,result)
+    return group(outcomes?'Checks · '+outcomes.filter(item=>item.passed).length+' / '+checks.length:'Response checks · '+checks.length,
+      checks.map((check,i)=>actions(sourceButton(ctx,check,check.label,'svc-link','code'),
+        outcomes&&badge(outcomes[i].passed?'Passed':outcomes[i].found?'Failed':'Unavailable',outcomes[i].passed?'ok':'bad'))))
+  }
+  function requestSource(ctx,entry) {
+    const source=ctx.space.docs.get(entry.path)?.source
+    if(entry.draft)return {port:settings(ctx,'').port,path:'/',body:'',variables:[]}
+    if(!source||source.slice(entry.start,entry.end).toUpperCase()!==entry.verb)
+      return {error:'The source changed. Reopen the request file.'}
+    if(entry.unsupported||!requestVerbs.includes(entry.verb))return {error:'Use a supported HTTP method and simple file variables. Scripts and includes are unavailable.'}
+    if(entry.until-entry.start>65536)return {error:'Limit this request to 64 KiB.'}
+    const checks=requestChecks(source,entry)
+    if(checks.error)return checks
+    const env=environmentsFor(ctx,entry.path)
+    const overrides=env.values.get(env.name)
+    const lines=source.slice(entry.start,entry.until).trim().split(/\r?\n/)
+    const request=/^[A-Z]+[ \t]+([^ \t]+)(?:[ \t]+HTTP\/1\.1)?[ \t]*$/i.exec(lines[0])
+    if(!request)return {error:'Start with a method and a local URL on one line.'}
+    const seen=new Set(),used=new Set()
+    let i=1
+    for(;i<lines.length&&lines[i].trim();i++) {
+      const supported=/^(Accept|Content-Type)\s*:\s*application\/json(?:\s*;\s*charset=utf-8)?$/i.exec(lines[i].trim())
+      if(!supported||seen.has(supported[1].toLowerCase()))return {error:'Only JSON Accept and Content-Type headers are allowed. Remove other headers and scripts from this request.'}
+      seen.add(supported[1].toLowerCase())
+    }
+    let invalid=false,total=0
+    function fill(text) {
+      return text.replace(/\{\{\s*([A-Za-z_][\w-]{0,47})\s*\}\}/g,(_,name)=>{
+        if(invalid||++total>128){invalid=true;return ''}
+        const item=entry.variables.find(item=>item.name===name)
+        if(!item&&!overrides?.has(name)||privateField(name)){invalid=true;return ''}
+        const value=overrides?.get(name)??source.slice(item.start,item.end).trim()
+        if(!value||value.length>1024||/[{}\x00-\x1f]/.test(value)||inlineSensitive.test(value)){invalid=true;return ''}
+        used.add(name)
+        return value
+      })
+    }
+    const url=fill(request[1]),body=fill(lines.slice(i+1).join('\n').trim())
+    if(invalid||url.includes('{{')||body.includes('{{'))return {error:'Use non-sensitive @name = value declarations above the request. Nested or dynamic values are unavailable.'}
+    const components=/^(?:http:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5}))?(\/(?!\/)[^\s#]*)$/i.exec(url)
+    if(!components)return {error:'Use a path beginning with / or a loopback URL such as http://127.0.0.1:8080/path.'}
+    const port=components[1]||settings(ctx,entry.module).port
+    const path=components[2]
+    try {
+      const decoded=decodeURIComponent(path)
+      if(path.length>2048||decoded.startsWith('//')||/[\\\x00-\x1f]/.test(decoded))throw Error()
+      if(inlineSensitive.test(decoded)||[...new URL('http://127.0.0.1'+path).searchParams.keys()].some(privateField))
+        return {error:'Remove credentials and sensitive query parameters from the source request.'}
+    } catch{return {error:'Check the path length and URL encoding in the source request.'}}
+    if(body) {
+      if(!['POST','PUT','PATCH'].includes(entry.verb))return {error:'JSON bodies are supported for POST, PUT and PATCH only.'}
+      if(new TextEncoder().encode(body).length>32768)return {error:'Limit JSON to 32 KiB.'}
+      try {
+        const parsed=JSON.parse(body)
+        if(!parsed||typeof parsed!=='object')throw Error()
+        const reason=payloadRestriction(parsed)
+        if(reason||inlineSensitive.test(body))return {error:reason||'Remove credentials from the request body.'}
+      } catch{return {error:'Use a JSON object or array. File uploads, includes and response scripts are unavailable.'}}
+    }
+    return {port,path,body,variables:Array.from(used),checks:checks.checks,environment:env.name}
+  }
+  function matchingHandlers(ctx,target,method) {
+    // Only compare literal path segments and simple path variables. Never
+    // compile project regexes. A match is a navigation hint, not a router.
+    const parts=target.split('?')[0].split('/'),bases=new Map(),matches=[]
+    for(const route of ctx.index.routes) {
+      if(route.verb!==method&&route.verb!=='ANY')continue
+      if(!bases.has(route.module))bases.set(route.module,settings(ctx,route.module).base.replace(/\/+$/,''))
+      const base=bases.get(route.module)
+      const path=(base+route.endpoint).split('/')
+      if(path.length!==parts.length)continue
+      if(path.every((segment,i)=>segment===parts[i]||parts[i]&&/^\{[^/]+\}$/.test(segment)))matches.push(route)
+      if(matches.length>=8)break
+    }
+    return matches
+  }
+  function collectionState(ctx,entry) {
+    const env=environmentsFor(ctx,entry.path)
+    const key=[entry.path,ctx.profile,env.name].join('\0')
+    if(!ctx.collections.has(key)) {
+      if(ctx.collections.size>=4)ctx.collections.delete(ctx.collections.keys().next().value)
+      ctx.collections.set(key,{active:false,selected:null,results:new Map(),error:'',env})
+    }
+    return ctx.collections.get(key)
+  }
+  function collectionBar(ctx,entry,state) {
+    const {env}=state
+    const select=env.values.size&&dropdown('HTTP environment',[['','File defaults'],...Array.from(env.values.keys(),name=>[name,'Environment · '+name])],
+      env.name,name=>{
+        const active=state.active
+        env.name=name
+        collectionState(ctx,entry).active=active
+        render(ctx)
+      })
+    if(select)select.disabled=!!ctx.busy
+    return box('svc-group',
+      actions(select||null,grow(),button(state.active?'Back to request':'Review collection',()=>{
+        state.active=!state.active;render(ctx)
+      },'soft',state.active?'left':'list')),
+      env.error&&note(env.error,'warn'))
+  }
+  function collectionView(ctx,entry,state,bar) {
+    const collection=ctx.index.requests.filter(item=>item.path===entry.path)
+    const entries=collection.slice(0,150).map(item=>{
+      const draft=requestSource(ctx,item),method=item.verb,port=Number(draft.port)
+      const error=draft.error||cr('services.requestBlock',method,draft.path,port,[])||
+        (!/^[\x21-\x7e]+$/.test(draft.path)||/[{}]/.test(draft.path)?'Use a complete URL-encoded path.':'')
+      const data=error?null:{method,port,path:draft.path,body:draft.body}
+      const write=!['GET','HEAD','OPTIONS'].includes(method)
+      return {item,data,error,write,checks:draft.checks||[]}
+    })
+    if(!state.selected)state.selected=new Set(entries.filter(row=>row.data&&!row.write).slice(0,16).map(row=>row.item.start))
+    const selected=()=>entries.filter(row=>row.data&&state.selected.has(row.item.start))
+    const local=nativeServices&&ctx.space.kind==='native'
+    const count=small(''),limits=box('svc-feedback')
+    const run=button('Run collection',submit,'primary','play')
+    const inputs=[]
+    const visible=entries.map(({item,data,error,checks,write})=>{
+      const toggle=el('input','svc-check')
+      toggle.type='checkbox'
+      toggle.setAttribute('aria-label','Include '+item.name)
+      toggle.checked=!!data&&state.selected.has(item.start)
+      toggle.onchange=()=>{
+        if(toggle.checked)state.selected.add(item.start)
+        else state.selected.delete(item.start)
+        update()
+      }
+      inputs.push([toggle,!!data])
+      const result=state.results.get(item.start)
+      const status=result&&evaluateChecks(checks,result)
+      const passed=status?.every(check=>check.passed)
+      const label=button(item.name,()=>{state.active=false;visit(ctx,'requests',item)},'svc-link')
+      const panel=el('details','svc-collection-extra')
+      if(data?.body||checks.length||result)panel.append(el('summary','','Request details'+(result?' and response':'')),
+        data?.body?el('pre','svc-preview',data.body):'',
+        checksView(ctx,checks,result)||'',result?el('pre','svc-preview',result.body||'Empty body'):'')
+      return box('svc-collection-item',actions(toggle,badge(item.verb,item.verb),label,write&&badge('May write','warn'),
+        grow(),result?[badge('HTTP '+result.status,tone(result.status)),small(Number(result.ms).toFixed(1)+' ms')]:null,
+        checks.length>0&&badge(status?status.filter(test=>test.passed).length+' / '+status.length+' checks':checks.length+' checks',
+          status?passed?'ok':'bad':'info'),sourceButton(ctx,item,'Source','soft','code')),
+        data?code('127.0.0.1:'+data.port+data.path):small(error),panel)
+    })
+    function update() {
+      const rows=selected()
+      count.textContent=rows.length+' selected · '+rows.filter(row=>row.write).length+' may write'
+        +' · '+rows.reduce((n,row)=>n+row.checks.length,0)+' checks'
+      const size=rows.reduce((n,row)=>n+new TextEncoder().encode(row.data.body).length,0)
+      const error=!rows.length?'Select at least one valid request.':rows.length>16?'Select up to 16 requests.':
+        size>65536?'Reduce the combined JSON bodies to 64 KiB.':''
+      limits.replaceChildren(...(error?[note(error,'warn')]:[]))
+      run.disabled=!local||!!ctx.busy||!!error
+      for(const [toggle,valid] of inputs)toggle.disabled=!valid||!!ctx.busy
+    }
+    async function submit() {
+      if(run.disabled||!ctx.alive())return
+      const rows=selected()
+      state.results.clear()
+      state.error=''
+      ctx.nativeOpened=true
+      await operation(ctx,'Sending local collection',async()=>{
+        const reply=await nativeCall(ctx,'suite',{requests:rows.map(row=>row.data)})
+        if(!ctx.alive())return
+        if(reply.cancelled){state.error='Collection canceled.';return}
+        if(reply.error)state.error=reply.error
+        for(const [n,result] of (reply.results||[]).entries())state.results.set(rows[n].item.start,result)
+      },error=>{state.error=error})
+      if(ctx.alive()&&ctx.tab==='requests')render(ctx)
+    }
+    function setSelection(rows) {
+      if(ctx.busy)return
+      state.selected=new Set(rows.slice(0,16).map(row=>row.item.start))
+      for(let i=0;i<inputs.length;i++)inputs[i][0].checked=state.selected.has(entries[i].item.start)
+      update()
+    }
+    ctx.refreshRequest=update
+    update()
+    const done=entries.filter(row=>state.results.has(row.item.start))
+    const outcomes=done.flatMap(row=>evaluateChecks(row.checks,state.results.get(row.item.start)))
+    const failed=outcomes.filter(check=>!check.passed).length
+    return box('svc-detail',heading(fileName(entry.path),run),bar,
+      small('Uses the open file, in source order. Preview edits are excluded. Checks use redacted responses and run after sending.'),
+      actions(button('Read only',()=>setSelection(entries.filter(row=>row.data&&!row.write)),'soft'),
+        button('Clear selection',()=>setSelection([]),'soft'),count),limits,
+      !local&&note('Sending requires a trusted folder in Impulse for Mac.'),
+      collection.length>entries.length&&note('Showing the first 150 requests. Split this file to run additional requests.','warn'),
+      state.error&&note(state.error,'warn'),
+      done.length>0&&actions(badge('Last run · '+done.length+' responses','info'),
+        outcomes.length>0&&badge((outcomes.length-failed)+' of '+outcomes.length+' checks passed',failed?'bad':'ok'),
+        button('Clear results',()=>{state.results.clear();state.error='';render(ctx)},'soft')),
+      group('Requests · '+entries.length,visible))
+  }
+  function requestFileView(ctx,entry) {
+    const state=!entry.draft&&collectionState(ctx,entry)
+    const bar=state&&collectionBar(ctx,entry,state)
+    if(state.active)return collectionView(ctx,entry,state,bar)
+    const request=requestSource(ctx,entry)
+    const head=entry.draft?heading('Scratch request'):
+      actions(badge(entry.verb,entry.verb),heading(entry.name),grow(),sourceButton(ctx,entry))
+    const origin=entry.draft?small('This draft stays in memory. Open a .http or .rest file to reuse saved requests.'):
+      small(entry.path+' · Line '+entry.row)
+    if(request.error)return box('svc-detail',head,origin,bar,note(request.error,'warn'),
+      small('No request was sent. Open the file to edit the source.'))
+    const handlers=entry.draft?[]:matchingHandlers(ctx,request.path,entry.verb)
+    const handler=handlers.length===1?handlers[0]:null
+    const route={...entry,parameters:handler?.parameters.filter(item=>item.kind==='RequestBody')||[]}
+    return box('svc-detail',head,origin,bar,
+      handlers.length?group('Possible handlers for the saved path',handlers.map(item=>actions(routeLink(ctx,item),
+        sourceButton(ctx,item,item.owner+'.'+item.handler,'svc-link','code')))):null,
+      request.variables.length?actions(small('File variables'),request.variables.map(name=>badge('@'+name,'info'))):null,
+      httpEditor(ctx,route,request),
+      !entry.draft&&small('Editing the preview leaves the request file unchanged. Reopen the explorer to reload it.'))
+  }
+  function httpEditor(ctx,route,imported) {
+    const config=settings(ctx,route.module), key=ctx.profile+'\0'+(imported?'file:'+route.path+':'+route.start+':'+(imported.environment||''):ctx.index.routes.indexOf(route))
+    const model=ctx.requests.get(key)||{verb:route.verb==='ANY'?'GET':route.verb,port:imported?.port||config.port,
+      path:imported?.path||pathFor(ctx,route),values:new Map(),body:imported?.body||'',answer:null}
     if(!ctx.requests.has(key)&&ctx.requests.size>=24)ctx.requests.delete(ctx.requests.keys().next().value)
     ctx.requests.set(key,model)
-    const supported=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS']
-    const method=route.verb==='ANY'?dropdown('Request method',supported,model.verb,v=>{model.verb=v;refresh()}):badge(model.verb,model.verb)
+    const method=route.verb==='ANY'?dropdown('Request method',requestVerbs,model.verb,v=>{model.verb=v;refresh()}):badge(model.verb,model.verb)
     const port=field('Local port',model.port,'8080')
     port.inputMode='numeric';port.maxLength=5
     const path=field('Local path',model.path,'/path')
     path.maxLength=2048
     const line=box('svc-url',method,span('svc-host','127.0.0.1'),port,path)
     const args=box('svc-args'),bodyType=route.parameters.find(p=>p.kind==='RequestBody')
-    const body=multiline('JSON request body',model.body,'{\n  "id": 2,\n  "name": "Catalog",\n  "latency": 41.2\n}')
+    const sketch=requestSketch(ctx,route,bodyType)
+    const body=multiline('JSON request body',model.body,sketch?.example||'{\n  "value": "Example"\n}')
+    const insert=sketch&&button('Insert example',()=>{
+      if(body.value.trim())return
+      body.value=sketch.example
+      body.focus()
+      body.setSelectionRange(0,0)
+      refresh()
+    },'soft','code')
+    const sketchTools=sketch&&box('svc-group',actions(insert,sourceButton(ctx,sketch.tree.shape,'Open '+bodyType.type,'soft','type'),
+      small(sketch.partial?'Partial example':'From declarations')),sketchDetails(ctx,sketch))
     body.maxLength=32768
     const bodyArea=labelField('JSON body'+(bodyType?' · '+bodyType.type+(bodyType.required?' · Required':''):''),body)
     const preview=el('pre','svc-preview')
@@ -1057,6 +2064,11 @@ CREATE TABLE requests (
     function refresh() {
       model.path=path.value;model.port=port.value;model.body=body.value
       bodyArea.hidden=!['POST','PUT','PATCH'].includes(model.verb)
+      if(sketchTools) {
+        sketchTools.hidden=bodyArea.hidden
+        insert.disabled=!!body.value.trim()
+        insert.title=insert.disabled?'Clear the current draft before inserting the example.':'Insert synthetic JSON values'
+      }
       const missing=[], query=new URLSearchParams(), values=new Map()
       for(const input of inputs) {
         const value=input.control.value.trim()
@@ -1075,13 +2087,18 @@ CREATE TABLE requests (
         const decoded=decodeURIComponent(target)
         if(decoded.startsWith('//')||/[\\\x00-\x1F]/.test(decoded))reason='Use a local URL-encoded path.'
         const url=new URL('http://127.0.0.1/'+target)
-        if([...url.searchParams.keys()].some(privateField))reason='Leave sensitive parameters out of the query.'
+        if([...url.searchParams.keys()].some(privateField)||inlineSensitive.test(decoded))reason='Leave sensitive parameters out of the query.'
       } catch{reason='Check the path and percent encoding.'}
+      let hint=''
       if(!reason&&payload) {
         try {
           const json=JSON.parse(payload)
           if(!json||typeof json!=='object')reason='Use a JSON object or array.'
-          if(new TextEncoder().encode(payload).length>32768)reason='Limit JSON to 32 KiB.'
+          else if(new TextEncoder().encode(payload).length>32768)reason='Limit JSON to 32 KiB.'
+          else {
+            reason=payloadRestriction(json)
+            if(!reason)hint=requestHints(sketch,json)
+          }
         }catch{reason='Enter valid JSON.'}
       }
       if(!reason&&route.parameters.some(p=>['RequestHeader','CookieValue','RequestPart'].includes(p.kind)&&p.required))
@@ -1090,23 +2107,27 @@ CREATE TABLE requests (
       request=reason?null:{method:model.verb,port:number,path:target,body:payload}
       http=model.verb+' http://127.0.0.1:'+port.value+target+'\nAccept: application/json'+
         (payload?'\nContent-Type: application/json\n\n'+payload:'')
-      preview.textContent=http
+      preview.textContent=reason?'Complete the request to preview HTTP.':http
       feedback.textContent=''
       send.disabled=!canSend||!request||!!ctx.busy
       duplicate.disabled=!request
-      warning.replaceChildren(...(reason?[note(reason,'warn')]:[]))
+      warning.replaceChildren(...(reason?[note(reason,'warn')]:hint?[note(hint)]:[]))
       showAnswer()
     }
     function showAnswer() {
       const result=model.answer
       response.replaceChildren()
-      if(!result)return
+      if(!result) {
+        if(imported?.checks?.length)response.append(checksView(ctx,imported.checks,null))
+        return
+      }
       if(model.sent!==http)response.append(note('Previous request · '+model.sent.split('\n')[0]))
       if(result.pending){response.append(note('Waiting for the local server…'));return}
       if(result.error){response.append(note(result.error,'bad'));return}
       if(result.cancelled){response.append(note('Request canceled.'));return}
       response.append(actions(badge('HTTP '+result.status,tone(result.status)),small(Number(result.ms).toFixed(1)+' ms'),
         small(humanSize(result.bytes))),el('pre','svc-preview',result.body||'Empty body'))
+      if(imported?.checks?.length)response.append(checksView(ctx,imported.checks,result))
     }
     async function submit() {
       if(!canSend||!request||ctx.busy||!ctx.alive())return
@@ -1124,7 +2145,7 @@ CREATE TABLE requests (
     port.oninput=body.oninput=refresh
     ctx.refreshRequest=refresh
     parameters();refresh()
-    const panel=box('svc-http',line,args,bodyArea,preview,warning,actions(duplicate,feedback,grow(),send),
+    const panel=box('svc-http',line,args,sketchTools,bodyArea,preview,warning,actions(duplicate,feedback,grow(),send),
       small(canSend?'Requires project trust and confirmation. No redirects, cookies or saved credentials.':
         'Copy this request to your HTTP client. Sending requires a trusted folder in Impulse for Mac.'),response)
     return group('Local request',panel)
@@ -1143,6 +2164,7 @@ CREATE TABLE requests (
         datum('Source',fileName(route.path))),
       overlaps.length?group('Overlapping paths',note('Other handlers share this path and method. Check their mapping conditions.','warn'),
         overlaps.slice(0,8).map(item=>sourceButton(ctx,item,item.owner+'.'+item.handler))):null,
+      bean&&!applicable(bean,ctx.profile)?note('This controller is outside the preview profile. Check the active server configuration.','warn'):null,
       route.constraints.length?note('Check '+route.constraints.join(', ')+' conditions at the handler before sending.','warn'):null,
       httpEditor(ctx,route),
       bean?group('Controller',beanLink(ctx,bean,bean.role)):null,
@@ -1157,7 +2179,9 @@ CREATE TABLE requests (
     const missing=!choice.items.length,ambiguous=choice.items.length>1&&!input.multiple
     const label=input.multiple?choice.items.length+' providers':choice.evidence
     const row=box('svc-binding',actions(sourceButton(ctx,input,input.name,'soft','link'),code(input.type),
-      input.qualifier?small('@Qualifier("'+input.qualifier+'")'):null,grow(),badge(label,ambiguous||missing&&input.required?'warn':'ok')))
+      input.qualifier?small('@Qualifier("'+input.qualifier+'")'):null,
+      input.mode&&badge(input.mode),input.lazy&&badge('Lazy'),!input.required&&badge('Optional'),
+      grow(),badge(label,ambiguous||missing&&input.required&&!input.lazy&&!input.multiple?'warn':'ok')))
     if(missing)row.append(small('No matching source declaration in this profile. Check library beans, auto-configuration and the active profile.'))
     if(ambiguous)row.append(small('Multiple matching declarations. Check the qualifier, primary bean and module dependencies.'))
     for(const provider of choice.items.slice(0,24))row.append(beanLink(ctx,provider,provider.type))
@@ -1174,8 +2198,7 @@ CREATE TABLE requests (
       const match=binding(index,input.input,ctx.profile)
       if(match.items.includes(entry))consumers.set(input.entry,input.input)
     }
-    const conflicts=(index.byBean.get(entry.name)||[]).filter(other=>other!==entry&&other.module===entry.module&&
-      applicable(other,ctx.profile)&&applicable(entry,ctx.profile))
+    const conflicts=nameConflicts(index,entry,ctx.profile)
     const config=entry.prefix?index.properties.filter(item=>item.key.startsWith(entry.prefix+'.')):[]
     const overrides=entry.profile&&!applicable(entry,ctx.profile)
     const bootstrap=entry.role==='SpringBootApplication'
@@ -1186,6 +2209,13 @@ CREATE TABLE requests (
       box('svc-stats',datum('Module',moduleLabel(entry)),datum('Source',fileName(entry.path)),
         datum('Injection points',String(entry.inputs.length))),
       overrides?note('This declaration is outside the selected profile. Change the profile to inspect its wiring.','warn'):null,
+      loopView(ctx,entry),
+      entry.domain&&group('Domain model',index.entities.some(entity=>entity.name===entry.domain)?
+        index.entities.filter(entity=>entity.name===entry.domain).slice(0,16).map(entity=>entityButton(ctx,entity)):
+        small(entry.domain+' · No matching JPA entity in the project.')),
+      entry.aliases.length||entry.qualifiers.length?group('Declared names',actions(entry.aliases.map(name=>badge('Alias · '+name)),
+        entry.qualifiers.map(name=>badge('@Qualifier · '+name,'info')))):null,
+      entry.conditions.length?group('Runtime conditions',actions(entry.conditions.map(name=>badge('@'+name)))):null,
       conflicts.length?group('Shared bean name',note('Other declarations use this name. Check conditions and scan boundaries.','warn'),
         conflicts.slice(0,16).map(other=>beanLink(ctx,other,other.type))):null,
       entry.types.length>1?group('Also provides',actions(entry.types.slice(1,20).map(type=>badge(type)))):null,
@@ -1232,17 +2262,330 @@ CREATE TABLE requests (
       hidden?note('Sensitive configuration stays in the source file. The explorer indexes keys only.'):null)
   }
 
-  const tabs={routes:['Endpoints','globe'],beans:['Beans','nodes'],properties:['Configuration','knobs'],database:['Database','database']}
+
+  // Local files follow the same allowlist as the native Actuator adapter.
+  // Keep only labels, handler identities and dependency edges in memory.
+  function projectRuntime(kind,source) {
+    const data=JSON.parse(source),entries=[]
+    let partial=false,budget=448*1024,found=false
+    const label=(value,isPath=false)=>{
+      if(typeof value!=='string'||value.length>256)return ''
+      const match=isPath?/^\/[a-zA-Z0-9_.\/:*{},\[\]-]*$/:/^[a-zA-Z0-9._#$-]+$/
+      return match.test(value)&&!secretWord(value)?value:''
+    }
+    function secretWord(text) {
+      const name=text.toLowerCase().replace(/[^a-z0-9]/g,'')
+      return /^(key|pwd|auth|jwt|session)$|password|passwd|passphrase|token|secret|credential|cookie|privatekey|signingkey|apikey|accesskey|authorization|sessionid|bearer|clientkey|refreshkey/.test(name)||
+        /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(text)
+    }
+    const invalid=()=>Error('No compatible '+kind+' data. Choose an Actuator response for this section.')
+    const add=item=>{
+      const cost=JSON.stringify(item).length+2
+      if(entries.length===2048||budget<cost){partial=true;budget=0;return}
+      budget-=cost;entries.push(item)
+    }
+    function *items(object,maximum) {
+      if(!object||typeof object!=='object'||Array.isArray(object))return
+      let count=0
+      for(const key in object)if(Object.hasOwn(object,key)) {
+        if(!budget||count++===maximum){partial=true;return}
+        yield [key,object[key]]
+      }
+    }
+    const list=(values,max)=>{
+      if(!Array.isArray(values))return []
+      if(values.length>max)partial=true
+      return values.slice(0,max)
+    }
+    if(kind==='health') {
+      const states=['UP','DOWN','OUT_OF_SERVICE','UNKNOWN']
+      if(!states.includes(data?.status))throw invalid()
+      for(const [key,part] of items(data.components,256)) {
+        if(!label(key)||!states.includes(part?.status)){partial=true;continue}
+        add({name:key,state:part.status})
+      }
+      return {entries,state:data.status,partial}
+    }
+    for(const [key,app] of items(data?.contexts,8)) {
+      const body=app?.[kind]
+      if(!body||typeof body!=='object'||Array.isArray(body))continue
+      found=true
+      const context=label(key)||'application'
+      if(kind==='beans')for(const [name,bean] of items(body,4096)) {
+        if(!label(name)||!label(bean?.type)){partial=true;continue}
+        const refs=(values,size)=>{
+          const result=list(values,size).filter(name=>label(name))
+          if(Array.isArray(values)&&result.length!==values.length)partial=true
+          return result
+        }
+        add({name,type:bean.type,scope:label(bean.scope)||'unknown',dependencies:refs(bean.dependencies,24),aliases:refs(bean.aliases,8),context})
+      }
+      else for(const key of ['dispatcherHandlers','dispatcherServlets'])for(const [,handlers] of items(body[key],16)) {
+        for(const {details} of list(handlers,2048).filter(Boolean)) {
+          if(!budget)break
+          const method=details?.handlerMethod,rule=details?.requestMappingConditions
+          if(!label(method?.name)||!label(method?.className)||!rule)continue
+          for(const path of list(rule.patterns,32)) {
+            if(!label(path,true)){partial=true;continue}
+            for(const verb of list(rule.methods?.length?rule.methods:['ANY'],8)) {
+              if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS','TRACE','ANY'].includes(verb)){partial=true;continue}
+              add({context,path,verb,owner:method.className,handler:method.name})
+            }
+          }
+        }
+      }
+    }
+    if(!found)throw invalid()
+    return {partial,entries}
+  }
+
+  function runtimeCompare(index,kind,report) {
+    if(kind==='health')return report.entries.slice().sort((a,b)=>a.name.localeCompare(b.name))
+    const routes=kind==='mappings'
+    const catalog=routes?index.routes:index.beans
+    const byName=new Map(),seen=new Set()
+    const routeKey=path=>path.replace(/\{[^/{}]*(?:\{[^/{}]*\}[^/{}]*)?\}/g,'{}')
+    const register=(key,item)=>{
+      if(!byName.has(key))byName.set(key,[])
+      byName.get(key).push(item)
+    }
+    for(const entry of catalog) {
+      if(routes)register(routeKey(entry.endpoint),entry)
+      else for(const name of new Set([entry.name,...entry.aliases]))register(name,entry)
+    }
+    const rows=[]
+    const simple=value=>value.split('$$')[0].split('.').at(-1)
+    for(const actual of report.entries) {
+      const potential=routes?byName.get(routeKey(actual.path))||[]:byName.get(actual.name)||[]
+      const candidates=routes?potential.filter(item=>item.verb===actual.verb||item.verb==='ANY'||actual.verb==='ANY'):potential
+      const matches=candidates.filter(item=>routes?item.owner===simple(actual.owner)&&item.handler===actual.handler:
+        item.type===simple(actual.type)||item.types.includes(simple(actual.type)))
+      const sources=matches.length?matches:candidates
+      for(const item of sources)seen.add(item)
+      rows.push({sources,actual,same:!!matches.length,
+        label:routes?actual.path:actual.name,
+        detail:routes?actual.owner+'.'+actual.handler:actual.type,
+        category:sources.length?'linked':'runtime'})
+    }
+    for(const item of catalog)if(!seen.has(item))rows.push({sources:[item],label:routes?item.endpoint:item.name,
+      detail:routes?item.owner+'.'+item.handler:item.type,category:'source'})
+    const category={linked:0,source:1,runtime:2}
+    return rows.sort((a,b)=>category[a.category]-category[b.category]||a.label.localeCompare(b.label))
+  }
+
+  function runtimeState(ctx) {
+    if(ctx.runtime)return ctx.runtime
+    const module=ctx.index.beans.find(item=>item.role==='SpringBootApplication')?.module||''
+    const config=settings(ctx,module)
+    const mgmt=propertyFor(ctx,'management.server.port',module)?.literal
+    const port=/^\d+$/.test(mgmt)?mgmt:config.port
+    const root=mgmt&&mgmt!==config.port?'':propertyFor(ctx,'server.servlet.context-path',module)?.literal||''
+    const api=propertyFor(ctx,'management.endpoints.web.base-path',module)?.literal||'/actuator'
+    return ctx.runtime={port,base:cr('services.pathJoin',root,api),kind:'health',
+      reports:new Map(),error:'',filter:'',scope:'all'}
+  }
+  function runtimeView(ctx) {
+    const state=runtimeState(ctx),kind=state.kind,reading=state.reports.get(kind)
+    const redraw=()=>{if(ctx.alive()&&ctx.tab==='runtime')render(ctx)}
+    const native=nativeServices&&ctx.space.kind==='native'
+    const kinds={health:'Health',mappings:'Mappings',beans:'Beans'}
+    const port=field('Management port',state.port,'8080'),base=field('Actuator base path',state.base,'/actuator')
+    function request() {
+      const number=Number(state.port)
+      if(!/^\d+$/.test(state.port)||number<1024||number>65535||state.base.length>224||
+        !/^\/[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/.test(state.base)||/\/\/|\/\.|\.\.|\/$/.test(state.base)||
+        cr('services.sensitive',state.base))return null
+      return {kind,base:state.base,port:number}
+    }
+    const path=box('svc-preview svc-runtime-preview'),feedback=small()
+    const copyURL=button('Copy URL',()=>copy(ctx,path.textContent,feedback),'soft','copy')
+    const send=button('Inspect once',async()=>{
+      const input=request()
+      if(!input||!native||ctx.busy)return
+      ctx.nativeOpened=true
+      const url=path.textContent
+      await inspect('Reading Spring Boot '+kind,async()=>{
+        const reply=await nativeCall(ctx,'actuator',input)
+        if(!reply.cancelled)save({...reply,url})
+      })
+    },'primary','pulse')
+    const file=el('input','')
+    file.type='file'
+    file.accept='.json,application/json'
+    file.hidden=true
+    const load=button('Load JSON',()=>file.click(),'soft','folder')
+    file.onchange=async()=>{
+      const input=file.files?.[0]
+      file.value=''
+      if(!input||ctx.busy)return
+      await inspect('Reading runtime snapshot',async()=>{
+        if(!/\.json$/i.test(input.name)||input.size>4*1024*1024)throw Error('Choose a JSON response up to 4 MiB.')
+        let report
+        try{report=projectRuntime(kind,await input.text())}
+        catch{throw Error('Select the '+kinds[kind]+' section and load its Actuator response as a JSON object.')}
+        save({report})
+      })
+    }
+    function save(reply) {
+      if(!ctx.alive())return
+      const report=reply.report
+      state.reports.set(kind,{...reply,rows:report?runtimeCompare(ctx.index,kind,report):[],time:new Date().toLocaleTimeString()})
+      state.scope='all'
+      state.filter=''
+    }
+    async function inspect(title,task) {
+      state.error=''
+      await operation(ctx,title,task,error=>{state.error=error})
+      redraw()
+    }
+    const switches=Object.entries(kinds).map(([key,title])=>{
+      const buttonNode=button(title,()=>{
+        if(ctx.busy)return
+        state.kind=key;state.filter='';state.scope='all';state.error=''
+        redraw()
+      },'svc-runtime-choice'+(key===kind?' selected':''))
+      buttonNode.setAttribute('aria-pressed',String(key===kind))
+      if(state.reports.get(key)?.report)buttonNode.append(icon('check'))
+      return buttonNode
+    })
+    const view=box('svc-runtime-body')
+    function refresh() {
+      const input=request()
+      port.disabled=base.disabled=load.disabled=!!ctx.busy
+      switches.forEach(node=>node.disabled=!!ctx.busy)
+      send.disabled=!native||!input||!!ctx.busy
+      copyURL.disabled=!input
+      path.textContent=input?'http://127.0.0.1:'+input.port+input.base+'/'+kind:'Check the port and base path.'
+      path.title=path.textContent
+    }
+    port.oninput=base.oninput=()=>{
+      state.port=port.value.trim()
+      state.base=base.value.trim()
+      state.reports.clear()
+      state.error=''
+      feedback.textContent=''
+      redraw()
+    }
+    ctx.refreshRequest=refresh
+    refresh()
+    const introduction=kind==='health'?'Check the local service and component status. Details stay private.':
+      kind==='mappings'?'Compare MVC and WebFlux handler methods with endpoint declarations.':
+      'Match runtime bean names, types and direct dependencies to the project.'
+    const controls=box('svc-runtime-head',
+      actions(box('svc-runtime-choices',...switches),grow(),labelField('Port',port),labelField('Base path',base)),
+      actions(path,copyURL,feedback,grow(),file,load,send),
+      state.error&&note(state.error,'bad'))
+    if(reading)controls.append(actions(badge(reading.url?'Loopback':'JSON file','info'),small(reading.time),
+      reading.status&&badge('HTTP '+reading.status,tone(reading.status)),
+      reading.url&&small(Number(reading.ms).toFixed(1)+' ms'),grow(),
+      button('Clear snapshot',()=>{state.reports.delete(kind);state.error='';redraw()},'svc-link','x')))
+    if(!reading)view.append(box('svc-center',icon('pulse'),heading('Spring Boot '+kinds[kind].toLowerCase()),small(introduction),
+      small(native?'Each inspection prompts for approval in Impulse. No automatic checks or saved credentials.':
+        'Open a JSON snapshot from a local Actuator endpoint. Live checks require a trusted project in Impulse for Mac.'),
+      note('Only health is typically exposed by default. Keep sensitive endpoints behind access controls.')))
+    else if(!reading.report)view.append(note(cr('services.runtimeHint',reading.status),'warn'))
+    else if(kind==='health') {
+      const tone=state=>state==='UP'?'ok':state==='DOWN'?'bad':'warn'
+      view.append(box('svc-detail',heading('Service health',badge(reading.report.state,tone(reading.report.state))),
+        reading.rows.length?group('Components',...reading.rows.map(item=>actions(span('svc-name',item.name),grow(),badge(item.state,tone(item.state))))):
+          note('No individual component statuses were reported.'),
+        reading.report.partial&&small('Some component names or statuses were omitted.'),
+        small('Only status values are displayed. Health details and error messages are excluded.')))
+    } else view.append(runtimeResults(ctx,state,reading))
+    return box('svc-runtime',controls,view)
+  }
+
+
+  function runtimeResults(ctx,state,snapshot) {
+    const routes=state.kind==='mappings'
+    const rows=snapshot.rows
+    const counts={all:rows.length,linked:0,runtime:0,source:0}
+    for(const item of rows)counts[item.category]++
+    const search=field('Filter runtime entries',state.filter,routes?'Handler or path…':'Name, type or dependency…','search')
+    const scope=dropdown('Runtime comparison',Object.entries({all:'All',linked:'Linked',runtime:'Runtime only',source:'Source only'})
+      .map(([key,label])=>[key,label+' · '+counts[key]]),state.scope,value=>{state.scope=value;fill()})
+    const count=small(),list=box('svc-runtime-list')
+    function rowView({actual,sources,same,label,detail}) {
+      const evidence=cr('services.runtimeEvidence',!!actual,sources.length,!!same)
+      const tone=evidence==='Both'?'ok':evidence==='Runtime only'||evidence==='Source only'?'':'warn'
+      const entry=box('svc-runtime-item',
+        box('svc-runtime-title',routes?badge(actual?.verb||sources[0].verb,actual?.verb||sources[0].verb):icon('box'),
+          span('clip',label),grow(),badge(evidence,tone)),
+        box('svc-runtime-code',span('clip',detail),grow(),actual&&small([actual.context,actual.scope].filter(Boolean).join(' · '))))
+      entry.title=label+'\n'+detail
+      if(sources.length) {
+        const links=actions()
+        for(const source of sources.slice(0,8)) {
+          const title=routes?source.owner+'.'+source.handler:source.name
+          const buttonNode=button(title,()=>{
+            ctx.back.push(['runtime',null])
+            if(ctx.back.length>80)ctx.back.shift()
+            visit(ctx,routes?'routes':'beans',source)
+          },'svc-link',routes?'globe':'box')
+          buttonNode.title=source.path
+          links.append(buttonNode,sourceButton(ctx,source,fileName(source.path),'svc-link'))
+          if(!routes&&source.profile)links.append(badge('@Profile · '+source.profile))
+        }
+        if(sources.length>8)links.append(small('+'+(sources.length-8)+' possible sources'))
+        entry.append(links)
+      }
+      if(!routes&&actual?.dependencies?.length) {
+        const dependencies=actions(small('Needs'))
+        for(const dependency of actual.dependencies.slice(0,8)) {
+          const link=button(dependency,()=>{
+            state.scope='all';scope.value='all'
+            search.value=state.filter=dependency
+            fill()
+          },'svc-link','nodes')
+          link.title='Filter dependencies by '+dependency
+          dependencies.append(link)
+        }
+        if(actual.dependencies.length>8)dependencies.append(small('+'+(actual.dependencies.length-8)))
+        entry.append(dependencies)
+      }
+      return entry
+    }
+    function fill() {
+      const text=state.filter.toLowerCase().trim()
+      const items=rows.filter(row=>(state.scope==='all'||row.category===state.scope)&&(!text||
+        [row.label,row.detail,row.actual?.context,row.actual?.verb,...(row.actual?.dependencies||[]),...(row.actual?.aliases||[])]
+          .some(value=>value?.toLowerCase().includes(text))))
+      count.textContent=items.length.toLocaleString()+' entries'
+      list.replaceChildren()
+      list.scrollTop=0
+      if(!items.length)list.append(box('svc-empty',small('No matching entries. Change the comparison or filter.')))
+      let seen=0
+      const next=button('More entries',more,'svc-link','down')
+      function more() {
+        next.remove()
+        list.append(...items.slice(seen,seen+40).map(rowView))
+        seen+=40
+        if(seen<items.length)list.append(next)
+      }
+      more()
+    }
+    search.oninput=()=>{state.filter=search.value;fill()}
+    fill()
+    return box('svc-runtime-results',
+      box('svc-runtime-filter',actions(search,scope,grow(),count),
+        small('Source and runtime can differ by profile, module or generated code. Missing entries are hints.'+
+          (snapshot.report.partial||ctx.index.partial?' Some names or entries were omitted.':''))),list)
+  }
+
+  const tabs={routes:['Endpoints','globe'],beans:['Beans','nodes'],properties:['Configuration','knobs'],requests:['Requests','file'],runtime:['Runtime','pulse'],database:['Database','database']}
   function searchable(tab,item) {
-    return (tab==='routes'?[item.verb,item.endpoint,item.owner,item.handler]:tab==='beans'?[item.name,item.role,...item.types,item.profile]:
+    return (tab==='requests'?[item.verb,item.name]:tab==='routes'?[item.verb,item.endpoint,item.owner,item.handler,...item.parameters.map(param=>param.type)]:tab==='beans'?[item.name,item.role,...item.types,item.profile,...item.aliases,...item.qualifiers]:
       [item.key,item.profile]).concat(item.path).join(' ').toLowerCase()
   }
   function entryRow(ctx,item) {
     const tab=ctx.tab
-    const line=tab==='routes'?actions(badge(item.verb,item.verb),span('clip svc-path',item.endpoint)):
-      tab==='beans'?actions(icon(iconFor(item.role)),span('clip',item.name),item.primary&&badge('Primary','ok')):
+    const line=tab==='requests'?actions(item.draft?icon('edit'):badge(item.verb,item.verb),span('clip',item.name)):
+      tab==='routes'?actions(badge(item.verb,item.verb),span('clip svc-path',item.endpoint)):
+      tab==='beans'?actions(icon(iconFor(item.role)),span('clip',item.name),item.primary&&badge('Primary','ok'),
+        ctx.review?.issues.has(item)&&badge(ctx.review.issues.get(item).values().next().value,'warn')):
       actions(icon('knobs'),span('clip',item.key))
-    const detail=tab==='routes'?item.owner+'.'+item.handler+'()':tab==='beans'?item.role+' · '+item.type:
+    const detail=tab==='requests'?(item.draft?'Local draft':fileName(item.path)+' · Line '+item.row):
+      tab==='routes'?item.owner+'.'+item.handler+'()':tab==='beans'?item.role+' · '+item.type:
       (item.profile||'Default')+' · '+fileName(item.path)
     const node=button('',()=>visit(ctx,tab,item),'svc-item'+(item===ctx.entry?' selected':''))
     node.append(line,small(detail))
@@ -1272,14 +2615,14 @@ CREATE TABLE requests (
   }
   function sourceView(ctx) {
     const {index,tab}=ctx
-    const items=index[tab],title=tabs[tab][0]
+    const items=tab==='requests'?[...index.requests,ctx.draft]:tab==='beans'&&ctx.issuesOnly?index.beans.filter(bean=>ctx.review?.issues.has(bean)):index[tab],title=tabs[tab][0]
     if(!index.ready)return box('svc-center',icon('pulse'),el('strong','','Indexing Spring sources'),small('Browse a database while the source index loads.'))
     if(!items.length)return box('svc-center',icon(tabs[tab][1]),el('strong','','No '+title.toLowerCase()+' found'),
       small(tab==='routes'?'Open a Spring project with annotated Java or Kotlin controllers, or try the Relay Lab example.':
         tab==='beans'?'Look for annotated components, repositories and bean factories.':'Open application.properties or application.yml in this project.'),
       actions(button('Explore SQLite',()=>visit(ctx,'database',null),'soft','database')))
     if(!ctx.entry||!items.includes(ctx.entry))ctx.entry=items.find(item=>item.path===activePath())||items[0]
-    const filter=field('Filter '+title.toLowerCase(),ctx.filters[tab]||'',tab==='routes'?'Method, path, handler…':tab==='beans'?'Name, type, role…':'Key, profile, file…','search')
+    const filter=field('Filter '+title.toLowerCase(),ctx.filters[tab]||'',tab==='routes'?'Method, path, handler…':tab==='requests'?'Method, name, file…':tab==='beans'?'Name, type, role…':'Key, profile, file…','search')
     const list=box('svc-list'),count=small()
     const fill=()=>{
       const text=filter.value.trim().toLowerCase().split(/\s+/)
@@ -1306,8 +2649,8 @@ CREATE TABLE requests (
     listNavigation(filter,list)
     const back=ib('Back to previous item','back',()=>goBack(ctx))
     back.disabled=!ctx.back.length
-    const sidebar=box('svc-side',box('svc-list-head',actions(back,filter),count),list)
-    const detail=tab==='routes'?routeView(ctx,ctx.entry):tab==='beans'?beanView(ctx,ctx.entry):propertyView(ctx,ctx.entry)
+    const sidebar=box('svc-side',box('svc-list-head',actions(back,filter),tab==='beans'?auditActions(ctx):null,count),list)
+    const detail=tab==='requests'?requestFileView(ctx,ctx.entry):tab==='routes'?routeView(ctx,ctx.entry):tab==='beans'?beanView(ctx,ctx.entry):propertyView(ctx,ctx.entry)
     const split=box('svc-split',sidebar,detail)
     fill()
     requestAnimationFrame(()=>{if(ctx.alive()&&list.isConnected)list.querySelector('.selected')?.scrollIntoView({block:'nearest'})})
@@ -1324,17 +2667,85 @@ CREATE TABLE requests (
     'ORDER BY r.duration_ms DESC;'
   ].join('\n')
   const identifier=name=>cr('services.identifier',name)
-  const freshPage=()=>({offset:0,filter:{column:'',value:''},sort:{column:'',descending:false},data:null,sql:'',error:''})
+  const freshPage=()=>({offset:0,filter:{column:'',value:'',exact:false},sort:{column:'',descending:false},data:null,sql:'',error:''})
+  // The file editor receives a bounded list of names and type labels only.
+  // Never retain handles, queries, row data or authentication across a close.
+  const hintCache=new WeakMap()
+  const schemaHints=()=>hintCache.get(S.space)||[]
+  function retainSchemaHints(ctx) {
+    const db=ctx.db
+    if(!db.info||S.space!==ctx.space)return
+    const names=[],fields=[],engine=isPostgres(db)?'PostgreSQL':'SQLite'
+    const safe=value=>typeof value==='string'&&/^[\p{L}_][\p{L}\d_$ -]{0,126}$/u.test(value)
+    for(const item of db.info.tables.slice(0,1024)) {
+      if(!safe(item.name)||privateField(item.name))continue
+      const kind=item.type==='view'?'view':'table'
+      names.push(Object.freeze({label:item.name,kind,detail:engine+' · '+kind}))
+      if(fields.length>=2048)continue
+      for(const col of db.schemas.get(item.name)?.columns||[]) {
+        if(fields.length>=2048)break
+        if(col.sensitive||!safe(col.name)||privateField(col.name))continue
+        const type=/^[a-z][\w ]{0,31}$/i.test(col.type||'')?col.type:'column'
+        fields.push(Object.freeze({label:col.name,kind:'column',table:item.name,detail:item.name+' · '+type}))
+      }
+    }
+    hintCache.set(ctx.space,Object.freeze(names.concat(fields)))
+  }
   function emptyDatabase() {
-    return {info:null,error:'',selected:'',view:'rows',schemas:new Map(),history:[],source:null,
-      query:'',recent:'',results:null,plan:null,planSql:'',page:freshPage(),draft:false,queryError:''}
+    return {info:null,error:'',selected:'',view:'rows',schemas:new Map(),history:[],source:null,trail:[],
+      query:'',recent:'',results:null,plan:null,planSql:'',page:freshPage(),queryError:'',
+      sample:false,work:false,pending:null,commits:0,confirm:'',before:null,feedback:'',originalQuery:''}
+  }
+  // Native authentication prompts own PostgreSQL connection details. Only
+  // connection IDs, catalog names, grid options and user queries cross this boundary.
+  const isPostgres=db=>db.info?.engine==='postgres'
+  const pageOptions=db=>({table:db.selected,offset:db.page.offset,column:db.page.filter.column,
+    value:db.page.filter.value,exact:db.page.filter.exact,sort:db.page.sort.column,descending:db.page.sort.descending})
+  async function connectPostgres(ctx,refresh=false) {
+    if(ctx.busy||ctx.db.work||!nativeServices||ctx.space.kind!=='native')return
+    ctx.nativeOpened=true
+    ctx.db.error=''
+    await operation(ctx,refresh?'Refreshing the PostgreSQL schema…':'Waiting for the local PostgreSQL connection…',async()=>{
+      const info=refresh?await sqlCall(ctx,'pgRefresh',{}):await nativeCall(ctx,'pgOpen')
+      if(info.cancelled||!ctx.alive())return
+      const db=emptyDatabase()
+      db.info=info
+      if(refresh) {
+        db.history=ctx.db.history
+        db.query=ctx.db.query
+      }
+      // Deliberately wait for an explicit table choice before reading data.
+      hintCache.delete(ctx.space)
+      ctx.db=db
+    },error=>{ctx.db.error=error})
+    renderIfDatabase(ctx)
+  }
+  async function explainPostgres(ctx) {
+    const db=ctx.db
+    if(ctx.busy||!isPostgres(db)||!db.selected)return
+    db.page.error=''
+    await operation(ctx,'Preparing the PostgreSQL plan…',async()=>{
+      db.page.plan=(await sqlCall(ctx,'pgExplain',pageOptions(db))).plan
+    },error=>{db.page.error=error})
+    renderIfDatabase(ctx)
+  }
+  function postgresPlan(ctx,page) {
+    const nodes=page.plan.map(step=>{
+      const line=box('svc-plan-step',actions(badge(step.type,step.type==='Seq Scan'?'warn':'info')),
+        small(Number(step.rows).toLocaleString()+(Number(step.rows)===1?' estimated row · cost ':' estimated rows · cost ')+Number(step.cost).toFixed(2)))
+      line.style.marginInlineStart=Math.min(6,step.depth)*11+'px'
+      return line
+    })
+    return box('svc-plan-box',actions(badge('PostgreSQL plan','info'),page.planSql&&span('clip',page.planSql),grow(),
+      ib('Close query plan','x',()=>{page.plan=null;renderIfDatabase(ctx)})),
+      box('svc-plan',nodes),small(page.planSql?'Estimates only. The query was planned without execution.':'Estimates for this page and filter. No ANALYZE.'))
   }
   function renderIfDatabase(ctx) {
     if(ctx.alive()&&ctx.tab==='database')render(ctx)
   }
   async function schemaFor(ctx,db,table) {
     if(db.schemas.has(table))return db.schemas.get(table)
-    const schema=await sqlCall(ctx,'inspect',{table})
+    const schema=await sqlCall(ctx,isPostgres(db)?'pgInspect':'inspect',{table})
     db.schemas.set(table,schema)
     return schema
   }
@@ -1342,19 +2753,26 @@ CREATE TABLE requests (
     const {page,selected}=db
     page.error=''
     const schema=await schemaFor(ctx,db,selected)
-    if(!page.filter.column)page.filter.column=schema.columns.find(item=>!item.sensitive)?.name||''
+    if(!page.filter.column)page.filter.column=schema.columns.find(item=>!item.sensitive&&item.canFilter!==false)?.name||''
+    page.plan=null
+    if(isPostgres(db)) {
+      page.data=await sqlCall(ctx,'pgPage',pageOptions(db))
+      return
+    }
     page.sql=cr('services.page',selected,page.filter,page.sort,page.offset)
     page.data=await sqlCall(ctx,'sql',{sql:page.sql})
   }
   async function openDatabase(ctx,file,sample=false) {
-    if(ctx.busy)return
+    if(ctx.busy||ctx.db.work)return
     await operation(ctx,sample?'Loading the sample database…':'Opening a private SQLite snapshot…',async()=>{
       const info=await connect(ctx,file,sample)
       if(!ctx.alive()||info?.cancelled)return
+      hintCache.delete(ctx.space)
       const db=ctx.db=emptyDatabase()
       db.info=info
+      db.sample=sample
       db.selected=info.tables[0]?.name||''
-      db.query=sample?illustratedQuery:db.selected?'SELECT *\nFROM '+identifier(db.selected)+'\nLIMIT 100;':'SELECT sqlite_version();'
+      db.query=sample?illustratedQuery:db.selected?cr('services.inspectQuery',db.selected):'SELECT sqlite_version();'
       if(db.selected)await fetchPage(ctx,db)
       else db.view='console'
     },error=>{ctx.db.error=error})
@@ -1370,10 +2788,11 @@ CREATE TABLE requests (
     input.click()
   }
   function detach(ctx) {
-    if(ctx.busy)return
+    if(ctx.busy||ctx.db.work)return
     ctx.sqlSession?.dispose()
     ctx.sqlSession=null
     if(ctx.nativeOpened)nativeCall(ctx,'close').catch(fault)
+    hintCache.delete(ctx.space)
     ctx.db=emptyDatabase()
     renderIfDatabase(ctx)
   }
@@ -1381,13 +2800,13 @@ CREATE TABLE requests (
     const db=ctx.db
     if(ctx.busy||!db.info)return
     if(!db.info.tables.some(item=>item.name===selected)) {
-      db.error='Table not found in this snapshot.'
+      db.error='Table not found. Refresh the catalog or choose another database.'
       renderIfDatabase(ctx)
       return
     }
     db.error=''
     db.view=view;db.source=null
-    if(selected!==db.selected){db.page=freshPage();db.selected=selected}
+    if(selected!==db.selected){db.page=freshPage();db.selected=selected;db.trail=[]}
     if(view==='rows'||view==='schema') {
       await operation(ctx,'Reading '+selected+'…',async()=>{
         await schemaFor(ctx,db,selected)
@@ -1399,24 +2818,203 @@ CREATE TABLE requests (
   function tableView(ctx,view) {
     const db=ctx.db
     if(!db.info||ctx.busy)return
+    if(view==='console'&&isPostgres(db)&&!db.query&&!db.history.length) {
+      const target=db.selected||db.info.tables[0]?.name
+      if(target)db.query=cr('services.inspectQuery',target)
+    }
     db.source=null
     if(view!=='console'&&!db.schemas.has(db.selected))return openTable(ctx,db.selected,view)
     if(view==='rows'&&!db.page.data)return openTable(ctx,db.selected)
     db.view=view
     renderIfDatabase(ctx)
   }
+  function clearQueryResults(db) {
+    db.page=freshPage()
+    db.trail=[]
+    db.results=db.plan=db.before=null
+    db.queryError=db.recent=db.planSql=''
+  }
+  function beginCopy(ctx) {
+    const db=ctx.db
+    if(ctx.busy||!db.info||db.work)return
+    db.work=true
+    db.feedback=''
+    db.error=''
+    db.view='console'
+    db.source=null
+    db.originalQuery=db.query
+    if(db.sample&&db.query===illustratedQuery)db.query='UPDATE requests SET status = 200 WHERE status = 503;'
+    clearQueryResults(db)
+    renderIfDatabase(ctx)
+  }
+  // Compare the same SELECT against the last commit and the staged transaction.
+  // Only replace the two grids as one unit, even if just one of the reads fails.
+  async function compareCopy(ctx,db,sql) {
+    const before=await sqlCall(ctx,'sql',{sql,before:true})
+    const after=await sqlCall(ctx,'sql',{sql})
+    if(!ctx.alive())return
+    db.before=before
+    db.results=after
+    db.recent=sql
+  }
+  async function stageWrite(ctx,sql,grid=null) {
+    const db=ctx.db
+    if(ctx.busy||!db.work||db.pending||db.confirm)return
+    db.queryError=db.feedback=db.error=''
+    const draft=db.query
+    await operation(ctx,'Checking a private transaction…',async()=>{
+      const change=await sqlCall(ctx,'stage',{sql})
+      if(!ctx.alive())return
+      const locked=!!grid&&(grid.table!==change.table||grid.action.toUpperCase()!==change.kind||change.changes!==1)
+      db.pending={...change,statement:sql,draft,grid,locked}
+      db.view='console'
+      if(locked)throw Error('The statement did not identify one row. Roll back and inspect its key.')
+      clearQueryResults(db)
+      db.query=''
+      const schema=await schemaFor(ctx,db,change.table)
+      const key=['_rowid_','rowid','oid'].find(name=>!schema.columns.some(col=>sourceMatches(col.name,name)))
+      const ids=key?change.rowids.filter(id=>/^-?\d+$/.test(id)):[]
+      const exact=grid?.keys.length&&grid.action!=='insert'
+      db.pending.sample=!exact&&!ids.length
+      db.pending.sql=exact?cr('services.reviewRow',change.table,grid.keys):cr('services.review',change.table,key||'',ids)
+      db.query=db.pending.sql
+      await compareCopy(ctx,db,db.query)
+    },error=>{db.queryError=db.pending?'The change is staged. Preview unavailable. '+error:error})
+    renderIfDatabase(ctx)
+  }
+  async function settleCopy(ctx,action) {
+    const db=ctx.db
+    if(ctx.busy||!db.work||!db.pending)return
+    db.error=''
+    const {token,draft,grid,locked}=db.pending
+    if(locked&&action!=='rollback')return
+    await operation(ctx,action==='rollback'?'Rolling back…':'Committing to the private copy…',async()=>{
+      await sqlCall(ctx,action,{token})
+      if(action==='commit') {
+        db.commits++
+        db.feedback='Committed in memory. Export to keep the copy.'
+      } else {
+        db.query=draft
+        db.feedback='Rolled back the staged change.'
+      }
+      db.pending=null
+      db.view='console'
+      db.source=null
+      clearQueryResults(db)
+      if(grid) {
+        db.query=draft
+        db.view='rows'
+        db.selected=grid.table
+        db.page={...freshPage(),offset:grid.offset,sort:grid.sort,filter:grid.filter}
+        try {await fetchPage(ctx,db)}
+        catch(error){db.page.error=errorText(error)}
+      }
+    },error=>{db.error=error})
+    renderIfDatabase(ctx)
+  }
+  async function discardCopy(ctx) {
+    const db=ctx.db
+    if(ctx.busy||!db.work||db.pending)return
+    await operation(ctx,'Returning to the original snapshot…',async()=>{
+      await sqlCall(ctx,'discard')
+      clearQueryResults(db)
+      db.confirm=db.feedback=db.error=''
+      db.work=false
+      db.commits=0
+      db.query=db.originalQuery
+      db.originalQuery=''
+      db.source=null
+      db.view='console'
+    },error=>{db.error=error})
+    renderIfDatabase(ctx)
+  }
+  async function exportCopy(ctx) {
+    const db=ctx.db
+    if(ctx.busy||!db.work||db.pending||db.confirm!=='export')return
+    db.feedback=db.error=''
+    db.confirm=''
+    await operation(ctx,'Exporting a new database…',async()=>{
+      const result=await sqlCall(ctx,'exportCopy')
+      if(!ctx.alive()||result.cancelled)return
+      if(nativeServices)db.feedback='Saved '+result.name+' · '+humanSize(result.size)
+      else {
+        const name='Impulse-'+uid().slice(0,12)+'.sqlite3'
+        if(host) {
+          let raw=''
+          for(let i=0;i<result.bytes.length;i+=16384)raw+=String.fromCharCode(...result.bytes.subarray(i,i+16384))
+          const response=await host.request('export',{name,base64:btoa(raw),newOnly:true})
+          if(!response||response.cancelled)return
+          db.feedback='Exported a new SQLite file.'
+        } else {
+          await saveFile(name,result.bytes,'application/vnd.sqlite3')
+          db.feedback='Requested a download of '+name+'.'
+        }
+      }
+    },error=>{db.error=error})
+    renderIfDatabase(ctx)
+  }
+  function copyControls(ctx) {
+    const db=ctx.db
+    const prompt=key=>{if(!ctx.busy){db.confirm=key;renderIfDatabase(ctx)}}
+    if(!db.work)return [badge('Read only','ok'),button('New working copy',()=>beginCopy(ctx),'soft','copy'),
+      ib('Disconnect snapshot','x',()=>detach(ctx))]
+    const state=badge(db.pending?'Change staged':'Private copy · '+db.commits+' commit'+(db.commits===1?'':'s'),'warn')
+    if(db.pending||db.confirm)return state
+    const save=button('Export copy',()=>prompt('export'),'soft')
+    save.disabled=!db.commits
+    return [state,button('Discard copy',()=>db.commits?prompt('discard'):discardCopy(ctx),'soft'),save]
+  }
+  function transactionBar(ctx) {
+    const db=ctx.db
+    const detail=box('svc-transaction')
+    if(db.pending) {
+      const pending=db.pending
+      const review=el('details','svc-statement',
+        el('summary','',pending.kind+' · '+pending.table+' · '+pending.changes+' row'+(pending.changes===1?'':'s')),
+        el('pre','svc-preview',pending.statement))
+      const sample=pending.sample?'No row IDs available. Comparing table samples.':
+        pending.changes>pending.rowids.length?'Preview covers the first '+pending.rowids.length+' recorded row IDs.':''
+      detail.append(actions(review,grow(),small('Foreign keys checked'),
+        button('Roll back',()=>settleCopy(ctx,'rollback'),'soft'),
+        pending.locked?badge('Roll back required','bad'):button('Commit to copy',()=>settleCopy(ctx,'commit'),'primary')))
+      if(sample)detail.append(small(sample))
+    } else if(db.confirm) {
+      const saving=db.confirm==='export'
+      const message=saving?'This exports the full database with all original sensitive values. Save it in a private folder.':
+        'Discard all changes in this working copy and return to the original snapshot?'
+      detail.append(actions(small(message),grow(),button('Cancel',()=>{db.confirm='';renderIfDatabase(ctx)},'soft'),
+        button(saving?'Export new file':'Discard changes',()=>saving?exportCopy(ctx):discardCopy(ctx),'primary')))
+    } else {
+      const hint=db.feedback||'Stage one INSERT, UPDATE or DELETE. Review it before committing to memory. The original stays read only.'
+      detail.append(small(hint))
+    }
+    return detail
+  }
   async function runQuery(ctx,sql,explain=false) {
     if(ctx.busy||!ctx.db.info)return
     const db=ctx.db
     db.queryError=''
+    if(db.pending)explain=false
     const input=sql.trim()
     if(!input){db.queryError='Enter or select a query first.';renderIfDatabase(ctx);return}
     await operation(ctx,explain?'Preparing query plan…':'Running read-only query…',async()=>{
-      const submitted=cr('services.query',input,explain)
-      const result=await sqlCall(ctx,'sql',{sql:submitted})
-      if(!ctx.alive())return
-      if(explain){db.plan=result;db.planSql=input}
-      else {db.results=result;db.recent=input}
+      const pg=isPostgres(db)
+      const submitted=cr('services.query',input,explain&&!pg)
+      if(db.pending)await compareCopy(ctx,db,submitted)
+      else {
+        const action=pg?(explain?'pgSQLPlan':'pgSQL'):'sql'
+        const result=await sqlCall(ctx,action,{sql:submitted})
+        if(!ctx.alive())return
+        if(explain) {
+          db.plan=pg?result.plan:result
+          db.planSql=input
+          if(db.recent!==input)db.results=null
+        } else {
+          db.results=result
+          db.recent=input
+          if(db.planSql!==input)db.plan=null
+        }
+      }
       db.history=[input,...db.history.filter(item=>item!==input)].slice(0,30)
     },error=>{db.queryError=error})
     renderIfDatabase(ctx)
@@ -1425,58 +3023,355 @@ CREATE TABLE requests (
   const sourceMatches=(a,b)=>String(a).toLowerCase()===String(b).toLowerCase()
   const sourceTables=(ctx,name)=>ctx.index.tables.filter(item=>sourceMatches(item.name,name))
   const entitiesFor=(ctx,name)=>ctx.index.entities.filter(item=>sourceMatches(item.table,name))
+  const entityEntry=entity=>({entity,path:entity.path,name:entity.table,columns:[]})
+  const mappingKey=text=>String(text||'').toLowerCase()
+  function entityButton(ctx,item,label='@Entity · '+item.name) {
+    return button(label,()=>{
+      ctx.db.source=entityEntry(item)
+      if(ctx.tab==='database')renderIfDatabase(ctx)
+      else visit(ctx,'database',null)
+    },'svc-link','box')
+  }
   function entityLinks(ctx,table) {
-    return entitiesFor(ctx,table).slice(0,32).map(item=>sourceButton(ctx,item,'@Entity · '+item.name,'svc-link','box'))
+    return entitiesFor(ctx,table).slice(0,32).map(item=>entityButton(ctx,item))
+  }
+  function entityKind(type) {
+    if(/^(Byte|Short|Int|Integer|Long|BigInteger|BigDecimal|Float|Double)$/i.test(type))return 'number'
+    return /^(Char|Character|String)$/i.test(type)?'text':''
+  }
+  function sqlKind(type) {
+    if(/^(INT|INTEGER|SMALLINT|BIGINT|TINYINT|MEDIUMINT|INT[248]|BIGSERIAL|SERIAL|NUMBER|DOUBLE|NUMERIC|REAL|FLOAT|DECIMAL)\b/i.test(type))return 'number'
+    return /^(VARCHAR|N?CHAR|NVARCHAR|CHARACTER|TEXT|CLOB)\b/i.test(type)?'text':''
+  }
+  function schemaColumns(schema) {
+    const unique=new Set((schema?.indexes||[]).filter(item=>item.unique&&!item.partial&&item.fields?.length===1&&!item.fields[0].expression)
+      .map(item=>mappingKey(item.fields[0].name)))
+    const columns=schema?.columns||[],primary=columns.filter(col=>col.primary)
+    return columns.map(item=>{
+      const key=mappingKey(item.name)
+      const join=schema.foreignKeys?.find(fk=>fk.single!==false&&mappingKey(fk.column)===key)
+      return {key,kind:sqlKind(item.type),primary:!!item.primary,required:!!item.required,
+        unique:!!item.unique||unique.has(key)||!!item.primary&&primary.length===1,
+        target:mappingKey(item.target||join?.table),reference:mappingKey(item.reference||join?.target)}
+    })
+  }
+  function compareFields(ctx,entity,schema) {
+    const fields=entity.fields.map(item=>{
+      const hits=item.relation?ctx.index.entities.filter(other=>other.name===item.relation):[]
+      const preferred=hits.filter(other=>other.module===item.module)
+      const relation=preferred.length===1?preferred[0]:hits.length===1?hits[0]:null
+      return {item,relation,shape:{key:mappingKey(item.column),kind:entityKind(item.type),primary:item.primary,
+        required:item.required,unique:item.unique,target:mappingKey(relation?.table),reference:mappingKey(item.reference)}}
+    })
+    const columns=schema?.columns||[],mapped=schemaColumns(schema)
+    const reports=schema&&cr('services.compareMapping',fields.map(field=>field.shape),mapped)
+    const found=new Set()
+    for(const [i,field] of fields.entries()) {
+      const key=field.shape.key
+      const matches=columns.filter(item=>mappingKey(item.name)===key)
+      field.column=matches.length===1?matches[0]:null
+      field.issues=reports?reports[i].issues:[]
+      if(fields.some(other=>other!==field&&other.shape.key===key))field.issues.push('Shared column')
+      found.add(key)
+    }
+    return {fields,extra:columns.filter(item=>!found.has(mappingKey(item.name)))}
+  }
+  function mappingView(ctx,entry) {
+    const {db,index}=ctx,entity=entry.entity,name=entity.table
+    const tables=(db.info?.tables||[]).filter(item=>sourceMatches(item.name,name))
+    const snapshot=tables.length===1?tables[0]:tables.find(item=>item.name===name)
+    const live=db.schemas.get(snapshot?.name),pg=isPostgres(db)
+    const migrations=sourceTables(ctx,name).filter(table=>table.columns.length).slice(0,32)
+    const choices=[...(live?[[live,pg?'Live schema':'SQLite snapshot']]:[]),...migrations.map(m=>[m,fileName(m.path)])]
+    const schema=choices.find(([item])=>item===entry.compare)?.[0]||choices[0]?.[0]
+    const {fields,extra}=compareFields(ctx,entity,schema)
+    const reviewed=fields.filter(field=>field.issues.length)
+    const repos=index.beans.filter(bean=>bean.domain===entity.name)
+    const show=()=>{
+      const issuesOnly=entry.issuesOnly&&reviewed.length>0
+      return (issuesOnly?reviewed:fields).map(({item,column,issues,relation})=>{
+        const target=column&&columnLabel(column.name,column.type)
+        return box('svc-mapping'+(issues.length?' flagged':''),
+          box('svc-map-field',
+            sourceButton(ctx,item,columnLabel(item.name,item.type),'svc-link','type'),
+            icon('forward'),column?.path?sourceButton(ctx,column,target,'svc-link','file'):code(target||item.column)),
+          actions(issues.map(issue=>badge(issue,'warn')),
+            item.primary&&badge('ID','ok'),item.generated&&badge('Generated','info'),
+            item.required&&!item.primary&&badge('Required'),item.unique&&badge('Unique'),
+            relation&&entityButton(ctx,relation,'To '+relation.name),grow(),small(item.inferred?'By convention':'Explicit name')))
+      })
+    }
+    const compare=async()=>{
+      await operation(ctx,'Reading schema',async()=>{
+        db.error=''
+        entry.compare=await schemaFor(ctx,db,snapshot.name)
+        retainSchemaHints(ctx)
+      },error=>{db.error=error})
+      renderIfDatabase(ctx)
+    }
+    const selector=choices.length>1?dropdown('Compare mapping with',choices.map(([,label],i)=>[String(i),label]),
+      String(choices.findIndex(([item])=>item===schema)),value=>{entry.compare=choices[Number(value)][0];renderIfDatabase(ctx)}):
+      choices.length?badge(choices[0][1],'info'):null
+    return box('svc-detail',
+      actions(badge('@Entity · '+entity.name,'info'),small(fileName(entity.path)),grow(),sourceButton(ctx,entity)),
+      heading(entity.name+' → '+(entity.schema?entity.schema+'.':'')+name,
+        snapshot&&(live?button('Inspect table',()=>openTable(ctx,snapshot.name,'schema'),'soft','database'):
+          button(pg?'Compare live schema':'Compare snapshot',compare,'soft','database'))),
+      actions(badge(entity.access==='property'?'Property access':'Field access'),entity.inferred&&badge('Inferred table'),
+        selector,schema?.path&&button('Open migration',()=>showMigration(ctx,schema),'soft','file'),
+        schema&&badge(reviewed.length?reviewed.length+' to review':'No differences found',reviewed.length?'warn':'ok')),
+      db.info&&!snapshot&&note(tables.length?'Multiple matching names. Open the exact table from the sidebar.':
+        'No matching table in this database. Check the schema and naming strategy.','warn'),
+      fields.length?group('Persistent fields · '+fields.length,
+        reviewed.length>0&&fields.length>reviewed.length&&button(entry.issuesOnly?'All fields':'Show issues only',()=>{
+          entry.issuesOnly=!entry.issuesOnly;renderIfDatabase(ctx)
+        },'soft'),show()):note('No direct persistent fields detected. Check inherited, embedded and custom mappings.'),
+      extra.length>0&&group('Only in this table · '+extra.length,actions(...extra.slice(0,64).map(column=>code(column.name)))),
+      repos.length>0&&group('Spring Data repositories',repos.slice(0,32).map(bean=>beanLink(ctx,bean,bean.type))),
+      entity.skipped>0&&note(entity.skipped+' complex or unsupported members omitted.','warn'),
+      note('Static review compares names, common type families, keys and declared constraints. Converters, runtime naming, inherited fields and later migrations can change the result.'))
+  }
+  // Preserve quoted text, including semicolons and escapes. Remove comments
+  // only between tokens, so an unsupported operation never becomes another.
+  function migrationScript(text) {
+    if(!text||!text.trim())return {error:'Select one or more schema statements.'}
+    if(text.length>65536||new TextEncoder().encode(text).length>65536||text.includes('\0'))
+      return {error:'Select up to 64 KiB of SQL, without null bytes.'}
+    const script=[]
+    let draft='',line=1,start=0
+    const push=()=>{
+      const sql=draft.trim()
+      draft=''
+      if(!sql)return
+      const kind=/^CREATE\s+TABLE\b/i.test(sql)?'Create table':
+        /^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(sql)?'Create index':
+        /^ALTER\s+TABLE\s+(?:[a-z_][a-z0-9_$]*|"(?:""|[^"])+")\s+ADD\b/i.test(sql)?'Add column':''
+      script.push({sql,kind,line:start})
+      start=0
+    }
+    for(let i=0;i<text.length;i++) {
+      const ch=text[i],next=text[i+1]
+      if(ch===';'){push();if(script.length>16)break;continue}
+      if(ch==='-'&&next==='-') {
+        while(i+1<text.length&&text[i+1]!=='\n')i++
+        draft+=' ';continue
+      }
+      if(ch==='/'&&next==='*') {
+        const end=text.indexOf('*/',i+2)
+        if(end<0)return {error:'Unfinished comment on line '+line+'.'}
+        for(;i<end;i++)if(text[i]==='\n')line++
+        i=end+1;draft+=' ';continue
+      }
+      if(!start&&!/\s/.test(ch))start=line
+      draft+=ch
+      if(ch==='\n')line++
+      if(/['"\x60\[]/.test(ch)) {
+        const end=ch==='['?']':ch
+        while(++i<text.length){
+          draft+=text[i]
+          if(text[i]==='\n')line++
+          if(text[i]!==end)continue
+          if(end!==']'&&text[i+1]===end){draft+=text[++i];continue}
+          break
+        }
+        if(i>=text.length)return {error:'Unfinished quote in the statement on line '+start+'.'}
+      }
+    }
+    push()
+    if(!script.length||script.length>16)return {error:'Select one to sixteen statements.'}
+    const bad=script.find(item=>!item.kind)
+    if(bad)return {error:'Unsupported statement on line '+bad.line+'. Select only CREATE TABLE, CREATE INDEX or ALTER TABLE ADD COLUMN. No part of the script was run.'}
+    return {script}
+  }
+  function migrationReview(ctx,sql,source=null) {
+    const {db}=ctx
+    if(!db.info||ctx.busy||isPostgres(db)||db.pending)return
+    const entry={review:true,source,sql,...migrationScript(sql)}
+    db.source=entry
+    renderIfDatabase(ctx)
+  }
+  function rehearsalView(ctx,entry) {
+    const {db}=ctx
+    const example=[
+      '-- A disposable rehearsal. This index uses the new column.',
+      'ALTER TABLE requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 10;',
+      'CREATE INDEX by_priority ON requests(priority DESC, status);',
+      'CREATE TABLE alerts(id INTEGER PRIMARY KEY, request_id INTEGER REFERENCES requests(id));'
+    ].join('\n')
+    const consoleText=sql=>{
+      if(ctx.busy)return
+      db.query=sql
+      db.source=null
+      db.view='console'
+      renderIfDatabase(ctx)
+    }
+    const back=button(entry.source?'Back to declaration':'Back to SQL',()=>{
+      db.source=entry.source||null
+      renderIfDatabase(ctx)
+    },'soft','left')
+    const run=button('Dry run',async()=>{
+      if(ctx.busy||entry.error||!entry.script||db.pending||!ctx.alive())return
+      entry.failure=''
+      entry.result=null
+      await operation(ctx,'Checking schema changes…',async()=>{
+        const data=await sqlCall(ctx,'migration',{statements:entry.script.map(item=>item.sql)})
+        if(!data?.rolledBack||data.steps?.length!==entry.script.length)throw Error('Incomplete migration preview.')
+        entry.result=data
+      },error=>{entry.failure=error})
+      renderIfDatabase(ctx)
+    },'primary','play')
+    run.disabled=!!entry.error||!!db.pending
+    const result=entry.result
+    const content=box('svc-detail svc-rehearsal',
+      actions(back,badge('SQLite · Preview only','info'),entry.source&&small(fileName(entry.source.path)),grow(),
+        db.sample&&button('Example migration',()=>consoleText(example),'soft','file'),run),
+      heading('Migration preview',result&&badge('Rolled back','ok'),result&&small(Number(result.ms).toFixed(2)+' ms')),
+      note('Dry run tests the statements in order on a fresh in-memory copy, checks foreign keys and rolls back. The snapshot and any committed working copy stay unchanged.'),
+      entry.error&&note(entry.error,'warn'),entry.failure&&note(entry.failure,'bad'))
+    if(!entry.script)return content
+    const changed=result?.steps.filter(step=>!step.skipped).length
+    const summary=result?changed+' change'+(changed===1?'':'s')+' · '+(entry.script.length-changed)+' skipped':
+      entry.script.length+' statement'+(entry.script.length===1?'':'s')+' to review'
+    const lines=entry.script.map(({kind,sql,line},i)=>{
+      const step=result?.steps[i]
+      const label=step?cr('services.migrationStep',step.kind,step.table,step.index,step.columns[0]?.name||'',step.skipped):kind
+      const highlighted=entry.failure?.startsWith('Statement '+(i+1)+' ·')
+      const details=el('details','svc-ddl'+(highlighted?' flagged':''),
+        el('summary','',small(String(i+1).padStart(2,'0')),el('strong','',label),grow(),
+          step&&badge(step.skipped?'Skipped':'Verified',step.skipped?'':'ok'),highlighted&&badge('Failed','bad'),small('Line '+line)),
+        el('pre','svc-preview',sql+';'))
+      details.open=!!highlighted||!result&&i<3
+      if(step?.columns.length)details.append(actions(step.columns.slice(0,64).map(column=>
+        badge(columnLabel(column.name,column.type)+(column.primary?' · PK':column.required?' · Required':''),'info'))))
+      return details
+    })
+    content.append(group(summary,...lines))
+    return content
   }
   function sourceTableDetail(ctx,table) {
+    if(table.review)return rehearsalView(ctx,table)
+    if(table.entity)return mappingView(ctx,table)
     const snapshot=ctx.db.info?.tables.find(item=>sourceMatches(item.name,table.name))
     const schema=ctx.db.schemas.get(snapshot?.name)
-    const entity=table.entity
     const elsewhere=sourceTables(ctx,table.name).filter(item=>item!==table)
-    const columns=table.columns.map(column=>{
+    const compare=snapshot&&!schema&&button('Compare schema',async()=>{
+      if(ctx.busy)return
+      ctx.db.error=''
+      await operation(ctx,'Reading '+snapshot.name+'…',()=>schemaFor(ctx,ctx.db,snapshot.name),error=>{ctx.db.error=error})
+      renderIfDatabase(ctx)
+    },'soft','nodes')
+    const shown=table.columns.slice(0,256)
+    const reports=schema&&shown.length?cr('services.compareMapping',schemaColumns({columns:shown}),schemaColumns(schema)):null
+    const extra=reports?schema.columns.filter(col=>!shown.some(item=>sourceMatches(item.name,col.name))):[]
+    const issues=reports?.filter(row=>row.issues.length)
+    const columns=shown.map((column,i)=>{
       const target=column.target&&ctx.index.tables.find(item=>sourceMatches(item.name,column.target))
-      const missing=schema&&!schema.columns.some(item=>sourceMatches(item.name,column.name))
+      const actual=schema?.columns.find(item=>sourceMatches(item.name,column.name))
+      const mismatches=reports?.[i].issues||[]
       return actions(sourceButton(ctx,column,columnLabel(column.name,column.type),'svc-link','type'),column.primary&&badge('PK','ok'),
-        missing&&badge('Missing in snapshot','warn'),
+        actual&&small('Database · '+actual.type),
+        mismatches.map(issue=>badge(issue==='Missing column'?(isPostgres(ctx.db)?'Missing in schema':'Missing in snapshot'):issue,'warn')),
         target?button(target.name,()=>showMigration(ctx,target),'soft','forward'):column.target&&badge(column.target))
     })
-    const title=entity?'@Entity · '+entity.name:'Source '+table.type
+    const title='Source '+table.type
     return box('svc-detail',actions(badge(title,'info'),small(fileName(table.path)),grow(),sourceButton(ctx,table)),
-      heading(table.name,snapshot&&button('Inspect snapshot',()=>openTable(ctx,snapshot.name,'schema'),'soft','database')),
-      !snapshot&&ctx.db.info&&note('No matching table in this snapshot. Check schema names and naming strategies.','warn'),
-      columns.length?group('Declared columns',columns.slice(0,256)):null,
+      heading(table.name,actions(compare,snapshot&&button(isPostgres(ctx.db)?'Inspect local table':'Inspect snapshot',()=>openTable(ctx,snapshot.name,'schema'),'soft','database'),
+        ctx.db.info&&!isPostgres(ctx.db)&&!ctx.db.pending&&button('Review migration',()=>migrationReview(ctx,ctx.space.docs.get(table.path)?.source,table),'soft','file'))),
+      !snapshot&&ctx.db.info&&note('No matching table in this database. Check schema names and naming strategies.','warn'),
+      reports&&actions(badge(issues.length+' possible mismatch'+(issues.length===1?'':'es'),issues.length?'warn':'ok'),
+        small('Type families · keys · required fields · references')),
+      columns.length?group('Declared columns',columns):null,
+      table.columns.length>shown.length&&note('Showing the first 256 declared columns.','warn'),
+      extra.length&&table.columns.length===shown.length?group('Additional database columns',
+        actions(extra.map(col=>badge(columnLabel(col.name,col.type))))):null,
       elsewhere.length?group('Related declarations',elsewhere.slice(0,16).map(item=>sourceButton(ctx,item,item.path,'svc-link','file'))):null,
-      !entity?group('Entity mappings',...entityLinks(ctx,table.name),!entitiesFor(ctx,table.name).length&&small('No matching entity in the project.')):null,
+      group('Entity mappings',...entityLinks(ctx,table.name),!entitiesFor(ctx,table.name).length&&small('No matching entity in the project.')),
       note('Source declarations are navigation hints. No migration code, application configuration or SQL file runs when you explore this view.'))
   }
   function showMigration(ctx,entry) {
     ctx.db.source=entry
     renderIfDatabase(ctx)
   }
+  // Only complete one-column references can carry a scalar lookup. Loading
+  // the target schema lazily keeps a wide catalog out of the hot path.
+  function localKeys(db,schema) {
+    const names=new Map(db.info.tables.map(item=>[isPostgres(db)?item.name:item.name.toLowerCase(),item.name]))
+    const keys=new Map()
+    for(const key of schema.foreignKeys) {
+      const name=names.get(isPostgres(db)?key.table:String(key.table).toLowerCase())
+      if(!name)continue
+      const column=schema.columns.find(item=>item.name===key.column||
+        (!isPostgres(db)&&sourceMatches(item.name,key.column)))
+      if(!column)continue
+      if(!keys.has(column.name))keys.set(column.name,[])
+      keys.get(column.name).push({...key,table:name})
+    }
+    return keys
+  }
+  async function followKey(ctx,key,result) {
+    const {db}=ctx,{page}=db
+    if(ctx.busy||!db.info||!key.single)return
+    db.error=''
+    await operation(ctx,'Finding the related row…',async()=>{
+      const metadata=await schemaFor(ctx,db,key.table)
+      const targets=metadata.columns.filter(item=>key.target?
+        (item.name===key.target||!isPostgres(db)&&sourceMatches(item.name,key.target)):item.primary)
+      if(targets.length!==1||targets[0].sensitive||targets[0].canFilter===false)
+        throw Error('This reference needs a visible single-column key. Open Structure to inspect the relationship.')
+      const target=freshPage()
+      target.filter={column:targets[0].name,value:String(result),exact:true}
+      await fetchPage(ctx,{...db,selected:key.table,page:target})
+      // Save only the query options, never the result data or the live connection.
+      db.trail.push({table:db.selected,offset:page.offset,filter:{...page.filter},sort:{...page.sort}})
+      if(db.trail.length>16)db.trail.shift()
+      db.selected=key.table
+      db.page=target
+    },error=>{db.error=error})
+    renderIfDatabase(ctx)
+  }
+  async function previousTable(ctx) {
+    const {db}=ctx
+    if(ctx.busy||!db.info||!db.trail.length)return
+    const {table,offset,filter,sort}=db.trail.pop()
+    db.selected=table
+    db.page={...freshPage(),offset,filter,sort}
+    await openTable(ctx,table)
+  }
   function schemaView(ctx) {
     const {db}=ctx
     const name=db.selected,schema=db.schemas.get(name)
     if(!schema)return note(db.page.error||'Choose a table to inspect its schema.','warn')
     const declarations=sourceTables(ctx,name)
+    const mapped=entitiesFor(ctx,name).slice(0,16).flatMap(entity=>entity.fields.map(field=>({entity,field})))
+    const keys=localKeys(db,schema)
     const columns=schema.columns.map(column=>{
       const declared=declarations.flatMap(item=>item.columns).find(item=>sourceMatches(item.name,column.name))
-      const key=schema.foreignKeys.find(item=>item.column===column.name)
+      const links=keys.get(column.name)||[]
+      const fields=mapped.filter(({field})=>sourceMatches(field.column,column.name))
       const label=columnLabel(column.name,column.type)
       return box('svc-schema-row',
         declared?sourceButton(ctx,declared,label,'svc-link','code'):code(label),
-        actions(column.primary?badge('PK '+column.primary,'ok'):null,column.required&&badge('Required'),
-          column.sensitive&&badge('Masked','warn'),column.generated&&badge('Generated','info'),
-          key&&button(key.table+(key.target?'.'+key.target:''),()=>openTable(ctx,key.table,'schema'),'soft','forward')))
+        actions(column.primary?badge(column.primary===true?'PK':'PK '+column.primary,'ok'):null,column.required&&badge('Required'),
+          fields.length===1&&sourceButton(ctx,fields[0].field,fields[0].entity.name+'.'+fields[0].field.name,'soft','box'),
+          column.sensitive&&badge('Masked','warn'),column.unsupported&&badge('Type only','warn'),column.generated&&badge('Generated','info'),
+          links.map(key=>button(key.table+(key.target?'.'+key.target:''),()=>openTable(ctx,key.table,'schema'),'soft','forward'))))
     })
     const migrations=declarations.slice(0,20).map(item=>button(item.path,()=>showMigration(ctx,item),'svc-link','file'))
     const links=[...migrations,...entityLinks(ctx,name)]
     const missing=declarations.flatMap(entry=>entry.columns).filter(item=>!schema.columns.some(col=>sourceMatches(item.name,col.name)))
     return box('svc-schema',
       group('Columns · '+columns.length,columns),
-      schema.indexes.length?group('Indexes',schema.indexes.map(item=>actions(code(item.name),item.unique&&badge('Unique','ok'),small(
-        item.origin==='pk'?'Primary key':item.origin==='u'?'Unique constraint':'Created index')))):null,
+      schema.foreignKeys.length?group('References',schema.foreignKeys.map(key=>box('svc-schema-row',
+        code(key.column+' → '+key.table+(key.target?'.'+key.target:' · primary key')),
+        actions(key.single===false?badge('Composite'):null,key.delete&&small('On delete · '+key.delete),
+          key.update&&small('On update · '+key.update))))):null,
+      schema.indexes.length?group('Indexes',schema.indexes.map(item=>box('svc-schema-row',
+        actions(code(item.name),item.unique&&badge('Unique','ok'),item.partial&&badge('Partial','info'),small(
+          item.origin==='pk'||item.origin==='primary'?'Primary key':item.origin==='u'?'Unique constraint':'Created index')),
+        item.fields?.length&&code(item.fields.map(term=>(term.expression?'(expression)':term.name||'…')+
+          (term.descending?' DESC':'')).join(', '))))):null,
       links.length?group('Project sources',links):null,
-      missing.length?group('Declared columns absent from snapshot',missing.slice(0,24).map(item=>sourceButton(ctx,item,item.name,'svc-link','warning'))):null,
+      missing.length?group(isPostgres(db)?'Declared columns absent from local table':'Declared columns absent from snapshot',missing.slice(0,24).map(item=>sourceButton(ctx,item,item.name,'svc-link','warning'))):null,
       !columns.length&&note('SQLite does not report columns for this object.'))
   }
 
@@ -1489,25 +3384,61 @@ CREATE TABLE requests (
     }
     return [data.columns,...data.rows].map(row=>row.map(text).join('\t')).join('\n')
   }
-  function dataGrid(ctx,data,sort=null) {
+  function originActions(ctx,origin) {
+    if(!origin?.table||!origin.column)return null
+    const {table,column}=origin
+    if(!ctx.db.info?.tables.some(item=>item.name===table))return null
+    const inspect=async()=>{
+      if(ctx.busy)return
+      await openTable(ctx,table,'schema')
+      if(!ctx.alive()||ctx.db.selected!==table)return
+      const i=ctx.db.schemas.get(table)?.columns.findIndex(item=>item.name===column)
+      const row=ctx.frame.querySelector('.svc-schema .svc-group')?.querySelectorAll('.svc-schema-row')[i]
+      if(!row)return
+      row.tabIndex=-1
+      row.focus({preventScroll:true})
+      row.scrollIntoView({block:'nearest'})
+    }
+    const links=[button('Structure · '+table+'.'+column,inspect,'soft','database')]
+    if(origin.aggregate)links.push(badge('Aggregate input','info'))
+    for(const item of sourceTables(ctx,table)){
+      const declared=item.columns.find(field=>sourceMatches(field.name,column))
+      if(declared)links.push(sourceButton(ctx,declared,'SQL · '+item.path.split('/').pop(),'soft','code'))
+      if(links.length>=4)break
+    }
+    for(const entity of entitiesFor(ctx,table)){
+      const target=entity.fields.find(field=>sourceMatches(field.column,column))
+      if(target)links.push(sourceButton(ctx,target,entity.name+'.'+target.name,'soft','box'))
+      if(links.length>=6)break
+    }
+    return links
+  }
+
+  function dataGrid(ctx,data,sort=null,compare=null) {
     const head=el('tr'),body=el('tbody'),grid=el('table','svc-grid',el('thead','',head),body)
     const selected=box('svc-cell'),value=el('pre','svc-cell-value')
     selected.hidden=true
     let oldCell
-    const showCell=(label,target,result)=>{
+    const showCell=(label,target,result,row)=>{
       oldCell?.classList.remove('picked')
       target.classList.add('picked')
       oldCell=target
       selected.hidden=false
       value.textContent=cellText(result)
-      selected.replaceChildren(actions(badge(label,'info'),small(result===null?'NULL':typeof result),grow(),
+      const related=target.classList.contains('svc-key')?sort.links.get(label).map(key=>
+        button('View related '+key.table,()=>followKey(ctx,key,result),'soft','forward')):null
+      const edits=sort?.edit?.(label,result,row)
+      const origin=data.origins?.[target.cellIndex]||sort&&{table:ctx.db.selected,column:label}
+      selected.replaceChildren(actions(badge(label,'info'),small(result===null?'NULL':typeof result),grow(),originActions(ctx,origin),related,edits,
         ib('Close cell preview','x',()=>{selected.hidden=true;oldCell?.classList.remove('picked')})),value)
     }
-    for(const name of data.columns) {
+    for(const [index,name] of data.columns.entries()) {
+      const origin=data.origins?.[index]
       const active=sort?.column===name
-      const control=sort?button(name,()=>sort.change(name),'svc-grid-order',active?(sort.descending?'down':'up'):''):name
+      const control=sort&&!sort.disabled?.has(name)?button(name,()=>sort.change(name),'svc-grid-order',active?(sort.descending?'down':'up'):''):name
       const heading=el('th','',control)
-      heading.scope='col';heading.title=name
+      heading.scope='col'
+      heading.title=origin?.table&&origin.column?name+' · '+origin.table+'.'+origin.column+' · Select a value to inspect source':name
       if(active)heading.setAttribute('aria-sort',sort.descending?'descending':'ascending')
       head.append(heading)
     }
@@ -1522,12 +3453,19 @@ CREATE TABLE requests (
     const paint=start=>{
       offset=start
       body.replaceChildren()
-      for(const row of data.rows.slice(start,start+count)) {
+      for(const [index,row] of data.rows.slice(start,start+count).entries()) {
         const tr=el('tr')
         row.forEach((item,i)=>{
           const cell=el('td',item===null?'null':typeof item,cellText(item))
+          if(compare&&compare.rows[start+index]?.[i]!==item)cell.classList.add('svc-changed')
           cell.title=cellText(item).slice(0,256)
-          cell.onclick=()=>showCell(data.columns[i],cell,item)
+          if(sort?.links?.has(data.columns[i])&&item!=null&&item!==''&&item!=='••••'&&
+              !/^(?:BLOB|Unsupported) · |…$|[\x00-\x1f]/.test(item)&&String(item).length<=256) {
+            cell.classList.add('svc-key')
+            cell.title+=' · Select to open related rows'
+          }
+          cell.tabIndex=index===0&&i===0?0:-1
+          cell.onclick=()=>showCell(data.columns[i],cell,item,row)
           tr.append(cell)
         })
         body.append(tr)
@@ -1539,6 +3477,24 @@ CREATE TABLE requests (
       viewport.scrollTop=0
     }
     paint(0)
+    body.onfocusin=event=>{
+      const next=event.target.closest('td')
+      if(!next)return
+      const prior=body.querySelector('td[tabindex="0"]')
+      if(prior)prior.tabIndex=-1
+      next.tabIndex=0
+    }
+    body.onkeydown=event=>{
+      const cell=event.target.closest('td')
+      if(!cell||event.altKey||event.metaKey||event.ctrlKey)return
+      const row=cell.parentElement
+      const destinations={ArrowUp:row.previousElementSibling?.cells[cell.cellIndex],
+        ArrowDown:row.nextElementSibling?.cells[cell.cellIndex],ArrowLeft:cell.previousElementSibling,
+        ArrowRight:cell.nextElementSibling,Home:row.firstElementChild,End:row.lastElementChild}
+      if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();cell.click();return}
+      const destination=destinations[event.key]
+      if(destination){event.preventDefault();event.stopPropagation();destination.focus()}
+    }
     const feedback=small()
     const foot=actions(summary,data.rows.length>count?[previous,next]:null,grow(),feedback,
       button('TSV',()=>copy(ctx,copyRows(data,'tsv'),feedback),'soft','copy'),
@@ -1548,17 +3504,127 @@ CREATE TABLE requests (
     return box('svc-result',flags.length?small(flags.join(' · ')):null,viewport,
       !data.rows.length?small('This query returned no rows.'):null,selected,foot)
   }
+  // A form can prepare SQL on an isolated SQLite copy. The statement still
+  // goes through the same transaction and comparison as a console write.
+  const gridSafe=value=>value===null||value!==undefined&&value!=='••••'&&
+    !/^(?:BLOB|Unsupported) · |…$|[\x00\r]/.test(value)&&String(value).length<=4096
+  function gridKind(field,value) {
+    if(value===null)return 'null'
+    if(typeof value==='number')return Number.isSafeInteger(value)?'integer':'real'
+    if(/\b\w*INT\w*\b/i.test(field.type)&&/^-?\d+$/.test(value))return 'integer'
+    return 'text'
+  }
+  function gridControls(ctx,schema) {
+    const {db}=ctx,{page}=db
+    if(!db.work||db.pending||db.confirm||isPostgres(db)||
+        db.info.tables.find(item=>item.name===db.selected)?.type!=='table')return {}
+    const writable=schema.columns.filter(item=>item.name&&!item.sensitive&&!item.generated)
+    const primary=schema.columns.filter(item=>item.primary).sort((a,b)=>a.primary-b.primary)
+    function start(action,keys,values) {
+      if(ctx.busy)return
+      page.edit={action,keys,values}
+      db.queryError=''
+      renderIfDatabase(ctx)
+      const first=ctx.frame.querySelector('.svc-edit-form textarea:not([disabled])')||ctx.frame.querySelector('.svc-edit-form select')
+      first?.focus()
+      if(first?.select)first.select()
+    }
+    const insert=writable.length&&writable.length<=64?button('Add row',()=>start('insert',[],
+      writable.map(field=>({field,kind:'default',value:''}))),'soft','plus'):null
+    function edit(label,result,row) {
+      const keys=[]
+      if(primary.length===0||primary.length>16)return small('A primary key is required to edit this row.')
+      for(const field of primary) {
+        const value=row[page.data.columns.indexOf(field.name)]
+        if(!field.name||field.sensitive||value===null||!gridSafe(value))return small('This row needs a visible primary key.')
+        keys.push({column:field.name,kind:gridKind(field,value),value:String(value)})
+      }
+      const target=writable.find(item=>item.name===label&&!item.primary)
+      const update=target&&gridSafe(result)?button('Edit cell',()=>start('update',keys,[
+        {field:target,kind:gridKind(target,result),value:result===null?'':String(result)}]),'soft','edit'):null
+      return [update,button('Delete row',()=>start('delete',keys,[]),'soft')]
+    }
+    return {insert,edit}
+  }
+  function editGrid(ctx) {
+    const {db}=ctx,{page,selected}=db
+    const {action,keys,values}=page.edit
+    const titles={insert:'Add row',delete:'Delete row',update:'Edit cell'}
+    const verbs={insert:'Stage insert',delete:'Stage deletion',update:'Stage edit'}
+    const prompt=action==='delete'?'This removes one row from the private copy. Review the statement before staging.':
+      action==='insert'?'Leave a field at Default to let SQLite choose its value. Generated and sensitive fields are omitted.':
+      'Choose a value type and review the SQL. SQLite applies the column’s type affinity.'
+    const boxSQL=el('pre','svc-preview'),feedback=small()
+    let sql=''
+    const cancel=button('Cancel edit',()=>{
+      if(ctx.busy)return
+      db.queryError=''
+      page.edit=null
+      renderIfDatabase(ctx)
+    },'secondary')
+    const stage=button(verbs[action],()=>{
+      if(ctx.busy||!sql)return
+      return stageWrite(ctx,sql,{action,keys,table:selected,offset:page.offset,filter:{...page.filter},sort:{...page.sort}})
+    },'primary')
+    function problem(cell) {
+      if(cell.kind==='integer') {
+        if(!/^[+-]?\d{1,19}$/.test(cell.value)||BigInt(cell.value)<-9223372036854775808n||BigInt(cell.value)>9223372036854775807n)
+          return cell.field.name+' needs an integer within the signed 64-bit range.'
+      } else if(cell.kind==='real') {
+        if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(cell.value)||!Number.isFinite(Number(cell.value)))
+          return cell.field.name+' needs a finite decimal value.'
+      } else if(cell.kind==='text'&&cell.value.includes('\0'))return cell.field.name+' cannot contain a null byte.'
+      return ''
+    }
+    function update() {
+      const explicit=values.filter(item=>item.kind!=='default')
+      const error=explicit.map(problem).find(Boolean)
+      const inputs=explicit.map(item=>({column:item.field.name,kind:item.kind,value:item.value}))
+      const empty=action==='insert'&&!inputs.length
+      sql=error||empty?'':cr('services.editRow',selected,action,keys,inputs)
+      const tooLong=new TextEncoder().encode(sql).length>65536
+      feedback.textContent=error||(empty?'Choose a type for at least one field.':tooLong?'Keep the statement under 64 KiB.':'')
+      boxSQL.textContent=sql
+      boxSQL.hidden=!sql
+      stage.disabled=!sql||tooLong
+    }
+    const edits=values.map(cell=>{
+      const name=cell.field.name
+      const choices=[['text','Text'],['integer','Integer'],['real','Decimal']]
+      if(!cell.field.required&&!cell.field.primary)choices.push(['null','NULL'])
+      if(action==='insert')choices.unshift(['default','Default'])
+      const input=multiline('New value for '+name,cell.value,'New value')
+      input.maxLength=4096
+      input.disabled=cell.kind==='null'||cell.kind==='default'
+      input.oninput=()=>{cell.value=input.value;update()}
+      const kind=dropdown('Value type for '+name,choices,cell.kind,value=>{
+        cell.kind=value
+        input.disabled=value==='null'||value==='default'
+        update()
+        if(!input.disabled)input.focus()
+      })
+      return box('svc-edit-field',box('svc-edit-name',code(name),small((cell.field.type||'Any')+
+        (cell.field.primary?' · Primary key':cell.field.required?' · Required':''))),kind,input)
+    })
+    update()
+    return box('svc-schema svc-edit-form',heading(titles[action]+' · '+selected,grow(),badge('Private copy','warn')),
+      small(prompt),edits,box('svc-group',box('svc-caption','SQL preview'),boxSQL,feedback),
+      db.queryError&&note(db.queryError,'bad'),actions(grow(),cancel,stage))
+  }
   function rowsView(ctx) {
     const {db}=ctx,{page}=db
     const schema=db.schemas.get(db.selected)
     if(!schema)return note(page.error||'Choose a table to browse.','warn')
-    const allowed=schema.columns.filter(item=>!item.sensitive).map(item=>item.name)
+    const controls=gridControls(ctx,schema)
+    if(page.edit&&controls.edit)return editGrid(ctx)
+    const allowed=schema.columns.filter(item=>!item.sensitive&&item.canFilter!==false).map(item=>item.name)
     const column=dropdown('Filter column',allowed,page.filter.column,()=>{})
-    const filter=field('Filter value',page.filter.value,'Contains text…','search')
+    const comparison=dropdown('Filter comparison',[['contains','Contains'],['exact','Equals']],page.filter.exact?'exact':'contains',()=>{})
+    const filter=field('Filter value',page.filter.value,'Filter value…','search')
     filter.maxLength=512
     const apply=()=>{
       if(ctx.busy)return
-      page.filter={column:column.value,value:filter.value}
+      page.filter={column:column.value,value:filter.value,exact:comparison.value==='exact'}
       page.offset=0
       return openTable(ctx,db.selected)
     }
@@ -1569,8 +3635,16 @@ CREATE TABLE requests (
       db.query=page.sql;db.view='console'
       renderIfDatabase(ctx)
     },'soft','code')
-    const toolbar=actions(allowed.length?[column,filter,select,clear]:null,grow(),showSql)
-    const sort={...page.sort,change:name=>{
+    const extras=isPostgres(db)?[button('Refresh data',()=>openTable(ctx,db.selected),'soft'),
+      button('Explain page',()=>explainPostgres(ctx),'soft','nodes')]:showSql
+    const toolbar=actions(allowed.length?[column,comparison,filter,select,clear]:null,grow(),controls.insert,extras)
+    const links=localKeys(db,schema)
+    for(const [name,keys] of links) {
+      const available=keys.filter(key=>key.single)
+      if(available.length)links.set(name,available)
+      else links.delete(name)
+    }
+    const sort={...page.sort,links,edit:controls.edit,disabled:new Set(schema.columns.filter(item=>item.canSort===false).map(item=>item.name)),change:name=>{
       if(ctx.busy)return
       const same=page.sort.column===name
       page.sort={column:same&&page.sort.descending?'':name,descending:same&&!page.sort.descending}
@@ -1585,18 +3659,23 @@ CREATE TABLE requests (
     const previous=button('Previous',()=>go(-100),'soft','left'),next=button('Next',()=>go(100),'soft','right')
     previous.disabled=page.offset===0
     next.disabled=!page.data||page.data.rows.length<=100
+    const grid=page.data&&dataGrid(ctx,{...page.data,rows:page.data.rows.slice(0,100)},sort)
     return box('svc-rows',toolbar,
       page.error&&note(page.error,'bad'),
-      page.data&&dataGrid(ctx,{...page.data,rows:page.data.rows.slice(0,100)},sort),
-      actions(small('Page '+(page.offset/100+1)),previous,next,grow(),small('Select a column to sort or a cell to inspect.')))
+      page.plan&&isPostgres(db)?box('svc-output svc-compared',grid,postgresPlan(ctx,page)):grid,
+      actions(small('Page '+(page.offset/100+1)),previous,next,grow(),
+        db.trail.length?button('Back to '+db.trail.at(-1).table,()=>previousTable(ctx),'soft','left'):
+        small(controls.edit?'Select a cell to inspect or edit this copy.':links.size?
+          'Select an underlined key to follow its reference.':'Select a column to sort or a cell to inspect.')))
   }
 
 
   const sqlKeywords=('SELECT FROM WHERE AND OR NOT JOIN LEFT RIGHT INNER OUTER CROSS ON USING AS GROUP BY HAVING ORDER LIMIT OFFSET '+
     'UNION ALL DISTINCT WITH RECURSIVE OVER PARTITION ASC DESC COUNT SUM AVG MAX MIN ROUND LOWER UPPER CASE WHEN THEN ELSE END '+
-    'NULL IS IN BETWEEN LIKE GLOB EXISTS EXPLAIN QUERY PLAN COALESCE DATE DATETIME JSON_EXTRACT CAST').split(' ')
+    'NULL IS IN BETWEEN LIKE ILIKE NULLS FIRST LAST TRUE FALSE GLOB EXISTS EXPLAIN QUERY PLAN COALESCE DATE DATETIME JSON_EXTRACT CAST INSERT INTO VALUES UPDATE SET DELETE').split(' ')
+  const pgKeywords='SELECT FROM WHERE AND OR NOT JOIN LEFT INNER OUTER ON AS GROUP BY ORDER LIMIT OFFSET DISTINCT ASC DESC COUNT SUM AVG MAX MIN NULL IS IN BETWEEN LIKE ILIKE NULLS FIRST LAST TRUE FALSE'.split(' ')
   const sqlWords=new Set(sqlKeywords)
-  const sqlName=name=>/^[A-Za-z_][\w$]*$/.test(name)&&!sqlWords.has(name.toUpperCase())?name:identifier(name)
+  const sqlName=name=>/^[a-z_][a-z0-9_$]*$/.test(name)&&!sqlWords.has(name.toUpperCase())?name:identifier(name)
   function paintSQL(editor,mirror) {
     const sql=editor.value
     const pattern=/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'?|"(?:""|[^"])*"?|\b\d+(?:\.\d+)?\b|[A-Za-z_][\w$]*/g
@@ -1687,7 +3766,8 @@ CREATE TABLE requests (
       }
       if(!qualifier) {
         if(!afterFrom)addTables()
-        for(const token of sqlKeywords)add(token,token,'SQLite','code')
+        const pg=isPostgres(db)
+        for(const token of pg?pgKeywords:sqlKeywords)add(token,token,pg?'PostgreSQL':'SQLite','code')
       }
       choices=Array.from(options.values()).slice(0,24)
       if(!choices.length)return
@@ -1728,9 +3808,10 @@ CREATE TABLE requests (
   }
   function consoleView(ctx) {
     const {db}=ctx
-    const editor=multiline('SQLite query',db.query,'SELECT …')
+    const pg=isPostgres(db)
+    const editor=multiline(pg?'PostgreSQL query':'SQLite query',db.query,'SELECT …')
     editor.wrap='off'
-    editor.maxLength=65536
+    editor.maxLength=pg?16384:65536
     const mirror=el('pre','svc-sql-mirror'),popup=box('svc-completions')
     mirror.setAttribute('aria-hidden','true')
     const complete=sqlSuggestions(ctx,editor,popup)
@@ -1742,10 +3823,13 @@ CREATE TABLE requests (
       editor.focus()
       editor.setSelectionRange(value.length,value.length)
     }
-    const execute=explain=>runQuery(ctx,editor.value.slice(editor.selectionStart,editor.selectionEnd)||editor.value,explain)
+    const selection=()=>editor.value.slice(editor.selectionStart,editor.selectionEnd)||editor.value
+    const execute=explain=>runQuery(ctx,selection(),explain)
+    const stage=db.work&&!db.pending&&!db.confirm&&button('Stage write',()=>stageWrite(ctx,selection()),'soft')
+    const review=!pg&&!db.pending&&!db.confirm&&button('Review migration',()=>migrationReview(ctx,selection()),'soft','file')
     const run=button('Run query',()=>execute(false),'primary','play')
     const explain=button('Explain',()=>execute(true),'soft','nodes')
-    explain.title='Show the SQLite query plan · '+keys('Mod Shift Enter')
+    explain.title='Show the '+(pg?'PostgreSQL':'SQLite')+' query plan · '+keys('Mod Shift Enter')
     run.title='Run selected SQL or the whole query · '+keys('Mod Enter')
     const history=dropdown('Query history',[['','History · '+db.history.length],
       ...db.history.map((sql,i)=>[String(i),sql.replace(/\s+/g,' ').slice(0,100)])],'',key=>{
@@ -1756,9 +3840,22 @@ CREATE TABLE requests (
     const clearHistory=ib('Clear query history','x',()=>{db.history=[];renderIfDatabase(ctx)})
     clearHistory.disabled=!db.history.length
     const schema=ib('Show schema completion · Ctrl Space','list',complete)
-    const insert=button('Use table',()=>setQuery('SELECT *\nFROM '+identifier(db.selected)+'\nLIMIT 100;'),'soft','database')
-    const currentSql=/\.sql$/i.test(activePath())?current()?.source:''
-    const loadFile=currentSql&&currentSql.length<=65536?button('Use editor SQL',()=>setQuery(currentSql),'soft','file'):null
+    const insert=button('Use table',()=>setQuery(cr('services.inspectQuery',db.selected)),'soft','database')
+    const suggestions=db.schemas.get(db.selected)?.columns.filter(item=>!item.sensitive&&item.canSort!==false)||[]
+    const grouped=suggestions.length?dropdown('Count rows by field',[['','Group by…'],
+      ...suggestions.map(item=>[item.name,item.name])],'',value=>{
+        if(value)setQuery(cr('services.summarizeBy',db.selected,value))
+        grouped.value=''
+      }):null
+    const file=/\.sql$/i.test(activePath())?current()?.source:''
+    const {start,end}=file?S.active.range():{start:0,end:0}
+    const currentSql=end>start?file.slice(start,end):file
+    const loadFile=currentSql?button(end>start?'Use selection':'Use editor SQL',()=>setQuery(currentSql),'soft','file'):null
+    if(loadFile) {
+      const limit=isPostgres(db)?16:64
+      loadFile.disabled=currentSql.length>limit*1024||new TextEncoder().encode(currentSql).length>limit*1024
+      loadFile.title=loadFile.disabled?'Select up to '+limit+' KiB of SQL.':activePath()+' · Load without running'
+    }
     editor.oninput=()=>{db.query=editor.value;paintSQL(editor,mirror)}
     editor.onscroll=()=>{mirror.scrollTop=editor.scrollTop;mirror.scrollLeft=editor.scrollLeft}
     editor.addEventListener('keydown',e=>{
@@ -1768,8 +3865,18 @@ CREATE TABLE requests (
     })
     paintSQL(editor,mirror)
     const output=box('svc-output')
-    if(db.results)output.append(box('svc-query-result',actions(badge(db.queryError?'Previous results':'Results',db.queryError?'warn':'ok'),span('clip',db.recent)),dataGrid(ctx,db.results)))
-    if(db.plan) {
+    if(db.pending&&db.before&&db.results) {
+      const exact=db.pending.sql===db.recent&&!db.pending.sample
+      const compare=exact&&(db.pending.kind!=='UPDATE'||db.results.rows.length===db.before.rows.length)
+      const grid=(label,data,other)=>box('svc-query-result',actions(badge(label,'info'),span('clip',db.recent)),
+        dataGrid(ctx,data,null,compare?other:null))
+      output.classList.add('svc-compared','svc-diff')
+      output.append(grid('Before',db.before,db.results),grid('Staged',db.results,db.before))
+    } else if(db.results)output.append(box('svc-query-result',actions(badge(db.queryError?'Previous results':'Results',db.queryError?'warn':'ok'),span('clip',db.recent)),dataGrid(ctx,db.results)))
+    if(db.plan&&pg) {
+      output.append(postgresPlan(ctx,db))
+      if(db.results&&db.planSql===db.recent)output.classList.add('svc-compared')
+    } else if(db.plan) {
       const details=box('svc-plan')
       for(const row of db.plan.rows) {
         const text=cellText(row[3]),scan=/^SCAN\b/.test(text)&&!text.includes('USING')
@@ -1781,10 +3888,12 @@ CREATE TABLE requests (
         details,small('SQLite plan · '+Number(db.plan.ms).toFixed(2)+' ms to prepare and read')))
       if(db.results&&db.planSql===db.recent)output.classList.add('svc-compared')
     }
-    if(!db.results&&!db.plan)output.append(box('svc-empty',small('Select a query or place the cursor in the editor and run. Explain shows its execution plan.')))
+    if(!db.results&&!db.plan)output.append(box('svc-empty',pg?
+      small('Read up to 300 rows. Use one SELECT with JOIN, WHERE, GROUP BY, ORDER BY, LIMIT or OFFSET. COUNT, MIN, MAX, SUM and AVG are available.'):
+      small('Select a query or place the cursor in the editor and run. Explain shows its execution plan.')))
     const help=small(keys('Mod Enter')+' run · Ctrl Space complete')
     return box('svc-console',
-      actions(history,clearHistory,schema,db.selected&&insert,loadFile,grow(),explain,run),
+      actions(history,clearHistory,schema,db.selected&&insert,grouped,loadFile,grow(),review,!db.pending&&explain,stage,run),
       box('svc-sql-editor',mirror,editor,popup),
       actions(help,grow(),feedback,ib('Copy SQL','copy',()=>copy(ctx,editor.value,feedback))),
       db.queryError&&note(db.queryError,'bad'),output)
@@ -1795,8 +3904,14 @@ CREATE TABLE requests (
     const {db,index}=ctx
     const choose=button('Open SQLite',()=>chooseSnapshot(ctx),'soft','folder')
     const sample=button('Try sample',()=>openDatabase(ctx,null,true),'soft','play')
+    choose.disabled=sample.disabled=db.work
     const input=field('Filter tables',ctx.filters.database||'','Tables, views, entities…','search')
-    const filter=box('svc-list-head',actions(choose,sample),input)
+    const connectButton=nativeServices&&button('Connect PostgreSQL',()=>connectPostgres(ctx),'soft','database')
+    if(connectButton) {
+      connectButton.disabled=db.work||ctx.space.kind!=='native'
+      connectButton.title='Connect to 127.0.0.1 from a trusted local folder. Requires libpq 14+.'
+    }
+    const filter=box('svc-list-head',actions(choose,sample),connectButton,input)
     const list=box('svc-list')
     const fill=()=>{
       const needle=input.value.toLowerCase().trim()
@@ -1804,11 +3919,11 @@ CREATE TABLE requests (
         item.entity?.name.toLowerCase().includes(needle)
       const active=(db.info?.tables||[]).filter(matches)
       const declarations=index.tables.filter(matches)
-      const entities=index.entities.map(entity=>({entity,path:entity.path,name:entity.table,columns:[]})).filter(matches)
+      const entities=index.entities.map(entityEntry).filter(matches)
       list.replaceChildren()
       function section(title,items) {
         if(!items.length)return
-        const live=title==='Snapshot'
+        const live=title==='Snapshot'||title==='Live tables'
         list.append(box('svc-caption',title,grow(),small(String(items.length))))
         let start=0
         const next=button('More results',fillMore,'svc-link','down')
@@ -1830,7 +3945,7 @@ CREATE TABLE requests (
         list.append(next)
         fillMore()
       }
-      section('Snapshot',active)
+      section(isPostgres(db)?'Live tables':'Snapshot',active)
       section('Migrations',declarations)
       section('Entities',entities)
       if(!list.childElementCount)list.append(box('svc-empty',small(needle?'No matching tables.':
@@ -1842,16 +3957,24 @@ CREATE TABLE requests (
     const sidebar=box('svc-side',filter,list)
     const deck=box('svc-database')
     if(db.info) {
-      const buttons=actions(...[['rows','Data'],['schema','Structure'],['console','SQL console']].map(([id,label])=>{
+      const pg=isPostgres(db)
+      const views=[['rows','Data'],['schema','Structure'],['console','SQL console']]
+      const buttons=actions(...views.map(([id,label])=>{
         const node=button(label,()=>tableView(ctx,id),'svc-switch'+(!db.source&&db.view===id?' selected':''))
         node.disabled=!db.selected&&id!=='console'
         return node
       }))
-      deck.append(box('svc-db-head',actions(icon('database'),span('clip',db.info.name),badge('SQLite '+db.info.version,'info'),
-        grow(),badge('Read only','ok'),ib('Disconnect snapshot','x',()=>detach(ctx))),
+      deck.append(box('svc-db-head',actions(icon('database'),span('clip',db.info.name),badge((pg?'PostgreSQL ':'SQLite ')+db.info.version,'info'),
+        grow(),pg?[badge('Live · Read only','ok'),button('Refresh schema',()=>connectPostgres(ctx,true),'soft'),
+          ib('Disconnect PostgreSQL','x',()=>detach(ctx))]:copyControls(ctx)),
         actions(buttons,grow(),db.selected&&span('clip svc-object',db.selected))))
+      if(db.work)deck.append(transactionBar(ctx))
+      if(pg&&db.info.partial)deck.append(note('Showing the first 1,024 safe table names in this schema.','warn'))
     }
     if(db.error)deck.append(note(db.error,'bad'))
+    if(db.source&&!db.info)deck.append(box('svc-db-head',actions(
+      button('Connections',()=>{db.source=null;renderIfDatabase(ctx)},'soft','left'),
+      span('clip',db.source.path),badge('Source','info'))))
     if(db.source)deck.append(sourceTableDetail(ctx,db.source))
     else if(!db.info) {
       const size=nativeServices?'128':'64'
@@ -1860,7 +3983,14 @@ CREATE TABLE requests (
         small('Open a .db, .sqlite or .sqlite3 file up to '+size+' MiB. '+how),
         actions(button('Choose database',()=>chooseSnapshot(ctx),'primary','folder'),
           button('Explore Relay Lab',()=>openDatabase(ctx,null,true),'soft','play')),
-        small('A private memory copy keeps source files untouched. Results and history last until you disconnect or close this window.')))
+        small('A private memory copy keeps source files untouched. Results and history last until you disconnect or close this window.'),
+        schemaHints().length?actions(small(schemaHints().length+' names retained for SQL autocomplete.'),
+          button('Forget schema hints',()=>{hintCache.delete(ctx.space);renderIfDatabase(ctx)},'svc-link','x')):null))
+    } else if(isPostgres(db)&&!db.selected&&db.view!=='console') {
+      const title=db.info.tables.length?'Choose a local table':'No eligible tables in this schema'
+      deck.append(box('svc-center',icon('database'),el('strong','',title),
+        small('Impulse shows ordinary tables your role can read. Views, foreign tables and tables with row security are excluded.'),
+        small('Filter and sort live rows, explore keys or use SQL console for read-only SELECT queries.')))
     } else deck.append(db.view==='console'?consoleView(ctx):db.view==='schema'?schemaView(ctx):rowsView(ctx))
     return box('svc-split',sidebar,deck)
   }
@@ -1879,18 +4009,18 @@ CREATE TABLE requests (
         if(ctx.tab!==id)visit(ctx,id,null)
       },'svc-tab'+(ctx.tab===id?' selected':''),symbol)
       node.setAttribute('aria-pressed',String(ctx.tab===id))
-      const count=id==='database'?ctx.db.info?.tables.length:index.ready?index[id].length:null
+      const count=id==='database'?ctx.db.info?.tables.length:id==='runtime'?null:index.ready?index[id].length:null
       if(count!=null)node.append(small(count.toLocaleString()))
       bar.append(node)
     }
     bar.append(grow())
-    if(ctx.tab!=='database'&&index.profiles.size) {
+    if(ctx.tab!=='database'&&ctx.tab!=='runtime'&&index.profiles.size) {
       const profile=dropdown('Preview profile',[['','Default profile'],...Array.from(index.profiles).sort().map(name=>[name,'Profile · '+name])],
-        ctx.profile,name=>{ctx.profile=name;render(ctx)})
+        ctx.profile,name=>{ctx.profile=name;ctx.review=ctx.audit=null;ctx.issuesOnly=false;render(ctx)})
       profile.title='Preview local configuration. The running process is unchanged.'
       bar.append(profile)
     }
-    const content=ctx.tab==='database'?databaseView(ctx):sourceView(ctx)
+    const content=ctx.tab==='database'?databaseView(ctx):ctx.tab==='runtime'&&index.ready?runtimeView(ctx):sourceView(ctx)
     frame.replaceChildren(bar,...(ctx.error?[note(ctx.error,'bad')]:[]),content)
     updateStatus(ctx)
     if(label) {
@@ -1905,21 +4035,91 @@ CREATE TABLE requests (
       }
     } else if(inList)frame.querySelector('.svc-list .selected')?.focus({preventScroll:true})
   }
-  async function open(id) {
+
+  // Keep the initial editor location separate from the dialog's navigation.
+  // A background index must never steal focus after the user changes tabs.
+  function anchorAtEditor(ctx,anchor) {
+    if(!anchor||ctx.tab!==anchor.tab||ctx.entry||ctx.db.info||ctx.db.source||ctx.busy)return
+    const {index}=ctx,{path,offset,lineEnd}=anchor
+    const nearest=entries=>{
+      let prior=null,first=null
+      for(const item of entries)if(item.path===path) {
+        if(!first||item.start<first.start)first=item
+        if(item.start<=lineEnd&&(!prior||item.start>prior.start))prior=item
+      }
+      return prior||first
+    }
+    if(ctx.tab==='requests') {
+      ctx.entry=index.requests.find(item=>item.path===path&&item.until>offset)||nearest(index.requests)
+    } else if(ctx.tab==='database') {
+      const entity=nearest(index.entities),migration=nearest(index.tables)
+      ctx.db.source=migration||(entity?entityEntry(entity):null)
+    } else if(ctx.tab==='routes') {
+      const route=nearest(index.routes),property=nearest(index.properties),bean=nearest(index.beans)
+      if(route)ctx.entry=route
+      else if(property){ctx.tab='properties';ctx.entry=property}
+      else if(bean&&(bean.role!=='SpringBootApplication'||!index.routes.length)){ctx.tab='beans';ctx.entry=bean}
+    }
+  }
+  async function open(id,atEditor=true) {
     const space=S.space
     const frame=box('svc-frame'),status=small(),stop=button('Cancel',()=>cancel(ctx),'soft','stop')
-    const ctx={space,frame,status,stop,session:uid(),index:createIndex(),tab:id==='database'?'database':'routes',
-      entry:null,back:[],filters:{},search:new WeakMap(),requests:new Map(),profile:'',busy:'',db:emptyDatabase(),
+    const ctx={space,frame,status,stop,session:uid(),index:createIndex(),tab:id==='database'?'database':id==='httpClient'?'requests':'routes',
+      draft:{draft:true,verb:'ANY',name:'Scratch request',path:'',start:-1,module:''},
+      entry:null,back:[],filters:{},search:new WeakMap(),requests:new Map(),environments:new Map(),collections:new Map(),profile:'',busy:'',db:emptyDatabase(),
       alive:()=>S.space===space&&dialog.open&&frame.isConnected}
+    const path=activePath(),source=current()?.source
+    const offset=source&&atEditor?S.active.range().start:0
+    const endOfLine=source?.indexOf('\n',offset)
+    const anchor=path&&source&&atEditor?{tab:ctx.tab,path,offset,lineEnd:endOfLine<0?source.length:endOfLine}:null
     stop.hidden=true
-    const footer=box('modalFoot',status,grow(),stop,labButton(ctx),button('Close',closeDialog,'secondary'))
-    modal('Spring Boot & Database',frame,footer,'svc-dialog')
+    // Source navigation ordinarily closes this transient workspace. Keep
+    // the live session intact until the user explicitly discards staged data.
+    const close=()=>ctx.leave()
+    const footer=box('modalFoot',status,grow(),stop,labButton(ctx),button('Close',close,'secondary'))
+    modal('Spring Boot, HTTP & Database',frame,footer,'svc-dialog')
+    const cancelClose=e=>{
+      if(ctx.db.work&&(ctx.db.commits||ctx.db.pending||ctx.busy)){
+        e.preventDefault()
+        if(ctx.resume)ctx.resume(false)
+        else ctx.leave()
+      }
+    }
+    dialog.addEventListener('cancel',cancelClose)
+    dialog.querySelector('.modalTitle button').replaceWith(ib('Close dialog','x',close))
+    ctx.leave=async()=>{
+      if(!ctx.alive()||ctx.resume)return false
+      if(ctx.db.work&&(ctx.db.commits||ctx.db.pending||ctx.busy)) {
+        const answer=await new Promise(resolve=>{
+          const focus=document.activeElement
+          const keep=button('Keep working',()=>ctx.resume(false),'secondary')
+          const question=box('modalFoot',small('Closing discards the private copy, including pending changes.'),grow(),keep,
+            button('Discard and close',()=>ctx.resume(true),'primary'))
+          ctx.resume=accepted=>{
+            ctx.resume=null
+            frame.inert=false
+            question.replaceWith(footer)
+            if(!accepted&&focus?.isConnected)focus.focus({preventScroll:true})
+            resolve(accepted)
+          }
+          frame.inert=true
+          footer.replaceWith(question)
+          keep.focus({preventScroll:true})
+        })
+        if(!answer||!ctx.alive())return false
+      }
+      closeDialog()
+      return true
+    }
     finishDialog=()=>{
+      dialog.removeEventListener('cancel',cancelClose)
+      ctx.resume?.(false)
       ctx.scanner?.stop()
       ctx.opening?.dispose()
       ctx.sqlSession?.dispose()
       if(ctx.nativeOpened)nativeCall(ctx,'close').catch(()=>{})
-      ctx.requests.clear()
+      ctx.requests.clear();ctx.collections.clear();ctx.environments.clear();ctx.runtime?.reports.clear()
+      retainSchemaHints(ctx)
       ctx.db=emptyDatabase()
       frame.replaceChildren()
     }
@@ -1929,8 +4129,11 @@ CREATE TABLE requests (
       ctx.error='Could not complete the source index. '+errorText(error)
       ctx.index.ready=true;ctx.index.partial=true
     }
-    if(ctx.alive())render(ctx)
+    if(ctx.alive()) {
+      anchorAtEditor(ctx,anchor)
+      render(ctx)
+    }
   }
 
-  return {open}
+  return {open,schemaHints}
 })()

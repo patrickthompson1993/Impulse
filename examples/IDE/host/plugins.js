@@ -1,7 +1,7 @@
 // Local plugin manager. The only executable inputs are *.cradle source bytes
 // compiled in a fresh worker. Projects never install or enable their own code.
 const plugins=(()=>{
-  const key='plugins.v1', limit=65536, validID=/^[a-z][a-z0-9-]{0,39}$/
+  const key='plugins.v1', {limit,validID,textField}=pluginSDK
   const installed=new Map(), actions=new Map(), waiting=[]
   let loading=Promise.resolve(), storageStamp='', running=0, revision=0, scan=0, timer
   // Keep extension warnings separate from the compiler's result. The latter
@@ -12,22 +12,28 @@ const plugins=(()=>{
   const titleOf=item=>item.manifest?.name||item.id
   const healthy=item=>item.enabled&&!item.error
   const applicable=(item,language)=>healthy(item)&&cr('plugins.matches',item.manifest.language,language)
-  function textField(value,label,max){
-    gate(typeof value==='string'&&value.trim()&&value.length<=max&&!/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value),
-      'Give '+label+' between 1 and '+max+' printable characters.')
-  }
-  function workerTask(source,op,args=[]){
+  function workerTask(source,op,args=[],signal=null){
     gate(typeof source==='string'&&enc.encode(source).length<=limit,'Use one Cradle plugin file up to 64 KiB.')
     gate(waiting.length<20,'The plugin runner is busy. Try again shortly.')
     return new Promise((resolve,reject)=>{
+      const aborted=()=>new DOMException('Cancelled','AbortError')
+      if(signal?.aborted)return reject(aborted())
+      let cancel=()=>{
+        const i=waiting.indexOf(launch)
+        if(i>=0)waiting.splice(i,1)
+        reject(aborted())
+      }
+      const stop=()=>cancel()
+      signal?.addEventListener('abort',stop,{once:true})
       const launch=()=>{
         running++
         let worker,done=false,timeout
         function finish(fn,value){
           if(done)return
-          done=true;clearTimeout(timeout);worker?.terminate()
+          done=true;signal?.removeEventListener('abort',stop);clearTimeout(timeout);worker?.terminate()
           running--;fn(value);waiting.shift()?.()
         }
+        cancel=()=>finish(reject,aborted())
         try{
           const url=URL.createObjectURL(new Blob([EMBED.pluginWorker],{type:'text/javascript'}))
           try{worker=new Worker(url,{name:'Impulse plugin · '+op})}finally{URL.revokeObjectURL(url)}
@@ -42,27 +48,49 @@ const plugins=(()=>{
   }
   async function validate(source){
     const info=await workerTask(source,'check')
-    const {manifest:m,passed,checks,runs,snippets}=info
-    const policy=cr('plugins.review',m,passed,runs,checks,snippets.length,info.panels)
-    gate(!policy.message,policy.message)
-    gate(validID.test(m.id),'Use a lowercase plugin ID starting with a letter, up to 40 letters, digits or dashes.')
-    textField(m.name,'the name',55);textField(m.description,'the description',300)
-    textField(m.version,'the version',28);textField(m.language,'the language',28)
-    for(const action of m.actions){
-      gate(validID.test(action.id),'Action IDs use lowercase letters, digits or dashes. Start with a letter.')
-      textField(action.title,'the action title',72)
+    return pluginSDK.checked(source,info,cr,compileTemplate)
+  }
+  function checkedHelp(op,result,input){
+    if(op==='hover'){
+      if(!result.trim())return []
+      textField(result,'the hover text',1600)
+      return [result]
     }
-    if(snippets.length){
-      gate(['cradle','java','kotlin','*'].includes(m.language.toLowerCase()),'Templates target Cradle, Java, Kotlin or *.')
-      const labels=new Set()
-      for(const t of snippets){
-        gate(/^[A-Za-z_]\w{0,40}$/.test(t.label)&&!labels.has(t.label),'Each template needs a unique short identifier.')
-        textField(t.detail,'the completion detail',140)
-        gate(!t.body.includes('\0'),'A template contains binary data.')
-        compileTemplate(t.body);labels.add(t.label)
+    const labels=new Set()
+    return result.map(t=>{
+      gate(/^[A-Za-z_]\w{0,40}$/.test(t.label)&&!labels.has(t.label)&&t.label.startsWith(input),
+        'Completion labels must be unique identifiers starting with the requested prefix.')
+      labels.add(t.label)
+      textField(t.detail,'the completion detail',140)
+      gate(t.body.trim()&&!t.body.includes('$SELECTION')&&!/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(t.body),
+        'Use printable text, newlines, tabs and editable fields in a completion.')
+      compileTemplate(t.body)
+      return t
+    })
+  }
+  // No file name, entire buffer or selection is passed to a language helper.
+  // Completing and hovering are independent of background file inspections.
+  function assist(doc,op,args,signal){
+    if(!installed.size||!S.space||!['complete','hover'].includes(op)||args[0].length>96)return null
+    const space=S.space,version=revision,language=langOf(doc)
+    const targets=[...installed.values()].filter(p=>p.assistSpace===space&&p[op+'s']&&applicable(p,language))
+    if(!targets.length)return null
+    const input=op==='hover'?[args[0],language]:[args[0],args[1].slice(-512),args[2].slice(0,128),language]
+    return Promise.all(targets.map(async item=>{
+      const active=()=>!signal.aborted&&revision===version&&space===S.space&&item.assistSpace===space
+      try{
+        const result=await workerTask(item.source,op,input,signal)
+        if(!active())return []
+        const provider=titleOf(item)
+        return checkedHelp(op,result,args[0]).map(value=>op==='hover'?{provider,value}:{...value,plugin:item.id,provider})
+      }catch(error){
+        if(active()){
+          item.assistSpace=null
+          notify(titleOf(item)+' · '+errorText(error)+' Language help paused.','bad')
+        }
+        return []
       }
-    }
-    return {...info,source,id:m.id,policy,enabled:true}
+    })).then(groups=>groups.flat())
   }
   function publish(){
     revision++;actions.clear();templateLists.clear()
@@ -107,14 +135,18 @@ const plugins=(()=>{
     ++scan;clearTimeout(timer);clearFindings()
   }
   function save(id,item){
-    gate(storageStamp===JSON.stringify(storage.get(key,[])),'Your plugins changed in another window. Reopen the manager.')
     const next=new Map(installed)
     if(item)next.set(id,item);else next.delete(id)
-    gate(next.size<=16,'Remove a plugin before installing another. This build holds 16 local plugins.')
+    commit(next)
+  }
+  function commit(next){
+    gate(storageStamp===JSON.stringify(storage.get(key,[])),'Your plugins changed in another window. Reopen the manager.')
+    gate(next.size<=pluginSDK.max,'Remove a plugin before installing another. This build holds 16 local plugins.')
     const data=[...next.values()].map(({id,source,enabled,previous})=>({id,source,enabled,previous}))
     gate(storage.set(key,data),'Could not save plugins. Check local storage space or permissions.')
     storageStamp=JSON.stringify(data)
-    if(item)installed.set(id,item);else installed.delete(id)
+    installed.clear()
+    for(const [id,item] of next)installed.set(id,item)
     publish()
   }
   async function restore(){
@@ -356,13 +388,16 @@ const plugins=(()=>{
   }
   function pick(){
     const input=el('input')
-    input.type='file';input.accept='.cradle'
+    input.type='file';input.accept='.cradle,.json'
     input.onchange=async()=>{
       const file=input.files?.[0]
       if(!file)return
       try{
-        gate(file.name.endsWith('.cradle')&&file.size<=limit,'Choose a .cradle file up to 64 KiB.')
-        await review(new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer()))
+        const pack=/\.json$/i.test(file.name)
+        gate(pack?file.size<=pluginSDK.packLimit:/\.cradle$/i.test(file.name)&&file.size<=limit,
+          'Choose a .cradle file up to 64 KiB or a plugin pack up to 3 MiB.')
+        const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
+        if(pack)await packDialog(text);else await review(text)
       }catch(error){reject(error)}
     }
     input.click()
@@ -375,10 +410,12 @@ const plugins=(()=>{
   function permissionRows(item){
     const list=box('plAccess')
     const add=(symbol,line)=>list.append(row(icon(symbol),span('',line)))
-    if(item.manifest.actions.some(a=>['edit','report'].includes(a.kind)))add('eye','Reads selected text or one line when you run a command')
-    if(item.manifest.actions.some(a=>['panel','format'].includes(a.kind)))add('eye','Reads the entire active file up to 64 KiB when you run the formatter or tool window')
-    if(item.policy.change)add('diff','Proposes edits in a diff for you to review')
+    if(item.access.selection)add('eye','Reads selected text or one line when you run a command')
+    if(item.access.file)add('eye','Reads the entire active file up to 64 KiB when you run the formatter or tool window')
+    if(item.access.changes)add('diff','Proposes edits in a diff for you to review')
     if(item.checks)add('bulb','Inspects the current file or an explicit set of files on request. Live checks are opt-in for this session.')
+    if(item.completes)add('list','With session permission, reads the typed prefix, up to 512 characters before it on this line and the expected type')
+    if(item.hovers)add('eye','With session permission, reads the word under your pointer')
     if(item.snippets.length)add('list','Adds static completions with editable fields')
     add('check','Runs locally without network, shell or filesystem access')
     return list
@@ -393,23 +430,34 @@ const plugins=(()=>{
     const table=box('plTable')
     for(const action of item.manifest.actions)table.append(row(icon('play'),span('',action.title),grow(),code(action.kind)))
     if(item.checks)table.append(row(icon('bulb'),'Inspect current file',grow(),code('inspect')))
+    if(item.completes)table.append(row(icon('list'),'Suggest in context',grow(),code('complete')))
+    if(item.hovers)table.append(row(icon('eye'),'Show quick documentation',grow(),code('hover')))
     for(const snippet of item.snippets)table.append(row(icon('list'),code(snippet.label),small(snippet.detail)))
     return table
   }
   function playground(item){
     const input=el('textarea','plInput')
-    input.value=item.panels?'// TODO add tests\n// DONE parse input\n':'  Zebra  \nAnchor\n'
+    input.value=item.completes?'const impact = (speed: number) -> number -> boun':item.hovers?'latch':item.panels?'// TODO add tests\n// DONE parse input\n':'  Zebra  \nAnchor\n'
     input.spellcheck=false;input.setAttribute('aria-label','Plugin sample input')
     const output=el('pre','plResult','Run a command on this sample. Your open file stays private.')
     output.setAttribute('aria-live','polite')
     const buttons=box('plButtons')
     let trial=0
-    async function run(command){
+    async function run(command,op){
       const turn=++trial,lang=item.manifest.language==='*'?'Text':item.manifest.language
       const source=input.value
       output.textContent='Checking…'
       try{
         gate(enc.encode(source).length<=limit,'Keep the sample under 64 KiB.')
+        if(op){
+          const word=source.match(/\w+$/)?.[0]||''
+          const before=source.slice(0,source.length-word.length).split('\n').pop().slice(-512)
+          const args=op==='hover'?[word,lang]:[word,before,'',lang]
+          const data=checkedHelp(op,await workerTask(item.source,op,args),word)
+          if(turn===trial&&output.isConnected)output.textContent=op==='hover'?data[0]||'No help for this word':
+            data.map(t=>t.label+' · '+t.detail+'\n'+compileTemplate(t.body).text).join('\n\n')||'No completions'
+          return
+        }
         const display=command?.kind==='panel'
         const result=command?await workerTask(item.source,display?'panel':'run',[command.id,command.kind==='insert'?'':source,lang])
           :await workerTask(item.source,'inspect',[source,lang])
@@ -423,6 +471,8 @@ const plugins=(()=>{
       }catch(error){if(turn===trial)output.textContent=errorText(error)}
     }
     for(const command of item.manifest.actions)buttons.append(button(command.title,()=>run(command),'soft','play'))
+    if(item.completes)buttons.append(button('Complete sample',()=>run(null,'complete'),'soft','list'))
+    if(item.hovers)buttons.append(button('Hover sample',()=>run(null,'hover'),'soft','eye'))
     if(item.checks)buttons.append(button('Inspect sample',()=>run(null),'soft','bulb'))
     if(!buttons.childElementCount)return box('plGroup',...item.snippets.map(t=>box('plGroup',code(t.label),el('pre','plResult',compileTemplate(t.body).text))))
     input.oninput=()=>{trial++;output.textContent='Run a command to update the result.'}
@@ -438,28 +488,115 @@ const plugins=(()=>{
     buttons[0].click()
     return nav
   }
+  function changeSummary(item,prior){
+    if(!prior)return 'Install'
+    if(prior.source===item.source)return 'Already installed'
+    if(!prior.manifest)return 'Replace'
+    return pluginSDK.compare(prior.manifest.version,item.manifest.version)
+  }
+  function overview(item,prior){
+    const changed=prior&&prior.source!==item.source
+    const from=prior?.manifest?.version
+    const extra=changed&&prior.access?cr('plugins.added',prior.access,item.access):[]
+    return box('plGroup',
+      box('plSuccess',icon('check'),item.passed+' tests passed',grow(),code(item.id)),
+      changed&&box('plCallout',icon('refresh'),span('',changeSummary(item,prior)+(from?' from v'+from:'')+'. Review Changes before installing.',
+        small('You can roll back once in Manage plugins.'))),
+      changed&&(!prior.access||extra.length>0)&&box('plCallout',icon('eye'),
+        extra.length?'Added access to '+extra.join(', ')+'.':'The old access list is unavailable. Review all permissions.'),
+      prior&&!prior.enabled&&changed&&span('muted','This plugin will stay disabled.'),
+      small('Access'),permissionRows(item),small('Contributions'),extensions(item),
+      item.sha256&&box('plFingerprint',small('Source SHA-256'),code(item.sha256),
+        small('Compare with a trusted copy. The checksum does not identify the author.')))
+  }
+  function reviewTabs(item,prior,body){
+    const entries=[['Overview',()=>overview(item,prior)]]
+    if(prior&&prior.source!==item.source)entries.push(['Changes',()=>box('plChanges',
+      diffView([{path:item.id+'.cradle',before:prior.source,after:item.source}]))])
+    entries.push(['Try it',()=>playground(item)],['Source',()=>box('plSource',highlighted(item.source,'Plugin.cradle'))])
+    return tabs(entries,body)
+  }
+  function replacement(item,prior){
+    // Only an explicit Enable may re-activate a disabled plugin. New code
+    // receives no session grants, even when its manifest is unchanged.
+    if(prior?.source===item.source)return {...item,previous:prior.previous}
+    return {...item,enabled:prior?prior.enabled:true,previous:prior?.source}
+  }
+  async function packDialog(text=null){
+    const importing=text!==null,rev=revision
+    const busy=box('modalBody',importing?'Verifying the pack and running every plugin’s tests…':'Checking installed sources…')
+    modal(importing?'Verify plugin pack':'Export plugin pack',busy,null)
+    let items
+    try{
+      if(importing)items=await pluginSDK.unpack(text,async source=>{
+        gate(busy.isConnected,'Cancelled.')
+        return validate(source)
+      })
+      else items=await Promise.all([...installed.values()].filter(healthy).map(async item=>({...item,sha256:await pluginSDK.digest(item.source)})))
+      gate(rev===revision,'Plugins changed. Open the pack again.')
+    }catch(error){if(busy.isConnected)reject(error);return}
+    if(!busy.isConnected)return
+    const chosen=new Set(),list=box('plList'),detail=box('plReview'),links=[]
+    const summary=small(''),commitSelection=button(importing?'Install selected':'Save pack',async()=>{
+      gate(rev===revision&&storageStamp===JSON.stringify(storage.get(key,[])),'Plugins changed. Open the pack again.')
+      const selected=items.filter(item=>chosen.has(item.id))
+      gate(selected.length,'Choose at least one plugin.')
+      if(importing){
+        const next=new Map(installed)
+        for(const item of selected)next.set(item.id,replacement(item,next.get(item.id)))
+        commit(next)
+      }else{
+        const data=await pluginSDK.pack(selected)
+        if(!list.isConnected)return
+        gate(rev===revision,'Plugins changed. Open the pack again.')
+        await saveFile('team.impulse-plugins.json',data,'application/json')
+      }
+      if(list.isConnected)manage(selected[0].id)
+    },'primary',importing?'plugin':'download')
+    function count(){
+      summary.textContent=chosen.size+' selected'
+      commitSelection.disabled=!chosen.size
+    }
+    list.append(small('Plugins · '+items.length))
+    for(const item of items){
+      const prior=importing?installed.get(item.id):null
+      const check=el('input')
+      check.type='checkbox';check.setAttribute('aria-label','Include '+titleOf(item))
+      check.disabled=prior?.source===item.source
+      const link=button('',()=>{
+        for(const button of links)button.setAttribute('aria-pressed',String(button===link))
+        const body=box('plScroll')
+        detail.replaceChildren(header(item),reviewTabs(item,prior,body),body)
+      },'plLink')
+      link.append(span('',titleOf(item),small(importing?changeSummary(item,prior):'v'+item.manifest.version)))
+      links.push(link);list.append(box('plPackRow',check,link))
+      check.onchange=()=>{
+        if(check.checked)chosen.add(item.id);else chosen.delete(item.id)
+        count();link.click()
+      }
+    }
+    links[0]?.click();count()
+    const notice=importing?'Select the plugins you trust.':'Only the selected sources are shared.'
+    modal(importing?'Review plugin pack':'Export plugin pack',box('plLayout plPack',list,detail),
+      box('modalFoot',small(notice),grow(),summary,button('Cancel',()=>manage(),'secondary'),commitSelection),'plDialog')
+  }
   async function review(source,fresh=()=>true,expected=null){
     const busy=box('modalBody','Checking signatures and running plugin tests in isolation…')
     modal('Check Cradle plugin',busy,null)
     let item
     try{
       item=await validate(source)
+      if(globalThis.crypto?.subtle)item.sha256=await pluginSDK.digest(source)
       gate(!expected||item.id===expected,'This plugin ID changed. Review the file as a new install.')
     }catch(error){if(busy.isConnected)reject(error);return}
     if(!busy.isConnected)return
     const prior=installed.get(item.id),same=prior?.source===source
     const body=box('plScroll')
-    const nav=tabs([
-      ['Overview',()=>box('plGroup',box('plSuccess',icon('check'),item.passed+' tests passed',grow(),code(item.id)),
-        prior&&!same&&box('plCallout',icon('refresh'),'This replaces the installed version. You can roll back once in Manage plugins.'),
-        small('Access'),permissionRows(item),small('Contributions'),extensions(item))],
-      ['Try it',()=>playground(item)],
-      ['Source',()=>box('plSource',highlighted(source,'Plugin.cradle'))]
-    ],body)
+    const nav=reviewTabs(item,prior,body)
     const label=!prior?'Install plugin':!same?'Update plugin':!prior.enabled?'Enable plugin':'Already installed'
     const install=button(label,()=>{
       gate(installed.get(item.id)===prior&&fresh(),'This file or plugin changed. Check it again.')
-      save(item.id,{...item,previous:same?prior.previous:prior?.source})
+      save(item.id,replacement(item,prior))
       manage(item.id)
     },'primary','plugin')
     install.disabled=!!(same&&prior.enabled)
@@ -475,7 +612,7 @@ const plugins=(()=>{
     if(item.error)container.append(box('plCallout',item.error))
     const buttons=box('plButtons')
     function check(){gate(installed.get(id)===item,'The install changed. Reopen Manage plugins.')}
-    if(healthy(item))buttons.append(button('Disable',()=>{check();save(id,{...item,enabled:false,auto:null});manage(id)},'secondary','stop'))
+    if(healthy(item))buttons.append(button('Disable',()=>{check();save(id,{...item,enabled:false,auto:null,assistSpace:null});manage(id)},'secondary','stop'))
     else buttons.append(button('Enable',()=>review(item.source,()=>installed.get(id)===item,id),'primary','play'))
     buttons.append(button('Open source',()=>create(item.source,id+'.cradle'),'soft','pencil'),
       button('Export',()=>saveFile(id+'.cradle',item.source),'secondary','download'))
@@ -487,6 +624,14 @@ const plugins=(()=>{
     },'secondary','trash'))
     container.append(buttons)
     if(!item.manifest)return container
+    if(healthy(item)&&(item.completes||item.hovers)){
+      const allow=el('input')
+      allow.type='checkbox';allow.checked=item.assistSpace===S.space
+      const canSee=[item.completes?'the prefix, preceding line fragment and expected type':'',item.hovers?'the hovered word':''].filter(Boolean).join(' and ')
+      const label=el('label','row plConsent',allow,span('','Allow language help in this session',small('In '+S.space.name+' only. Reads '+canSee+'.')))
+      allow.onchange=()=>{check();item.assistSpace=allow.checked?S.space:null;clearAssist()}
+      container.append(label)
+    }
     if(healthy(item)&&item.checks){
       const checkLive=el('input')
       checkLive.type='checkbox';checkLive.checked=item.auto===S.space
@@ -530,7 +675,7 @@ const plugins=(()=>{
       const title=name==='JvmHints.cradle'?'JVM Hints':name.replace('.cradle','').replace(/([a-z])([A-Z])/g,'$1 $2')
       link(title,'Bundled example',()=>box('plGroup',
         box('plHero',box('plMark',icon('plugin')),box('plName',el('h2','',title),
-          small(name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':'Cradle templates and insertions'))),
+          small(name==='CleanLines.cradle'?'Actions and live inspections':name==='TaskLens.cradle'?'Tool windows and source links':name==='JvmHints.cradle'?'Java and Kotlin checks':name==='MotionHints.cradle'?'Context-aware completion and hover':'Cradle templates and insertions'))),
         box('plButtons',button('Review & install',()=>review(source),'primary','check'),
           button('Open as project',()=>create(source,name),'soft','pencil')),
         small('Plugin source'),box('plSource',highlighted(source,name))),name)
@@ -540,6 +685,7 @@ const plugins=(()=>{
     currentSource.disabled=!isSource(activePath())
     modal('Manage Cradle plugins',box('plLayout',menuList,detail),
       box('modalFoot',button('New plugin',()=>create(),'secondary','plus'),currentSource,grow(),
+        [...installed.values()].some(healthy)&&button('Export pack…',()=>packDialog(),'secondary','download'),
         button('Install from file…',pick,'primary','folder')),'plDialog')
   }
   async function action(id){
@@ -561,6 +707,6 @@ const plugins=(()=>{
       default:gate(actions.has(id),'Enable the plugin before using this command.');return execute(actions.get(id))
     }
   }
-  function unmount(){discard();invalidate();for(const item of installed.values())item.auto=null}
-  return {start,action,catalog,fix,invalidate,schedule,unmount,panel,get hasPanel(){return windows.size>0}}
+  function unmount(){discard();clearAssist();invalidate();for(const item of installed.values()){item.auto=null;item.assistSpace=null}}
+  return {start,action,catalog,assist,fix,invalidate,schedule,unmount,panel,get hasPanel(){return windows.size>0}}
 })()

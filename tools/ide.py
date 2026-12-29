@@ -72,8 +72,8 @@ def build(root, dist, cli, compiler=None):
     for name in ['Hello', 'Arrows', 'Discovery', 'Objects', 'Latch', 'Parallel', 'Momentum', 'Decisions', 'Orbit']:
         p = examples / (name + '.cradle')
         starters[name] = {p.name: p.read_text(encoding='utf-8')}
-    for project in ('Java', 'Kotlin', 'Gradle'):
-        starters[project] = read(source / 'JVM' / project, {'.java', '.kt', '.gradle', '.kts'})
+    for project in ('Java', 'Kotlin', 'Gradle', 'Maven'):
+        starters[project] = read(source / 'JVM' / project, {'.java', '.kt', '.gradle', '.kts', '.xml'})
     ui = examples / 'UI'
     assets = ui / 'assets'
     components = {name: path for name, path in json.loads((ui / 'cradle.json').read_text(encoding='utf-8'))['projects'].items()
@@ -143,11 +143,11 @@ def build(root, dist, cli, compiler=None):
     data['fileIcons'] = json.loads((web / 'icons/files.json').read_text(encoding='utf-8'))
     css = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(host.glob('*.css')))
     css = css.replace('__FONT__', b64((web / 'fonts/SpaceGrotesk.ttf').read_bytes()))
-    scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'buffer',
+    scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'data-editor', 'buffer',
                'editor', 'completion', 'templates', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
-               'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
-               'preview', 'site', 'jvm-index', 'jvm', 'terminal-buffer', 'terminal',
-               'services', 'profiler', 'inspections', 'plugins', 'start']
+               'text-index', 'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
+               'preview', 'site', 'jvm-index', 'jvm-cache', 'jvm', 'terminal-buffer', 'terminal',
+               'services', 'profiler', 'inspections', 'plugin-sdk', 'plugins', 'start']
     js = '\n;\n'.join(['"use strict";', 'const EMBED=' + pack(data), (web / 'zip.js').read_text(encoding='utf-8'),
                         'const relayEvidence=(()=>{\n' + evidence + '\nreturn {summary,impact,comparison}})()',
                         'const renderKit = (() => {\n' + surfaces +

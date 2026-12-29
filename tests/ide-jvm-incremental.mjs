@@ -66,6 +66,55 @@ try{
   assert.deepEqual(io.status,['fulfilled','rejected','fulfilled','fulfilled','fulfilled'])
   assert.deepEqual(io.race,['class File0 {}','rejected','class File2 {}'])
   assert.ok(io.shared&&io.legacy&&io.malformed.every(Boolean))
+  const cache=await p.evaluate(()=>{
+    const {EditBuffer,jvmIndex:idx}=window.fixture
+    const cases={
+      'core/Maths.java':'package core;\n/** PRIVATE_DOC */\npublic final class Maths { public static double power(double n){ return n * 782098235; }\n'+
+        ' public static double power(double n, int times) { return n*times; } static final String secret = "PRIVATE_LITERAL";\n'+
+        ' public static void main(String[] args) { System.out.println(power(2)); } }',
+      'app/Launch.java':'package app;\nimport static core.Maths.power;\nclass Launch { double go(double x) { return power(x) + power(x,2); } }',
+      'app/Helper.kt':'package app\nimport core.Maths\nclass Helper { fun measure(n: Double) = Maths.power(n, 2) }\n'+
+        'val secret = "PRIVATE_KOTLIN" // PRIVATE_COMMENT\nfun main() = println(Maths.power(2.5))',
+      'app/build.gradle.kts':'plugins { java }\ndependencies { implementation("PRIVATE_GRADLE") }'
+    }
+    const cold=idx.combine(new Map()),warm=idx.combine(new Map()),rejected=[]
+    for(const [path,text] of Object.entries(cases)){
+      const meta={size:new TextEncoder().encode(text).length,diskStamp:'unchanged-'+path}
+      const doc=Object.assign(new EditBuffer(path,text),meta)
+      const unseen={path,...meta,loaded:false,rev:0}
+      const file=idx.index(doc),packet=idx.serialize(file)
+      if(!packet)throw Error('Could not cache '+path)
+      const json=JSON.stringify(packet)
+      if(json.includes('PRIVATE_')||json.includes('782098235')||json.includes(text))throw Error('Leaked source in '+path)
+      const copy=idx.deserialize(unseen,JSON.parse(json))
+      if(!copy?.cached||copy.units!==doc.source.length||copy.tokens.length!==file.tokens.length)throw Error('Wrong counts for '+path)
+      if(!idx.deserialize({path,text,loaded:true,rev:0},packet))throw Error('Rejected matching source')
+      const wrong=text.replace(/[a-z]/,'X')
+      for(const test of [{...unseen,path:'Moved.java'},{...unseen,size:1},{...unseen,diskStamp:''},{...unseen,rev:1},
+        {path,text:wrong,loaded:true,rev:0}])rejected.push(!idx.deserialize(test,packet))
+      for(const change of [{version:0},{ids:[0]},{count:1000000000},{count:-1},{decls:[null]},{imports:[[1,2,3,4]]},
+        {ids:[0,0,1,'<script>','',-1]},{ids:[0,0,1,'safe','',-1,0,0,1,'twice','',-1]}])
+        rejected.push(!idx.deserialize(unseen,{...packet,...change}))
+      idx.update(cold,path,file,text)
+      idx.update(warm,path,copy)
+    }
+    const inspect=db=>({
+      entries:db.entries.map(x=>x.name),tokens:db.tokens,units:db.units,
+      declarations:db.symbols.map(d=>[d.path,d.word,d.start,d.end,d.name,d.runnable,d.params.map(p=>p.name)]),
+      usages:db.symbols.filter(d=>d.word==='power').map(d=>idx.usages(db,d))
+    })
+    const before=inspect(cold),after=inspect(warm)
+    const path='app/Helper.kt',doc=new EditBuffer(path,cases[path])
+    idx.update(warm,path,idx.index(doc),doc.source)
+    const hydrated=warm.units===cold.units&&warm.tokens===cold.tokens&&!warm.files.get(path).cached
+    idx.update(warm,path,null)
+    idx.update(cold,path,null)
+    const removed=warm.units===cold.units&&warm.tokens===cold.tokens&&!warm.names.has('Helper')
+    return {before,after,rejected:rejected.every(Boolean),hydrated,removed}
+  })
+  assert.deepEqual(cache.after,cache.before)
+  assert.ok(cache.before.usages.every(s=>s.length>=3))
+  assert.ok(cache.rejected&&cache.hydrated&&cache.removed)
   const compiler=await p.evaluate(()=>{
     const {EditBuffer,jvmIndex:idx}=window.fixture
     const db=idx.combine(new Map()),files=['Motion.kt','Use.kt']
@@ -90,8 +139,15 @@ try{
     const plan=idx.renamePlan(db,selected.target,selected.sites,'bounce')
     const local=idx.renamePlan(db,parameter.target,parameter.sites,'velocity')
     const row=[1,[0,plan.edits[files[0]].indexOf('bounce')],[1,importAt],[1,plan.edits[files[1]].lastIndexOf('bounce')]]
-    const accept=(methods,overrides={})=>idx.matchesCandidate(plan,[{...packet,methods,...overrides}])
+    const peers=[
+      [1,[0,plan.edits[files[0]].lastIndexOf('tap')],[1,plan.edits[files[1]].indexOf('app.tap')+4],[1,plan.edits[files[1]].lastIndexOf('tap')]],
+      [2,[0,plan.edits[files[0]].indexOf('n: Int')],[0,plan.edits[files[0]].indexOf('n * 2')],[1,plan.edits[files[1]].indexOf('n = 3')]]
+    ]
+    const accept=(methods,overrides={})=>idx.matchesCandidate(plan,[{...packet,methods:[...methods,...peers],...overrides}])
     const errors=[
+      accept([row],{methods:[row]}),
+      accept([row],{methods:[row,[...peers[0],peers[1][3]],peers[1].slice(0,3)]}), // A separate reference rebound silently.
+      accept([row],{interop:{version:1,foreign:[]}}),
       accept([row],{files:[files[0]]}),accept([row],{files:['Wrong.kt',files[1]]}),
       accept([row],{language:'Java'}),accept([row,row]),accept([row,[2,[1,1],row[3]]]),
       ...[null,[],[1,row[1]],[0,...row.slice(1)],[2,...row.slice(1)],row.slice(0,3),
@@ -100,6 +156,8 @@ try{
           [1,row[1],row[2],[null,row[3][1]]]].map(bad=>accept([bad]))
     ]
     const verified=accept([row])&&idx.matchesCandidate(local,[{...packet,methods:[
+      [1,[0,local.edits[files[0]].indexOf('tap')],[1,importAt,1],[1,site]],
+      [1,[0,local.edits[files[0]].lastIndexOf('tap')],[1,importAt,1],[1,local.edits[files[1]].lastIndexOf('tap')]],
       [2,[0,local.edits[files[0]].indexOf('velocity')],[0,local.edits[files[0]].lastIndexOf('velocity')],
         [1,local.edits[files[1]].indexOf('velocity')]]
     ]}])
@@ -113,6 +171,46 @@ try{
   assert.equal(compiler.edits['Motion.kt'],'package app\nfun bounce(n: Int) = n * 2\nfun tap(n: Double) = n * 3')
   assert.equal(compiler.edits['Use.kt'],'package ui\nimport app.bounce\nimport app.tap\nfun show() = "tap = ${bounce(n = 3)}"\nval value = tap(2.5)')
   assert.equal(compiler.parameter['Use.kt'],'package ui\nimport app.tap\nfun show() = "tap = ${tap(velocity = 3)}"\nval value = tap(2.5)')
+  const extraction=await p.evaluate(()=>{
+    const {EditBuffer,jvmIndex:idx}=window.fixture
+    const source='class Motion { static int gain(int value) { var factor = 2; return value * factor + value; } }'
+    const path='Motion.java',doc=new EditBuffer(path,source),db=idx.combine(new Map())
+    idx.update(db,path,idx.index(doc),doc.source)
+    const offset=part=>source.indexOf(part),start=offset('value *'),factor=offset('factor +'),last=offset('value;')
+    const end=last+5,selection={path,start,end},current=()=>true
+    const packet={language:'Java',files:[path],bodies:[[0,offset('gain'),offset('static'),source.length-2,1]],
+      methods:[[1,[0,offset('gain')]],[2,[0,offset('value')],[0,start],[0,last]],[2,[0,offset('factor')],[0,factor]]],
+      selection:[[0,start,end,1],[start,1],[factor,1],[last,1]]}
+    idx.bindMethods(db,packet,current)
+    const info=idx.extractionInfo(db,selection),plan=idx.extractionPlan(db,info,'adjust')
+    const text=plan.edits[path],call=text.indexOf('adjust'),decl=text.lastIndexOf('adjust')
+    const left=text.indexOf('(',decl),p=text.indexOf('value',left),q=text.indexOf('factor',p),right=text.indexOf(')',q)
+    const arg1=text.indexOf('value',call),arg2=text.indexOf('factor',call)
+    const a=text.indexOf('value *'),b=text.indexOf('factor +'),c=text.indexOf('value;')
+    const after={language:'Java',files:[path],selection:[[0,a,c+5,1],[a,1],[b,1],[c,1]],
+      methods:[[1,[0,offset('gain')]],[2,[0,offset('value')],[0,arg1]],[2,[0,offset('factor')],[0,arg2]],
+        [1,[0,decl],[0,call]],[2,[0,p],[0,a],[0,c]],[2,[0,q],[0,b]]],
+      signatures:[[[0,decl],[left,right,[left+1,p+5,p,1],[p+7,q+6,q,1]],
+        [0,call,call+6,arg2+6,[arg1,arg1+5,0,1,0],[arg2,arg2+6,1,1,0]]]]}
+    const check=overrides=>idx.matchesCandidate(plan,[{...after,...overrides}])
+    const invalid=[check({selection:null}),check({selection:[]}),check({selection:[[0,a,c+5,1]]}),
+      check({selection:[[0,a,c+5,2],...after.selection.slice(1)]}),
+      check({selection:[[0,a,c+5,1],[a,2],[b,1],[c,1]]}),
+      check({selection:[[0,a,c+5,1],[a,1],[b,1],[c,1],[c,1]]}),
+      check({selection:[[0,a,c+5,1],[a,1],[b,1],[c,1],[c+6,1]]}),
+      check({selection:[[0,a,c+5,1],[a,1],[b,1],[c,1.5]]}),
+      check({methods:[...after.methods.slice(0,4),[2,[0,p],[0,b]],[2,[0,q],[0,a],[0,c]]]}),
+      check({methods:[...after.methods.slice(0,1),[2,[0,offset('value')],[0,arg2]],[2,[0,offset('factor')],[0,arg1]],...after.methods.slice(3)]}),
+      check({signatures:[]})]
+    const throws=f=>{try{f();return false}catch{return true}}
+    const rejected=throws(()=>idx.extractionInfo(db,{...selection,start:start+1}))&&
+      throws(()=>idx.extractionPlan(db,info,'gain'))&&throws(()=>idx.extractionPlan(db,info,'name()'))&&
+      throws(()=>idx.extractionPlan(db,info,'class'))
+    return {valid:check({}),invalid:invalid.every(v=>!v),rejected,unchanged:doc.source===source,text}
+  })
+  assert.ok(extraction.valid&&extraction.invalid&&extraction.rejected&&extraction.unchanged)
+  assert.ok(extraction.text.includes('return adjust(value, factor);'))
+  assert.ok(extraction.text.includes('private static int adjust(int value, int factor) { return value * factor + value; }'))
   const report=await p.evaluate(async()=>{
     const {S,jvm,jvmIndex,current,EditBuffer,checkProject}=window.fixture
     const ensure=(value,why)=>{if(!value)throw Error(why)}
@@ -193,7 +291,10 @@ try{
     const overflow=new EditBuffer('Overflow.java','class Overflow {}')
     docs.set(overflow.path,overflow);jvm.refreshListing()
     await checkProject()
-    ensure(jvm.status()==='Partial index'&&jvm.indexStats.files===n,'Exceeding limit did not report a partial index')
+    ensure(jvm.status()!=='Partial index'&&jvm.indexStats.files===n+1,'Index stopped at the old limit')
+    S.space.truncated=true;jvm.refreshListing()
+    await checkProject()
+    ensure(jvm.status()==='Partial index'&&jvm.indexStats.files===n+1,'Truncated folder did not report a partial index')
     const warm=a=>a.sort((x,y)=>x-y)[Math.floor(a.length*.95)]
     return {files:n,declarations,coldMs:Math.round(cold.ms),incrementalP95Ms:+warm(times).toFixed(2),
       checkWithUiP95Ms:+warm(totals).toFixed(2),edits:times.length}

@@ -2,7 +2,7 @@
 
 Open **Run → CPU, memory and allocation profiler**. The first visit opens the recorder for the current editor. If a report is already open, choose **New recording**.
 
-Cradle profiling and report viewing run offline. On macOS, a local JDK 21 or newer adds Java Flight Recorder (JFR) for Java, Kotlin and Gradle applications. The Windows and browser editions can open the same exported reports.
+Cradle profiling and report viewing work offline. The Mac and Windows desktop editions use a local JDK 21 or newer for Java Flight Recorder (JFR), heap analysis and Java, Kotlin or Gradle launches. The Mac edition also supports native Cradle measurements with the bundled compiler and Apple Command Line Tools. All editions open the same exported reports.
 
 ## Time a Cradle function
 
@@ -11,17 +11,33 @@ Save these two functions in `Motion.cradle`.
 ```cradle
 const transfer = (speed: number, rebound: number) -> number -> abs(speed) * rebound
 const main = () -> number -> transfer(-8, 0.95)
+export { transfer, main }
 ```
 
 1. Open the checked project, select the **transfer** function, enter `-8` and `0.95`, then choose **Record**. Text arguments are literal. Numbers, lists and records accept JSON.
 2. **Automatic** uses a direct WebAssembly export when the scalar call agrees with a reference invocation. Other calls run through the compiler worker. To measure dispatch explicitly, select **Compiler worker**. Direct WebAssembly mode shows an error for unsupported exports.
 3. Change the calculation, record it again with the same inputs and choose the earlier run in **Compare recording**. Use the same engine for both runs. Impulse checks the entry point and engine. Inputs stay private, so matching workloads are up to you.
 
-Every measurement has a fresh worker. The worker compiles the project, checks it, warms up, calibrates a batch size and times repeated calls. Functions with effects, including Latch mutations, cannot be repeated. Canceling terminates that isolated worker.
+The browser engines use a fresh worker for each recording. The worker compiles the project, checks it, warms up, calibrates a batch size and times repeated calls. Functions with effects, including Latch mutations, cannot be repeated. Canceling terminates that isolated worker.
 
 **Median**, **P95** and **throughput** describe warmed batches, including the call boundary. P95 is a percentile of batch means. Compiler memory measures the reserved WebAssembly memory of the compiler after timing. It says nothing about retained application objects.
 
 **Operations** and **Calls** come from one separate interpreter trace. Data functions show expression hits. These counts help locate repeated work. They do not assign measured time to individual functions. The time selection changes the batch summary and leaves that separate trace intact. Truncated traces carry a warning.
+
+### Profile a native Cradle executable on a Mac
+
+1. In **Execution engine**, select **Native executable · Apple Clang**. Choose an export such as `transfer` above. Enter `-8` and `0.95`, then choose **Record**. Eligible exports take up to 64 numbers or booleans and return one number or boolean. Keep the workload deterministic. Impulse rejects service calls, shared state and parallel effects. Simulation and host math are supported.
+2. Confirm **Build and profile** for code you trust. Impulse sends a snapshot of the checked workspace, including unsaved edits, to its local compiler. The temporary executables run with your account’s permissions. Source input is limited to 64 projects and 1 MiB in total. The profiler accepts no executable path from the project.
+3. Compare **Wall time** and **Process CPU time** in the batch chart. Drag across batches to inspect a period. **Peak resident** covers the whole release process, including the measurement loop. The release build time includes compiling the object and linking the executable. Preparation and the separate diagnostic build are excluded.
+4. Under **CPU samples**, inspect individual functions. Choose **Expression sites** to see the exact recorded range when debug information is available. Use **Go to source** to select the expression in the editor. Nested expressions can start at the same column, so check their end positions and the highlighted snippet. A function name without a range means the location resolves only to its declaration.
+
+Impulse uses strict arithmetic and one lane. The release executable warms up, calibrates toward 6 ms batches and times up to 160 batches over a target of 650 ms. Each batch contains the same number of calls. The CPU measurement includes process time from the surrounding clock reads. Very fast functions can spend much of their time crossing the call boundary.
+
+A separate optimized build preserves frame pointers and debug information. It records up to 2,048 samples over about one second. The operating system determines the actual sampling rate. Impulse checks that both builds returned the same bits on their last call and resolves compiler-generated positions against the same checked revision. Samples in system code, the measurement loop or unresolved instructions stay in the denominator. Batch selection changes timing statistics only.
+
+The flame graph and tree combine live callers with inline calls reported by Apple's symbol reader. A sample can contain both kinds of calls. Impulse follows up to 32 stack frames per interruption and resolves up to 8,192 distinct instruction positions. It keeps at most 128 frames per combined path and 10,000 additional caller frames across the report. The sampled leaf takes priority when a limit is reached. Watch for incomplete paths. Compiler optimizations, interruptions during a call transition and missing debug information can hide callers even on a short path.
+
+Open the same exported report offline to inspect timing and sample counts without compiling anything. Exports include function names and expression byte ranges. They omit instruction addresses, binaries, arguments, results and source. Check the source revision before following a link from an imported report.
 
 ## Profile a JVM application
 
@@ -34,10 +50,51 @@ The target can exit normally. Long-running targets launched this way are stopped
 | Java stacks | JFR execution samples, requested every 5 ms. A sample count is neither an invocation count nor elapsed time. |
 | Native stacks | JVM frames sampled at native method boundaries. Native waits may also appear. |
 | Allocation sites and Object types | JFR object allocation sample weights, requested at up to 300 samples per second. Bytes estimate allocation traffic. |
+| Thread activity | Java and native samples, estimated allocation, completed waits and monitor contention grouped by thread ID and time bin. |
 | Threads & locks | Completed monitor entries, monitor waits, parks and sleeps of at least 1 ms. The recorded duration is clipped to the selected interval. |
+| File & socket I/O | Completed reads and writes with duration, byte count, thread and stack. Impulse asks JFR for operations lasting at least 1 ms. Imported or concurrent recordings may use a different threshold. |
 | Memory & GC | JVM user and system CPU load across processors, resident memory, used heap before and after GC, collection counts and recorded GC pause durations. CPU and resident readings are requested every 200 ms. |
 
-CPU load and memory are process-wide. The thread filter applies to stacks and waits. Heap readings only occur at collections. Peak resident memory and heap refer to the highest recorded observations. The last after-GC value is a useful comparison when the same workload collects in both runs.
+CPU load and memory are process-wide. The thread filter applies to stacks, waits and I/O. For more than 512 choices, type a thread ID or class name and press Enter. Clear the field to include all choices. Heap readings only occur at collections. Peak resident memory and heap refer to the highest recorded observations. The last after-GC value is a useful comparison when the same workload collects in both runs.
+
+### Record an already running service
+
+1. Set the recording duration. Choose **Attach to JVM** and select the process by PID and main class in the desktop window. Impulse lists local Java processes running under your account. The JDK must include `jps`, `jcmd` and JFR, and the target must allow attachment.
+2. Confirm the recording and exercise the slow path. The existing application keeps running after collection. Canceling asks the JVM to stop just the recording started by Impulse. The viewer shows the span of observed events. A wait that began before attachment can extend this span.
+3. Select **Object types**, choose a class, and click **View allocation sites**. **Allocated class** restricts the timeline, stacks, flame graph and call tree to samples of this exact type. **Reset filters** restores all classes and threads.
+
+Use **Open JFR** to read an existing, complete local `.jfr` file up to 96 MiB with up to an hour of supported events. Impulse analyzes a private copy, keeping the original untouched. Long recordings use wider bins. The recording settings determine the available events, sampling periods and stack depths. Check that the code in your editor matches the recorded revision before following source links.
+
+### Investigate heap growth
+
+With the service running, choose **Heap histogram**, select its PID and confirm **Count objects**. Counting can pause the service. Repeat after exercising the workload and choose the first snapshot under **Compare recording**. Confirm you chose the same process each time. Reports are paired by displayed entry name, which multiple processes can share.
+
+Sort by **Δ size** or **Δ objects** and choose **Grew in size**, **Shrank in size**, **Added classes** or **Removed classes**. Select a class to inspect its earlier count, shallow size and source declaration when available. **Project only** includes classes and arrays matched to an unambiguous source declaration. When another JFR recording of the same target sampled the class, **View allocation sites** opens those samples.
+
+The JDK histogram counts all objects, including unreachable objects awaiting collection. Each size covers the object itself and excludes its references. The report groups matching binary names across class loaders and omits object contents. Growth alone cannot establish a leak or identify which individual objects survived. On exceptionally large heaps the viewer keeps up to 16,000 of the largest classes, labels incomplete results and disables comparison.
+
+### Find what keeps an object alive
+
+On desktop, choose **Open HPROF** and select an existing, uncompressed HotSpot `.hprof` dump. Impulse reads a private temporary copy. Heap dumps can contain credentials and complete application data. Keep the original local and open only files you trust.
+
+1. In **Dominators**, filter by class name or report row number. Select an object to inspect how much it holds directly and how much depends on it. Select **Project only** for types matched to your project.
+2. Follow the immediate dominator to see the closest object every recorded route from a garbage collection (GC) root must cross. An object can have several direct references yet only one immediate dominator. Inspect its largest dominated children to see what would lose its path to the roots if that object disappeared.
+3. Follow **Shortest path toward a GC root** to inspect one concrete chain of references, including static fields and array elements. Other paths may exist. **Back to previous selection** retraces the inspection. **Go to source** opens a matching class declaration.
+4. In **Classes**, compare two dumps of the same workload. Both reports need complete class lists and matching ID widths. Class names combine loaders. Rows such as `#2` identify objects only within one report. The comparison uses class names, so it cannot establish that a particular object survived.
+
+**Reading the sizes.** Own payload counts the serialized instance fields or array elements, using the dump's four- or eight-byte ID width for references. Class objects contribute zero own payload. Actual heap sizes can differ because of compressed references, JVM headers and alignment. [OpenJDK heap dump format](https://github.com/openjdk/jdk21u/blob/master/src/hotspot/share/services/heapDumper.cpp)
+
+Retained payload adds the reachable objects dominated by a row, including the row itself. For example, if two holders share an array and one owner dominates both, the owner retains the shared array once. Neither holder retains the shared array individually. A class total combines its instances' dominated subtrees, counting overlaps within that class only once. Different classes can cover the same objects, so adding class totals double-counts some memory.
+
+**Graph details** reports unresolved references, skipped links and truncated paths. The analysis models runtime class and loader links, excludes `java.lang.ref.Reference.referent`, and ignores unresolved targets. Unrecorded or excluded references can change ownership. Unreachable objects contribute only to class counts and own payload.
+
+The reader accepts a single unsegmented or segmented HPROF 1.0.1 or 1.0.2 dump up to 256 MiB. It rejects graphs above 1.5 million objects, 8 million links, 500,000 roots, 65,536 classes or 1.5 million fields. It calculates dominance on the full accepted graph. The shareable summary keeps up to 2,000 largest reachable objects, 3,000 class groups and 18,000 linked inspection rows, including up to 12 leading children per primary object. A warning identifies missing paths. Object contents, original object IDs, field names and file paths stay out of the summary.
+
+### Compare activity across threads
+
+1. Open **Thread activity**. Select **Allocation** to rank threads by estimated allocated bytes, or **Entry** for time waiting to enter a synchronized section. The upper timeline follows the selected signal.
+2. Hover a strip to see each observation in that time bin. The five colors have separate scales, each shared by every visible thread. A blank interval means JFR captured no relevant event. The thread could still be running. Entry time already contributes to total wait.
+3. Select a thread and use **Focus peak bin** to isolate its busiest interval for the selected signal. Choose a measure in the right pane to inspect that thread's stacks, or a leaf frame to follow its callers. **Thread activity** brings you back to the earlier thread filter. The comparison trace covers all baseline threads because thread IDs may differ between runs.
 
 ### Follow a stall
 
@@ -45,19 +102,44 @@ Select **Threads & locks**, choose **Monitor entry**, then sort by **Monitor con
 
 A park can be intentional. A timed-out monitor wait might be ordinary polling. Multiple threads can wait at once, so summed wait time can exceed wall time. Events still in progress when the recording ends may be missing.
 
+## Follow a slow read back to the caller
+
+1. Open **File & socket I/O**, select **Socket read** and order events by **Longest first**. The right pane shows the thread, start and finish times, byte count and call stack. An EOF marker indicates the end of a file or stream.
+2. Choose **Focus interval** to select the thread, operation and time bins containing the event. **Go to source** opens the nearest matching project frame. **View callers** follows recorded paths through that method.
+3. Choose **Bytes transferred** or **I/O operations** to compare traffic with latency. Open **Hotspots**, **Flame graph** or **Call tree** to group these events by stack. A zero-byte read still counts as an operation.
+
+Impulse assigns the entire operation to its finish time. A read that ends just inside a selection contributes its full duration, even if it began earlier. Concurrent operations can overlap. Only the operations JFR captured are visible, so the byte count can be lower than total application traffic. A long socket read can reflect time spent waiting for the sender.
+
 ## Explore a recording
 
-- Drag across the timeline to isolate an interval. Use the arrow keys, Home or End to select a bin, Shift to extend the range and Enter to reset it. A comparison plots the complete baseline at normalized width.
+- Drag across the timeline to isolate an interval. Use the arrow keys, Home or End to select a bin, Shift to extend the range and Enter to reset it. **Zoom selection** enlarges the interval. **Earlier** and **Later** move it by half a window. **Full timeline** preserves your selection as it zooms out. A comparison aligns runs by relative progress. Its totals continue to use the full baseline.
 - Sort **Hotspots** by self or inclusive weight. Self counts samples ending at a frame. Inclusive counts each stack containing the method once, including recursion. The change column compares self share in percentage points against the full baseline.
 - In **Flame graph**, choose a frame to zoom. Width represents inclusive weight. Use the breadcrumbs to go back. Switch **From callers** to **From leaves** to trace a costly leaf back through its callers.
 - **Call tree** preserves each level of recursion. **Branch** covers the whole subtree. **Ends here** counts stacks ending at that node in the chosen direction. Use left and right to collapse or expand, up and down to move. **Expand hottest path** follows the largest child at each level.
+- In the inspector, choose **View callers** or **View callees** to start the tree at that method. JVM matches use the class, method and signature, so overloads stay separate. Each stack contributes once, starting at the innermost matching frame. **Self only** keeps stacks that end there. Hotspots show all frames on matching stacks. **All methods** removes the method filter. Cradle stack filters apply to the separate trace, and the timing chart continues to measure whole calls.
 - Choose a method, an observed line or a caller in the inspector, then **Go to source**. Impulse refuses jumps into changed live source. Imported reports are matched against the current project, so verify the revision yourself. Ambiguous JVM package and file matches are skipped.
+
+### Find a costly source line
+
+1. Choose a JVM method in **Hotspots**. The line table in the inspector ranks its observed lines by self weight, with a bar for inclusive weight. A single recursive sample can touch two different lines. Each line counts once even if the same stack visits it repeatedly.
+2. Choose a row, or change **Methods** to **Source lines**. This groups stacks by class, method signature and line number. Missing line information stays in its own group. Changing the grouping clears the current path filter.
+3. Use **View callers** to trace just that line through its callers. **Self only** narrows the tree to stacks ending on the selected line. Choose **Show whole method** to return to the method and see the other observed lines.
+
+### Check what changed
+
+Record the same entry point with the same inputs and engine twice. Open the later recording, select the earlier one under **Compare recording**, and choose **Changes**. Impulse stores no argument values, so verify comparable inputs yourself. For imported files, check the application and event settings too.
+
+- Select **Self** for work ending at a method or **Inclusive** for work anywhere below it. Each side shows the raw amount and its share of that run's total. The bars point left for decreases and right for increases. The default order puts the largest share movements first.
+- Select **Increases** and **≥ 5 pp** to find rises of at least five percentage points. If a method went from 20 of 100 samples to 30 of 120, its share increased from 20% to 25%, a five-point rise. The method could have stayed equally fast while another method got faster. Repeat before drawing a conclusion.
+- **Only current** and **Only baseline** mean the frame appeared in just one recording. Sampling may miss infrequent work. A line comparison needs matching line numbers across revisions. Compare methods when edits shifted code.
+- An interval or thread filter narrows the current run only. The baseline uses the whole run across all threads. Category, class and path filters apply on both sides. If either total is zero, the view explains why there is no comparable share.
+- For warmed Cradle calls, **Review at** sets a separate threshold for the median time change. Impulse flags a possible slowdown or speedup only with at least eight timed batches on each side, a median change meeting the threshold, and disjoint middle halves of the batch means. These are exploratory signals. Recheck with the same workload and system load.
 
 ## Keep or share a report
 
 Impulse keeps the latest six reports in memory until the workspace changes. **Export recording as JSON** writes a bounded summary. **Open JSON** accepts exported reports up to 4 MiB. Reports contain symbol and class names, stack paths, line numbers and aggregate measurements. Treat names as potentially private.
 
-The profiler omits arguments, return values, locals, source, console output and thread names. A launched JVM records into a private temporary directory. Impulse removes those files after analysis, cancellation or a handled failure. The JFR reader accepts a limited set of event fields. Any dropped events or truncated paths reduce coverage.
+The profiler omits arguments, return values, locals, source, console output and thread names. I/O reports exclude file paths, socket hosts, addresses, ports and payloads. Raw JFR files can include paths and network metadata, including in other recordings running on the same JVM. Impulse uses a private temporary directory and removes its own files after analysis, cancellation or a handled failure. The reader accepts a limited set of event fields and keeps up to 6,000 waits and 6,000 I/O events. Any dropped events or truncated paths reduce coverage.
 
 ## Verify locally
 
@@ -75,8 +157,25 @@ work="$(mktemp -d)"
 xcrun swiftc -swift-version 5 -parse-as-library \
   native/ide/Workspace.swift native/ide/JVMTools.swift native/ide/Profiler.swift \
   native/ide/tests/ProfilerFixtures.swift -o "$work/check"
+export IMPULSE_PROFILE_EXTRA_DIR="$work/external"
 "$work/check" --write-report "$work/recording.json"
 IMPULSE_PROFILE_JSON="$work/recording.json" node tests/ide-profiler.mjs
 ```
 
-The browser test opens that measured report offline and replays it through the Mac bridge contract. It exercises filtering, source navigation, comparison, range selection, malformed input and JSON export. Timing and sample counts vary on every run.
+To include native Cradle during that run, export `IMPULSE_PROFILE_COMPILER` with the absolute path of a trusted local compiler before running the fixture. To verify only the native Cradle integration, use the same Swift build and run these commands instead.
+
+```sh
+export IMPULSE_PROFILE_COMPILER="/absolute/path/to/cradle"
+export IMPULSE_PROFILE_NATIVE_DIR="$work/native"
+"$work/check" --write-native "$IMPULSE_PROFILE_NATIVE_DIR"
+unset IMPULSE_PROFILE_EXTRA_DIR IMPULSE_PROFILE_JSON
+node tests/ide-profiler.mjs
+```
+
+The native fixture compiles two simulations and a connected boolean export. It checks timing, CPU sampling across a non-inlined call, expression mapping, privacy, cancellation and malformed inputs. The browser test follows the sampled caller and verifies that selecting a sample highlights the corresponding UTF-8 source expression.
+
+The external fixture attaches only to a test JVM it starts itself. It waits for a controlled change from 2,048 to 6,144 instances, checks the shallow byte increase, verifies the target survives cancellation and imports a saved recording. The I/O checks write and read 11 bytes through a temporary file and a loopback socket. The exported report must contain the observed counts and omit the private fixture path and payload. Leave `IMPULSE_PROFILE_EXTRA_DIR` unset to skip external tests.
+
+The heap fixture checks graph dominance against a separate reachability calculation on 18,000 seeded graphs and a chain of 1.5 million objects. It then reads a real JDK heap dump containing a cycle, inherited fields, shared and exclusive arrays, and a weak reference. The browser test verifies the owner's expected payload and opens its declaration from the shortest path.
+
+The browser test opens the measured reports offline and replays them through the desktop bridge contract. It exercises filtering, source navigation, comparison, range selection, malformed input and JSON export. Timing and sample counts vary on every run.

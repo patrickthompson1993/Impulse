@@ -39,7 +39,7 @@ async function dispatch(id) {
     if(id==='repository'||id==='conflicts')return await openRepository(id==='conflicts'?'Conflicts':'')
     if(id==='connections')return await openConnections()
     if(id==='profiler')return await profiler.open()
-    if(id==='services'||id==='database')return await services.open(id)
+    if(id==='services'||id==='database'||id==='httpClient')return await services.open(id)
     if(['plugins','newPlugin','tryPlugin','inspectPlugin','inspectProject'].includes(id)||id.startsWith('plugin.'))return await plugins.action(id)
     if(id==='newShell')return await macTerminal.open()
     if(jvm.handles(id))return await jvm.action(id)
@@ -199,7 +199,7 @@ async function boot(){
   const prior=storage.get('recent')
   let recent=null
   if(!startup&&prior)recent=await savedProjects('get',prior).catch(()=>null)
-  const example=({'#java':'Java','#kotlin':'Kotlin','#gradle':'Gradle','#arrows':'Arrows','#live-ui':'Live UI','#website':'Website'})[location.hash]
+  const example=({'#java':'Java','#kotlin':'Kotlin','#gradle':'Gradle','#maven':'Maven','#arrows':'Arrows','#live-ui':'Live UI','#website':'Website'})[location.hash]
   const initial=startup||(example&&EMBED.starters[example]?(recent?.name===example?restoreProject(recent):Object.assign(sampleSpace(example),{id:'local:'+example+':'+crypto.randomUUID()})):(recent?restoreProject(recent):sampleSpace()))
   await mountWorkspace(initial,!startup&&!recent)
   window.addEventListener('resize',()=>{applySizes();hideMenu();clearAssist()})

@@ -12,8 +12,8 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FILES: usize = 10_000;
-const MAX_ENTRIES: usize = 60_000;
+const MAX_FILES: usize = 50_000;
+const MAX_ENTRIES: usize = 200_000;
 const CHANGED: &str =
     "This item changed on disk. Refresh the project and compare it with your edits.";
 const BAD_PATH: &str =
@@ -104,6 +104,8 @@ pub(crate) fn source(path: &str) -> bool {
             | "yaml"
             | "yml"
             | "sql"
+            | "http"
+            | "rest"
             | "rs"
             | "swift"
             | "py"
@@ -130,7 +132,7 @@ fn ordinary(meta: &Metadata) -> bool {
 
 /// On Windows each directory remains open without FILE_SHARE_DELETE while
 /// its descendants are accessed. Never traverse a reparse point.
-fn pinned(path: &Path, directory: bool) -> Result<File, String> {
+pub(crate) fn pinned(path: &Path, directory: bool) -> Result<File, String> {
     let meta = fs::symlink_metadata(path).map_err(error)?;
     if !ordinary(&meta)
         || if directory {
@@ -182,22 +184,97 @@ fn pinned(path: &Path, directory: bool) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_file(path: &Path) -> Result<String, String> {
+// A cache hit is useful only when we have both a stable file identity and
+// change information. A directory timestamp alone can miss a replacement.
+// Never substitute this metadata for the version checked by replace_with.
+#[cfg(windows)]
+fn disk_stamp(file: &File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+    let handle = HANDLE(file.as_raw_handle());
+    let mut identity = BY_HANDLE_FILE_INFORMATION::default();
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: both buffers are exactly the size of the Win32 structures and
+    // the borrowed File owns the handle until both calls have finished.
+    unsafe {
+        GetFileInformationByHandle(handle, &mut identity).ok()?;
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .ok()?;
+    }
+    if info.ChangeTime <= 0
+        || info.LastWriteTime <= 0
+        || (identity.nFileIndexLow == 0 && identity.nFileIndexHigh == 0)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}:{}:{}:{}:{}:{}",
+        identity.dwVolumeSerialNumber,
+        identity.nFileIndexHigh,
+        identity.nFileIndexLow,
+        identity.nFileSizeHigh,
+        identity.nFileSizeLow,
+        info.CreationTime,
+        info.LastWriteTime,
+        info.ChangeTime
+    ))
+}
+
+#[cfg(unix)]
+fn disk_stamp(file: &File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some(format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ))
+}
+
+fn jvm_source(path: &str) -> bool {
+    path.rsplit('/').next() == Some("pom.xml")
+        || path.rsplit_once('.').is_some_and(|(_, extension)| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "java" | "kt" | "kts" | "gradle"
+            )
+        })
+}
+
+fn read_snapshot(path: &Path) -> Result<(String, Option<String>), String> {
     let input = pinned(path, false)?;
     if input.metadata().map_err(error)?.len() > MAX_BYTES {
         return Err("Choose a text file up to 4 MB.".into());
     }
+    let before = disk_stamp(&input);
     let mut text = String::new();
-    input
+    (&input)
         .take(MAX_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|_| "Choose a UTF-8 text file.")?;
     if text.len() > MAX_BYTES as usize || text.contains('\0') {
         return Err("Choose UTF-8 text up to 4 MB.".into());
     }
-    Ok(text)
+    if before != disk_stamp(&input) {
+        return Err(CHANGED.into());
+    }
+    Ok((text, before))
 }
-fn version(text: &str) -> String {
+
+fn read_file(path: &Path) -> Result<String, String> {
+    read_snapshot(path).map(|p| p.0)
+}
+pub(crate) fn version(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
@@ -287,7 +364,13 @@ impl Listing {
                     self.truncated = true;
                 }
             } else if meta.is_file() && meta.len() <= MAX_BYTES && source(&path) {
-                self.files.push(json!({"path":path,"size":meta.len()}));
+                let mut row = json!({"path":path,"size":meta.len()});
+                if jvm_source(&path) {
+                    if let Ok(file) = pinned(&entry.path(), false) {
+                        row["diskStamp"] = json!(disk_stamp(&file));
+                    }
+                }
+                self.files.push(row);
             }
         }
         Ok(())
@@ -309,7 +392,7 @@ pub struct Workspace {
 }
 
 #[cfg(windows)]
-fn local_drive(path: &Path) -> Result<(), String> {
+pub(crate) fn local_drive(path: &Path) -> Result<(), String> {
     use std::path::{Component, Prefix};
     if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
     {
@@ -396,9 +479,9 @@ impl Workspace {
         list.scan(&self.root, "")?;
         if !self.selected.is_empty() && !list.files.iter().any(|f| f["path"] == self.selected) {
             let file = self.root.join(&self.selected);
-            if let Ok(text) = read_file(&file) {
+            if let Ok((text, stamp)) = read_snapshot(&file) {
                 list.files
-                    .push(json!({"path":self.selected,"size":text.len()}));
+                    .push(json!({"path":self.selected,"size":text.len(),"diskStamp":stamp}));
             }
         }
         list.files
@@ -446,7 +529,8 @@ impl Workspace {
             for item in paths {
                 let rel = item.as_str().ok_or(BAD_PATH)?;
                 let data = json!({"root":args["root"],"path":rel});
-                let result = self.request("read", &data)
+                let result = self
+                    .request("read", &data)
                     .unwrap_or_else(|message| json!({"path":rel,"error":message}));
                 let bytes = result["text"].as_str().map_or(0, str::len);
                 if !files.is_empty() && size + bytes > 1_048_576 {
@@ -468,8 +552,10 @@ impl Workspace {
         let (path, _guards) = self.resolve(rel, creating || op == "mkdir")?;
         match op {
             "read" => {
-                let text = read_file(&path)?;
-                Ok(json!({"path":rel,"version":version(&text),"text":text}))
+                let (text, stamp) = read_snapshot(&path)?;
+                Ok(
+                    json!({"path":rel,"version":version(&text),"text":text,"size":text.len(),"diskStamp":stamp}),
+                )
             }
             "save" => {
                 let text = field(args, "text")?;
@@ -485,7 +571,15 @@ impl Workspace {
                     return Err("This file is read-only.".into());
                 }
                 replace_with(&path, text.as_bytes(), expected)?;
-                Ok(json!({"version":version(text)}))
+                let mut saved = json!({"version":version(text),"size":text.len()});
+                if jvm_source(rel) {
+                    if let Ok((current, stamp)) = read_snapshot(&path) {
+                        if current == text {
+                            saved["diskStamp"] = json!(stamp);
+                        }
+                    }
+                }
+                Ok(saved)
             }
             "mkdir" => {
                 fs::create_dir(&path).map_err(error)?;

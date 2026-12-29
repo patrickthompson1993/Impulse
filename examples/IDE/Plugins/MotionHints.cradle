@@ -1,0 +1,43 @@
+// This example sees only a partial line and an expected type, or a hovered word.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Template { label: text, detail: text, body: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "motion-hints", name: "Motion Hints", version: "1.0.0",
+    description: "Suggest a rebound formula in numeric expressions and explain Latches and impulses.",
+    language: "Cradle", actions: []
+}
+
+const complete = (prefix: text, before: text, expected: text, language: text) -> Template[] -> {
+    let numeric = expected == "" || expected == "number"
+    let expression = before.trim().endsWith("->") || before.trim().endsWith("=")
+    let offers = [Template { label: "bounceSpeed", detail: "Speed after a collision · abs(speed) * rebound",
+        body: "abs(${1:speed}) * ${2:0.98}$0" }]
+    return offers.filter(t -> numeric && expression && t.label.startsWith(prefix))
+}
+
+const hover = (word: text, language: text) -> text ->
+    match word {
+        "latch" -> "Hold state across compatible edits. Use read() for a snapshot and swap() to update it."
+        "impulse" -> "Impulse is the change in momentum. Check the mass, speed and direction of the Relay."
+        "speed" -> "Speed is a magnitude. Keep the direction separately if you need signed velocity."
+        _ -> ""
+    }
+
+export { manifest, complete, hover }
+
+test "a typed expression gets a numeric template" {
+    complete("boun", "const impact = (speed: number) -> number -> ", "number", "Cradle").length == 1
+}
+test "skip text, unrelated names and whole declarations" {
+    complete("boun", "let label = ", "text", "Cradle").length == 0 &&
+    complete("other", "let v = ", "number", "Cradle").length == 0 &&
+    complete("", "", "", "Cradle").length == 0
+}
+test "help is specific to a word" {
+    hover("latch", "Cradle").includes("snapshot") && hover("wall", "Cradle") == ""
+}

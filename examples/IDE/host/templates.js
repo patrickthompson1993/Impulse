@@ -2,7 +2,7 @@
 // environment variable. Offsets here and in EditBuffer are UTF-16.
 const templateLang=path=>path&&isSource(path)?'cradle':/\.java$/i.test(path)?'java':/\.kts?$/i.test(path)?'kotlin':''
 const templateDefaults=new Map(),templateLists=new Map()
-window.addEventListener('storage',e=>{
+if(typeof window!=='undefined')window.addEventListener('storage',e=>{
   if(!e.key||e.key.startsWith('cradle.ide.templates.'))templateLists.clear()
 })
 function templateCatalog(lang){
@@ -54,6 +54,7 @@ function compileTemplate(body,indent='',selection='',tab=4){
   if(fields.length)fields.push({start:final,end:final,key:0,final:true})
   return {text,fields,final}
 }
+if(typeof module!=='undefined'&&module.exports)module.exports={compileTemplate}
 function templateStops(fields){
   return fields.filter(f=>!f.mirror).sort((a,b)=>(a.key||Infinity)-(b.key||Infinity))
 }

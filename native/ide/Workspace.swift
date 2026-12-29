@@ -24,7 +24,7 @@ extension Dictionary where Key == String, Value == Any {
 /// directory descriptor for the session. Traverse each component with openat
 /// so a link substituted after enumeration cannot redirect a later save.
 final class Workspace {
-    static let extensions = Set(["cradle", "json", "md", "txt", "html", "css", "js", "mjs", "ts", "svg", "java", "kt", "kts", "gradle", "xml", "toml", "properties", "groovy", "cjs", "jsx", "tsx", "yaml", "yml", "sql", "rs", "swift", "py", "rb", "sh", "ps1"])
+    static let extensions = Set(["cradle", "json", "md", "txt", "html", "css", "js", "mjs", "ts", "svg", "java", "kt", "kts", "gradle", "xml", "toml", "properties", "groovy", "cjs", "jsx", "tsx", "yaml", "yml", "sql", "http", "rest", "rs", "swift", "py", "rb", "sh", "ps1"])
     static let empty: Payload = ["name": "", "root": "", "path": "", "files": [], "folders": [], "truncated": false]
     static let maxBytes = 4 * 1024 * 1024
     private static let ignored = Set(["node_modules", "target", "deriveddata", "__pycache__", "vendor", "build", "out", "local.properties", "gradle.properties"])
@@ -84,18 +84,19 @@ final class Workspace {
                  options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
             throw IDEError("The project folder could not be read.")
         }
-        var entries = [(path: String, size: Int)]()
+        var entries = [(path: String, size: Int, diskStamp: String)]()
         var folders = [String]()
         var visited = 0, truncated = false
         for case let url as URL in iterator {
             visited += 1
-            if visited > 60_000 || entries.count >= 10_000 || folders.count >= 10_000 { truncated = true; break }
+            if visited > 200_000 { truncated = true; break }
             guard let properties = try? url.resourceValues(forKeys: keys), properties.isSymbolicLink != true else { continue }
             let relative = url.pathComponents.suffix(iterator.level).joined(separator: "/")
             if properties.isDirectory == true {
                 if properties.isPackage == true || (try? Self.parts(relative, textOnly: false)) == nil {
                     iterator.skipDescendants()
-                } else { folders.append(relative) }
+                } else if folders.count < 50_000 { folders.append(relative) }
+                else { truncated = true; break }
                 continue
             }
             var metadata = stat()
@@ -103,15 +104,19 @@ final class Workspace {
                   Self.extensions.contains(url.pathExtension.lowercased()),
                   lstat(url.path, &metadata) == 0, metadata.st_nlink == 1,
                   metadata.st_size <= Self.maxBytes else { continue }
-            if (try? Self.parts(relative)) != nil { entries.append((relative, Int(metadata.st_size))) }
+            if (try? Self.parts(relative)) != nil {
+                guard entries.count < 50_000 else { truncated = true; break }
+                entries.append((relative, Int(metadata.st_size), Self.diskStamp(metadata)))
+            }
         }
         if !selected.isEmpty, !entries.contains(where: { $0.path == selected }) {
             if let result = try? read(selected) {
-                entries.append((selected, (result["text"] as? String)?.utf8.count ?? 0))
+                if entries.count == 50_000 { entries.removeLast(); truncated = true }
+                entries.append((selected, (result["text"] as? String)?.utf8.count ?? 0, result["diskStamp"] as? String ?? ""))
             } else { selected = "" }
         }
         let files = entries.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-            .map { ["path": $0.path, "size": $0.size] as Payload }
+            .map { ["path": $0.path, "size": $0.size, "diskStamp": $0.diskStamp] as Payload }
         return ["name": root.lastPathComponent, "root": root.path, "path": selected, "files": files,
                 "folders": folders.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, "truncated": truncated]
     }
@@ -169,7 +174,15 @@ final class Workspace {
     private struct Revision {
         let text: String
         let version: String
+        let diskStamp: String
         let mode: mode_t
+    }
+
+    /// Quick rescan hint only. Save, sync, rename and refactor always use the
+    /// source revision from the descriptor-relative read.
+    private static func diskStamp(_ info: stat) -> String {
+        let m = info.st_mtimespec, c = info.st_ctimespec
+        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec).\(m.tv_nsec):\(c.tv_sec).\(c.tv_nsec)"
     }
 
     private func stamp(_ path: String, _ bytes: Data) -> String {
@@ -195,13 +208,17 @@ final class Workspace {
         guard bytes.count <= Self.maxBytes, !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) else {
             throw IDEError("This file must be UTF-8 text up to 4 MB.")
         }
-        return Revision(text: text, version: stamp(path, bytes), mode: metadata.st_mode & 0o777)
+        var after = stat()
+        guard fstat(fd, &after) == 0, Self.diskStamp(after) == Self.diskStamp(metadata) else {
+            throw IDEError("The file changed while it was being read. Refresh and retry.")
+        }
+        return Revision(text: text, version: stamp(path, bytes), diskStamp: Self.diskStamp(after), mode: metadata.st_mode & 0o777)
     }
 
     func read(_ path: String) throws -> Payload {
         try parent(path) { dir, name in
             guard let current = try revision(dir, name, path) else { throw IDEError("File no longer exists. Refresh the project.") }
-            return ["path": path, "text": current.text, "version": current.version]
+            return ["path": path, "text": current.text, "version": current.version, "diskStamp": current.diskStamp, "size": current.text.utf8.count]
         }
     }
 
@@ -273,8 +290,11 @@ final class Workspace {
             let changed = IDEError("This file changed on disk. Reopen it or save your edits to a new file.")
             guard old?.version == expected else { throw changed }
             let version = stamp(path, bytes)
-            let result: Payload = ["path": path, "version": version]
-            if version == expected { return result }
+            var result: Payload = ["path": path, "version": version, "size": bytes.count]
+            if version == expected {
+                result["diskStamp"] = old?.diskStamp
+                return result
+            }
 
             let temporary = ".cradle-\(UUID().uuidString).tmp"
             let fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -290,6 +310,8 @@ final class Workspace {
                 ? renameatx_np(dir, temporary, dir, name, UInt32(RENAME_EXCL))
                 : renameat(dir, temporary, dir, name)
             guard resultCode == 0 else { throw IDEError.system("Cannot save \(name)") }
+            var after = stat()
+            if fstat(fd, &after) == 0 { result["diskStamp"] = Self.diskStamp(after) }
             return result
         }
     }

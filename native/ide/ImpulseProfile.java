@@ -27,6 +27,7 @@ public final class ImpulseProfile {
     private static final long MAX_IMPORT_MS = 3_600_000L;
     private static final int JAVA = 0, NATIVE = 1, ALLOCATION = 2;
     private static final int ENTER = 0, WAIT = 1, PARK = 2, SLEEP = 3, MAX_WAITS = 6_000;
+    private static final int FILE_READ = 0, FILE_WRITE = 1, SOCKET_READ = 2, SOCKET_WRITE = 3, MAX_IO = 6_000;
     private static final int MAX_POINTS = 30_000, MAX_FRAMES = 6_000, MAX_STACKS = 8_000;
     private static final int MAX_FRAME_REFERENCES = 135_000, MAX_TEXT_BYTES = 700_000;
     // Hidden lambda classes sometimes append a per-VM address. Strip that
@@ -41,6 +42,10 @@ public final class ImpulseProfile {
     private record Wait(java.time.Instant start, long duration, int kind, long thread,
                         long peer, int stack, int type, boolean timedOut) {}
     private final List<Wait> waits = new ArrayList<>();
+    private record IO(java.time.Instant end, long duration, int kind, long thread,
+                      int stack, long bytes, boolean eof) {}
+    private final List<IO> io = new ArrayList<>();
+    private long droppedIO;
     private static final class Counts {
         long events, bytes;
     }
@@ -188,13 +193,33 @@ public final class ImpulseProfile {
         };
     }
 
+    // File and socket events also carry paths, host names, addresses and ports.
+    // Never access these fields. Export counts, times and the call site only.
+    private void transfer(RecordedEvent event, int kind) {
+        if (io.size() >= MAX_IO) { droppedIO++; return; }
+        int path = stack(event.getStackTrace());
+        if (path == -1) { droppedIO++; return; }
+        boolean read = kind == FILE_READ || kind == SOCKET_READ;
+        String end = kind == FILE_READ ? "endOfFile" : "endOfStream";
+        boolean eof = read && event.hasField(end) && event.getBoolean(end);
+        io.add(new IO(event.getEndTime(), event.getDuration().toNanos(), kind, id(event.getThread()),
+            path, Math.max(0, event.getLong(read ? "bytesRead" : "bytesWritten")), eof));
+    }
+
+    private static boolean ioEvent(String name) {
+        return switch (name) {
+            case "jdk.FileRead", "jdk.FileWrite", "jdk.SocketRead", "jdk.SocketWrite" -> true;
+            default -> false;
+        };
+    }
+
     // Imported files can contain system properties, command lines and other
     // applications' events. Never use those events even to set the time axis.
     private static boolean supported(String name) {
         return switch (name) {
             case "jdk.ExecutionSample", "jdk.NativeMethodSample", "jdk.ObjectAllocationSample",
                  "jdk.CPULoad", "jdk.ResidentSetSize", "jdk.GCHeapSummary", "jdk.GarbageCollection" -> true;
-            default -> waitEvent(name);
+            default -> waitEvent(name) || ioEvent(name);
         };
     }
 
@@ -207,11 +232,14 @@ public final class ImpulseProfile {
                 RecordedEvent e = input.readEvent();
                 String name = e.getEventType().getName();
                 if (!supported(name)) continue;
-                if (waitEvent(name)) {
+                if (waitEvent(name) || ioEvent(name)) {
                     long duration = e.getDuration().toMillis();
-                    if (duration < 1) continue;
-                    if (duration > (importFile ? MAX_IMPORT_MS : 62_000L)) {
-                        if (!timestampsOnly) droppedWaits++;
+                    if (waitEvent(name) && duration < 1) continue;
+                    if (e.getDuration().isNegative() || duration > (importFile ? MAX_IMPORT_MS : 62_000L)) {
+                        if (!timestampsOnly) {
+                            if (waitEvent(name)) droppedWaits++;
+                            else droppedIO++;
+                        }
                         continue;
                     }
                 }
@@ -231,6 +259,10 @@ public final class ImpulseProfile {
                     case "jdk.JavaMonitorWait" -> blocked(e, WAIT);
                     case "jdk.ThreadPark" -> blocked(e, PARK);
                     case "jdk.ThreadSleep" -> blocked(e, SLEEP);
+                    case "jdk.FileRead" -> transfer(e, FILE_READ);
+                    case "jdk.FileWrite" -> transfer(e, FILE_WRITE);
+                    case "jdk.SocketRead" -> transfer(e, SOCKET_READ);
+                    case "jdk.SocketWrite" -> transfer(e, SOCKET_WRITE);
                     case "jdk.CPULoad" -> {
                         double load = e.getFloat("jvmUser") + e.getFloat("jvmSystem");
                         if (Double.isFinite(load) && load >= 0) {
@@ -342,6 +374,18 @@ public final class ImpulseProfile {
             out.append('[').append(offset).append(',').append(w.duration).append(',').append(w.kind)
                .append(',').append(w.thread).append(',').append(w.peer).append(',').append(w.stack)
                .append(',').append(w.type).append(',').append(w.timedOut ? 1 : 0).append(']');
+        }
+        out.append("],\"droppedIO\":").append(droppedIO).append(",\"io\":[");
+        first = true;
+        io.sort(java.util.Comparator.comparing(IO::end));
+        for (IO event : io) {
+            if (!first) out.append(',');
+            first = false;
+            long end = (event.end.toEpochMilli() - buckets.firstKey() * bucketMs) * 1_000_000L
+                       + event.end.getNano() % 1_000_000;
+            out.append('[').append(end).append(',').append(event.duration).append(',').append(event.kind)
+               .append(',').append(event.thread).append(',').append(event.stack).append(',')
+               .append(event.bytes).append(',').append(event.eof ? 1 : 0).append(']');
         }
         return out.append("]}").toString();
     }

@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]
+mod jvm;
+#[cfg(any(windows, test))]
 mod watch;
 #[cfg(windows)]
 mod webview;

@@ -68,7 +68,36 @@ private struct LocalServer {
         try expect((try demo.catalog()["tables"] as? [Payload])?.count == 3, "sample schema")
         let info = try demo.inspect("requests")
         try expect((info["foreignKeys"] as? [Payload])?.first?["table"] as? String == "services", "foreign key")
-        try expect((info["indexes"] as? [Payload])?.first?["name"] as? String == "request_service", "index")
+        let migration = try demo.previewMigration([
+            "CREATE TABLE alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, request_id INTEGER REFERENCES requests(id));",
+            "CREATE TABLE IF NOT EXISTS alerts(id INTEGER);",
+            "ALTER TABLE \"requests\" ADD COLUMN priority INTEGER NOT NULL DEFAULT 10;",
+            "CREATE INDEX by_priority ON requests(priority DESC, status);",
+            "CREATE INDEX IF NOT EXISTS by_priority ON requests(priority);"
+        ])
+        let steps = migration["steps"] as? [Payload] ?? []
+        try expect(migration["rolledBack"] as? Bool == true && steps.count == 5,"migration automatic rollback")
+        try expect(steps[0]["table"] as? String == "alerts" && (steps[0]["columns"] as? [Payload])?.count == 3,"new table")
+        try expect(steps[1]["skipped"] as? Bool == true && steps[4]["skipped"] as? Bool == true,"existing objects skipped")
+        try expect((steps[2]["columns"] as? [Payload])?.first?["name"] as? String == "priority","added column")
+        try expect(steps[3]["index"] as? String == "by_priority","added index")
+        for sql in ["UPDATE requests SET status=200","CREATE TABLE duplicate AS SELECT * FROM requests",
+                    "DROP TABLE services","CREATE TRIGGER fake AFTER INSERT ON requests BEGIN SELECT 1; END",
+                    "CREATE TABLE d(id INT); DELETE FROM requests","ALTER TABLE requests DROP COLUMN status",
+                    "ALTER TABLE requests RENAME TO hidden","CREATE VIRTUAL TABLE demo USING fts5(text)",
+                    "CREATE UNIQUE INDEX unique_status ON requests(status)",
+                    "ALTER TABLE requests ADD COLUMN needed TEXT NOT NULL"] {
+            try rejects("restricted schema preview") { try demo.previewMigration(["CREATE TABLE first(id INT)",sql]) }
+        }
+        try rejects("script cap") { try demo.previewMigration(Array(repeating:"CREATE TABLE tmp(id INT)",count:17)) }
+        try rejects("canceled dry run") { try demo.previewMigration(["CREATE TABLE tmp(id INT)"],cancelled:{true}) }
+        try rejects("rolled back table") { try demo.query("SELECT id FROM alerts") }
+        try rejects("rolled back first statement") { try demo.query("SELECT id FROM first") }
+        try rejects("rolled back column") { try demo.query("SELECT priority FROM requests") }
+        let requestIndex = (info["indexes"] as? [Payload])?.first
+        try expect(requestIndex?["name"] as? String == "request_service", "index")
+        try expect((requestIndex?["fields"] as? [Payload])?.compactMap { $0["name"] as? String } == ["service_id","status"], "SQLite ordered index fields")
+        try expect((info["foreignKeys"] as? [Payload])?.first?["single"] as? Bool == true, "single column foreign key")
         try expect(try rows(demo, "SELECT status FROM failures")[0][0] as? Int64 == 503, "view")
         try expect(try rows(demo, "WITH hit AS (SELECT * FROM requests WHERE status=200) SELECT count(*) FROM hit; -- select")[0][0] as? Int64 == 3, "CTE")
         try expect(try rows(demo, "EXPLAIN QUERY PLAN SELECT * FROM requests WHERE service_id=1").count > 0, "explain")
@@ -93,6 +122,42 @@ private struct LocalServer {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("impulse-services-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
+
+        let (update, summary) = try demo.stage("UPDATE requests SET status=200 WHERE status=503")
+        try expect(summary["table"] as? String == "requests" && summary["changes"] as? Int == 1, "write summary")
+        try expect(summary["rowids"] as? [String] == ["4"], "changed row identities")
+        try expect(try rows(update,"SELECT count(*) FROM failures")[0][0] as? Int64 == 0, "read staged data")
+        try expect(try rows(demo,"SELECT count(*) FROM failures")[0][0] as? Int64 == 1, "stage isolated")
+        try rejects("ordinary query can't write staged data") { try update.query("DELETE FROM services") }
+        try rejects("uncommitted export") { try update.export(in:directory) }
+        try update.finish(accept:false)
+        try expect(try rows(update,"SELECT count(*) FROM failures")[0][0] as? Int64 == 1, "transaction rollback")
+        try rejects("second rollback") { try update.finish(accept:false) }
+        let (insert, _) = try demo.stage("INSERT INTO services VALUES(4,'Builder','Platform')")
+        try insert.finish(accept:true)
+        try expect(try rows(insert,"SELECT count(*) FROM services")[0][0] as? Int64 == 4, "transaction commit")
+        try expect(try rows(demo,"SELECT count(*) FROM services")[0][0] as? Int64 == 3, "commit isolated")
+        let (deleted, deletion) = try insert.stage("DELETE FROM requests")
+        try expect(deletion["changes"] as? Int == 6 && (deletion["rowids"] as? [String])?.count == 6, "delete preview")
+        try deleted.finish(accept:true)
+        let exported = try deleted.export(in:directory)
+        guard let exportedName = exported["name"] as? String else { throw IDEError("Missing export name") }
+        let exportedFile = directory.appendingPathComponent(exportedName)
+        let reopened = try ServicesDatabase.snapshot(exportedFile)
+        try expect(try rows(reopened,"SELECT count(*) FROM services")[0][0] as? Int64 == 4, "reopen cumulative changes")
+        try expect(try rows(reopened,"SELECT count(*) FROM requests")[0][0] as? Int64 == 0, "reopen deletion")
+        try expect((try FileManager.default.attributesOfItem(atPath: exportedFile.path)[.posixPermissions] as? NSNumber)?.intValue == 384, "private export mode")
+        for command in [
+            "DROP TABLE services", "CREATE TABLE t(id INTEGER)", "BEGIN", "COMMIT", "PRAGMA writable_schema=ON",
+            "ATTACH DATABASE ':memory:' AS other", "UPDATE requests SET status=0; DELETE FROM requests",
+            "UPDATE requests SET status=0 RETURNING id", "SELECT 1", "EXPLAIN DELETE FROM requests",
+            "INSERT INTO requests VALUES(7,799,'GET','/',200,21)", "DELETE FROM services", "SELECT load_extension('unavailable')",
+            "UPDATE requests SET status=randomblob(10)", "UPDATE sqlite_master SET name='bad'", "UPDATE requests SET status=?1",
+            "UPDATE requests SET status=0\0; DELETE FROM requests", "INSERT INTO services VALUES(2,'Collision','App')"
+        ] { try rejects("declined proposal "+command) { try demo.stage(command) } }
+        try rejects("canceled proposal") { try demo.stage("DELETE FROM requests",cancelled:{ true }) }
+        try expect(try rows(demo,"SELECT count(*) FROM requests")[0][0] as? Int64 == 6, "denied writes isolated")
+
         let file = directory.appendingPathComponent("fixture.db")
         var db: OpaquePointer?
         guard sqlite3_open(file.path, &db) == SQLITE_OK else { throw IDEError("Could not open SQL fixture.") }
@@ -111,8 +176,18 @@ private struct LocalServer {
         let local = try ServicesDatabase.snapshot(file)
         _ = try local.catalog()
         try expect((try local.inspect("a'b")["columns"] as? [Payload])?.count == 4, "identifier quoting")
+        let (change, _) = try local.stage("UPDATE \"a'b\" SET name='Moved' WHERE id=1")
+        try change.finish(accept:true)
+        try expect(try rows(change,"SELECT name FROM \"a'b\"")[0][0] as? String == "Moved", "write on snapshot")
+        try rejects("deny sensitive conditions") { try local.stage("DELETE FROM \"a'b\" WHERE access_token LIKE 'never%'") }
         let result = try local.query("SELECT name, access_token, body, access_token AS renamed FROM \"a'b\"")
         try expect(result["masked"] as? Bool == true, "redaction flag")
+        let origins = result["origins"] as? [[String:String]]
+        try expect(origins?.first?["table"] == "a'b" && origins?.first?["column"] == "name",
+                   "SQLite return direct column origin")
+        try expect(origins?.last?.isEmpty == true, "hide redacted aliases")
+        let calc = try local.query("SELECT name AS person, id+1 AS next FROM \"a'b\"")["origins"] as? [[String:String]]
+        try expect(calc?.first?["column"] == "name" && calc?.last?.isEmpty == true, "omit expression origins")
         let preview = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
         try expect(preview.contains("Echo") && !preview.contains("never-return-this") && !preview.contains("hidden-key"), "masked data including aliases")
         try expect(try Data(contentsOf: file) == original, "source unchanged")
@@ -137,7 +212,58 @@ private struct LocalServer {
         }
     }
 
-    private static func network() async throws {
+    private static func actuatorRequest(_ args: Payload) async throws -> Payload {
+        let inspector = try ServicesActuator(args)
+        let input = try inspector.request(args)
+        return try await withCheckedThrowingContinuation { continuation in
+            _ = ServicesHTTP.send(input, inspector:inspector) { continuation.resume(with:$0) }
+        }
+    }
+
+    private static func actuator() async throws {
+        try rejects("no environment endpoint") { try ServicesActuator(["kind":"env"]) }
+        for path in ["//example", "/.env", "/actuator?scope=all","/actuator#ignore", "/abc/../evil","/a/b/","/x%2fy","/access_key"] {
+            try rejects("no arbitrary Actuator paths") {
+                try ServicesActuator.health.request(["base":path,"port":8090])
+            }
+        }
+        let health = try LocalServer(status:503,body: #"{"status":"DOWN","components":{"db":{"status":"OUT_OF_SERVICE","details":{"error":"secret error"}},"apiToken":{"status":"UP"}},"note":"private"}"#) { request in
+            precondition(request.hasPrefix("GET /svc/actuator/health HTTP/1.1"))
+        }
+        let result = try await actuatorRequest(["base":"/svc/actuator","kind":"health","port":health.port])
+        let report = result["report"] as? Payload, parts = report?["entries"] as? [Payload] ?? []
+        try expect(result["status"] as? Int == 503 && result["body"] == nil && report?["state"] as? String == "DOWN" &&
+                   parts.count == 1 && parts.first?["name"] as? String == "db" && parts.first?["state"] as? String == "OUT_OF_SERVICE",
+                   "health signal without details")
+        let root: Payload = ["contexts":["lab":["beans":[
+            "normal":["type":"lab.Normal","scope":"singleton","aliases":["safe","secretBean"],
+                      "dependencies":["other","tokenProvider"],"resource":"local-file-path","path":String(repeating:"z",count:300000)],
+            "password":["type":"lab.Filtered"]
+        ]]]]
+        let data = try JSONSerialization.data(withJSONObject:root)
+        let beans = try LocalServer(status:200,body:String(decoding:data,as:UTF8.self))
+        let body = try await actuatorRequest(["base":"/actuator","kind":"beans","port":beans.port])
+        let mapped = body["report"] as? Payload, visible = mapped?["entries"] as? [Payload] ?? []
+        let serialized = try JSONSerialization.data(withJSONObject:[result,body])
+        let text = String(decoding:serialized,as:UTF8.self)
+        try expect(visible.count == 1 && visible.first?["name"] as? String == "normal" &&
+                   visible.first?["dependencies"] as? [String] == ["other"] &&
+                   visible.first?["aliases"] as? [String] == ["safe"] && mapped?["partial"] as? Bool == true && serialized.count<1024 &&
+                   !text.contains("local-file-path") && !text.contains("secret") && !text.contains("private"), "filter bean and health metadata")
+        let handler: Payload = ["handlerMethod":["className":"lab.Controller","name":"item","resource":"private"],
+                                "requestMappingConditions":["patterns":["/item/{id}","/unsafe?apiKey=x"],"methods":["GET","PATCH"]]]
+        let mappings: Payload = ["contexts":["app":["mappings":["dispatcherHandlers":["reactive":[["details":handler]]]]]]]
+        let parsed = try ServicesActuator.mappings.project(JSONSerialization.data(withJSONObject:mappings))
+        let routes = parsed["entries"] as? [Payload] ?? []
+        try expect(routes.count == 2 && routes.first?["verb"] as? String == "GET" && routes.last?["verb"] as? String == "PATCH" &&
+                   routes.first?["path"] as? String == "/item/{id}" && parsed["partial"] as? Bool == true, "safe WebFlux mapping projection")
+        try rejects("reject the wrong Actuator endpoint") { try ServicesActuator.mappings.project(data) }
+        let forbidden = try LocalServer(status:403,body:#"{"reason":"internal"}"#)
+        let denied = try await actuatorRequest(["base":"/actuator","kind":"mappings","port":forbidden.port])
+        try expect(denied["status"] as? Int == 403 && denied["report"] == nil && denied["body"] == nil, "no error body returned")
+    }
+
+    @MainActor private static func network() async throws {
         let valid: Payload = ["method":"POST","path":"/api/music/7?limit=5","port":8080,"body":"{\"title\":\"Night Glass\"}"]
         for bad: Payload in [
             ["method":"CONNECT"],["method":"GET"],["path":"//example.test/"],["path":"/%2Foutside"],
@@ -157,6 +283,34 @@ private struct LocalServer {
         let text = result["body"] as? String ?? ""
         try expect(result["status"] as? Int == 201 && text.contains("ok") && !text.contains("abc-secret") && !text.contains("auth-value"), "HTTP redaction")
         try expect(result["headers"] == nil, "response headers stay private")
+        let first = try LocalServer(status: 200, body: #"{"id":123,"secret":"private"}"#) { incoming in
+            precondition(incoming.hasPrefix("GET /metadata HTTP/1.1"))
+        }
+        let second = try LocalServer(status: 409, body: #"{"conflict":true}"#) { incoming in
+            precondition(incoming.hasPrefix("POST /runs HTTP/1.1"))
+        }
+        let requests: [Payload] = [
+            ["method":"GET","path":"/metadata","port":first.port],
+            ["method":"POST","path":"/runs","body":"{\"run\":1}","port":second.port]
+        ]
+        let suite = try ServicesHTTPSuite(["requests":requests])
+        try expect(suite.modifies == 1 && suite.review.contains("/metadata") && suite.review.contains("run"), "review full suite before sending")
+        let checks: Payload = await withCheckedContinuation { continuation in
+            suite.run(active: { true }, started: { _ in }, done: { continuation.resume(returning: $0) })
+        }
+        let answers = checks["results"] as? [Payload] ?? []
+        try expect(answers.compactMap { $0["status"] as? Int } == [200,409] &&
+            !(answers.first?["body"] as? String ?? "").contains("private"), "collection order, HTTP errors and redaction")
+        let cancelled: Payload = await withCheckedContinuation { continuation in
+            suite.run(active: { false }, started: { _ in fatalError("must not start a canceled collection") },
+                      done: { continuation.resume(returning: $0) })
+        }
+        try expect(cancelled["cancelled"] as? Bool == true, "cancel before next request")
+        try rejects("no empty collection") { try ServicesHTTPSuite(["requests":[Payload]()]) }
+        try rejects("no overlong collection") { try ServicesHTTPSuite(["requests":Array(repeating: valid, count:17)]) }
+        try rejects("validate last request before sending first") {
+            try ServicesHTTPSuite(["requests":requests + [["method":"GET","path":"/bad?token=no","port":first.port]]])
+        }
         let redirect = try LocalServer(status: 302, headers: "Location: http://127.0.0.1:1/blocked\r\n", body: "")
         let stopped = try await request(["method":"GET", "path":"/", "port":redirect.port])
         try expect(stopped["status"] as? Int == 302, "never follow redirects")
@@ -187,7 +341,31 @@ private struct LocalServer {
         try expect((table["columns"] as? [Payload])?.count == 3, "bridge metadata")
         let query = try await call("sql", ["id":id,"sql":"SELECT * FROM services"])
         try expect((query["rows"] as? [[Any]])?.count == 3, "bridge query")
-        for (action, args) in [("request",["port":8080]),("sample",["root":"/other"]),("attach",["path":"not-a-chooser"]),
+        let migration = try await call("migration",["id":id,"statements":["CREATE TABLE check_run(x INT)"]])
+        try expect(migration["rolledBack"] as? Bool == true,"bridge schema preview")
+        let proposed = try await call("stage", ["id":id,"sql":"DELETE FROM requests WHERE status=503"])
+        guard let token = proposed["token"] as? String else { throw IDEError("Missing stage token.") }
+        let compare: Payload = ["id":id,"sql":"SELECT count(*) FROM failures"]
+        func failures(_ value: Payload) -> Int { Int((value["rows"] as? [[Any]])?.first?.first as? Int64 ?? -1) }
+        let before = try await call("sql",compare.merging(["before":true]) { _, value in value })
+        let after = try await call("sql",compare)
+        try expect(failures(before) == 1 && failures(after) == 0, "preview both versions")
+        for action in ["commit","rollback","migration","stage","discard","exportCopy"] {
+            var refused = false
+            do { _ = try await call(action, ["id":id, "token":"stale", "sql":"DELETE FROM requests"]) } catch { refused = true }
+            try expect(refused, "reject invalid transition \(action)")
+        }
+        _ = try await call("rollback",["id":id,"token":token])
+        let rolled = try await call("sql",compare)
+        try expect(failures(rolled) == 1, "bridge rollback")
+        let another = try await call("stage",["id":id,"sql":"UPDATE requests SET status=418"])
+        _ = try await call("commit", ["id":id,"token":another["token"]!])
+        let committed = try await call("sql",compare)
+        try expect(failures(committed) == 6, "bridge commit")
+        _ = try await call("discard", ["id":id])
+        let original = try await call("sql",compare)
+        try expect(failures(original) == 1, "bridge discard")
+        for (action, args) in [("request",["port":8080]),("suite",["requests":[]]),("pgOpen",["port":5432]),("pgPage",["id":"na"]),("pgInspect",["table":"accounts"]),("pgRefresh",[:]),("sample",["root":"/other"]),("attach",["path":"not-a-chooser"]),
                                ("sql",["id":"expired","sql":"SELECT 1"])] as [(String,Payload)] {
             var refused = false
             do { _ = try await call(action, args) } catch { refused = true }
@@ -199,9 +377,274 @@ private struct LocalServer {
         try expect(refused, "snapshot expires on workspace changes")
     }
 
+    private static func postgres() throws {
+        // The fast suite always checks argument validation. A separate opt-in
+        // exercise owns a disposable local server, never a developer's data.
+        for username in ["", "user@remote", "db user", "a\n", "x=password", "x\\y"] {
+            try rejects("PostgreSQL parameter") {
+                try ServicesPostgres(database:"postgres", role:username, schema:"public", port:5432, password:"", cancelled:{false})
+            }
+        }
+        try rejects("PostgreSQL low port") {
+            try ServicesPostgres(database:"postgres", role:"reader", schema:"public", port:22, password:"", cancelled:{false})
+        }
+        try rejects("PostgreSQL canceled before opening") {
+            try ServicesPostgres(database:"postgres", role:"reader", schema:"public", port:5432, password:"", cancelled:{true})
+        }
+        guard ProcessInfo.processInfo.environment["IMPULSE_PG_FIXTURE"] == "1" else { return }
+        let fm = FileManager.default
+        let binPaths = ["/opt/homebrew", "/usr/local"].flatMap { prefix in
+            (14...19).reversed().map { "\(prefix)/opt/postgresql@\($0)/bin" }
+        }
+        guard let bin = binPaths.first(where: { fm.isExecutableFile(atPath:$0+"/postgres") }) else {
+            throw IDEError("The PostgreSQL fixture needs Homebrew PostgreSQL 14+.")
+        }
+        let directory = URL(fileURLWithPath:"/private/tmp/impulse-pg-" + UUID().uuidString)
+        try fm.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:directory) }
+        let data = directory.appendingPathComponent("data")
+        func process(_ name: String, _ args: [String]) -> Process {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath:bin+"/"+name)
+            p.currentDirectoryURL = directory
+            p.arguments = args
+            p.environment = ["PATH":bin+":/usr/bin:/bin","HOME":directory.path,"LANG":"C","LC_ALL":"C"]
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            return p
+        }
+        func run(_ name: String, _ args: [String]) throws {
+            let p = process(name,args)
+            try p.run()
+            p.waitUntilExit()
+            try expect(p.terminationStatus==0,"fixture \(name)")
+        }
+        try run("initdb",["--no-sync","--auth-host=reject","--auth-local=trust","--locale=C","-E","UTF8","-D",data.path,"-U","fixture_owner"])
+        try ("local all fixture_owner trust\nhost postgres impulse_reader 127.0.0.1/32 trust\nhost postgres impulse_password 127.0.0.1/32 scram-sha-256\nhost all all 0.0.0.0/0 reject\n")
+            .write(to:data.appendingPathComponent("pg_hba.conf"),atomically:true,encoding:.utf8)
+        let descriptor = socket(AF_INET,SOCK_STREAM,0)
+        guard descriptor >= 0 else { throw IDEError.system("PostgreSQL fixture socket") }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let available = withUnsafeMutablePointer(to:&address) { pointer in
+            pointer.withMemoryRebound(to:sockaddr.self,capacity:1) { raw in
+                Darwin.bind(descriptor,raw,size)==0 && getsockname(descriptor,raw,&size)==0
+            }
+        }
+        Darwin.close(descriptor)
+        guard available else { throw IDEError.system("PostgreSQL fixture bind") }
+        let port = Int(UInt16(bigEndian:address.sin_port))
+        let server = process("postgres",["-D",data.path,"-h","127.0.0.1","-k",directory.path,"-p",String(port),"-F"])
+        try server.run()
+        defer {
+            if server.isRunning { server.interrupt(); server.waitUntilExit() }
+        }
+        let pid = data.appendingPathComponent("postmaster.pid")
+        var ready = false
+        for _ in 0..<150 {
+            if !server.isRunning { break }
+            if let status = try? String(contentsOf:pid,encoding:.utf8), status.contains("ready") { ready=true; break }
+            usleep(40_000)
+        }
+        try expect(ready,"disposable PostgreSQL server")
+        func setup(_ source: String) throws {
+            // Fixture secrets only travel through this private pipe. No role
+            // password goes to an argument, temp script or captured output.
+            let script = Pipe()
+            let p = process("psql",["-X","-w","-q","-v","ON_ERROR_STOP=1","-h",directory.path,
+                                     "-p",String(port),"-U","fixture_owner","-d","postgres","-f","-"])
+            p.standardInput = script
+            try p.run()
+            try script.fileHandleForWriting.write(contentsOf:Data(source.utf8))
+            try script.fileHandleForWriting.close()
+            p.waitUntilExit()
+            try expect(p.terminationStatus==0,"fixture setup")
+        }
+        try setup("""
+            CREATE ROLE impulse_reader LOGIN NOSUPERUSER NOREPLICATION;
+            CREATE TYPE colour AS ENUM ('violet', 'orange');
+            CREATE TABLE accounts (id bigint PRIMARY KEY, title text, access_token text, size int GENERATED ALWAYS AS (length(title)) STORED);
+            CREATE INDEX account_names ON accounts(title DESC, lower(title)) WHERE id > 0;
+            INSERT INTO accounts SELECT n, 'Person '||n, 'synthetic-token-'||n FROM generate_series(1,220) n;
+            UPDATE accounts SET title='A''_100%' WHERE id=2;
+            CREATE TABLE jobs (id bigint PRIMARY KEY, owner bigint REFERENCES accounts(id) ON DELETE CASCADE, body bytea, label colour, note text);
+            INSERT INTO jobs VALUES(9223372036854775807,1,decode('001122','hex'),'violet','Bearer sample-credential');
+            CREATE TABLE "quote""table" ("order" text);
+            INSERT INTO "quote""table" VALUES('active');
+            CREATE VIEW account_view AS SELECT * FROM accounts;
+            CREATE TABLE protected (id int);
+            ALTER TABLE protected ENABLE ROW LEVEL SECURITY;
+            GRANT USAGE ON SCHEMA public TO impulse_reader;
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO impulse_reader;
+            CREATE TABLE restricted(id integer);
+            """)
+        let db = try ServicesPostgres(database:"postgres",role:"impulse_reader",schema:"public",port:port,password:"",cancelled:{false})
+        let catalog = try db.catalog { false }
+        let names = (catalog["tables"] as? [Payload])?.compactMap { $0["name"] as? String }
+        try expect(names == ["accounts","jobs","quote\"table"],"PostgreSQL limits relations to readable ordinary tables")
+        try expect(catalog["engine"] as? String == "postgres","PostgreSQL catalog")
+        let secret = UUID().uuidString
+        try setup("""
+            SET password_encryption='scram-sha-256';
+            CREATE ROLE impulse_password LOGIN NOSUPERUSER NOREPLICATION PASSWORD '\(secret)';
+            GRANT impulse_reader TO impulse_password;
+            """)
+        func passwordTest(_ role: String, _ supplied: String) throws -> Payload {
+            let login = try ServicesPostgres(database:"postgres",role:role,schema:"public",port:port,
+                                             password:supplied,cancelled:{false})
+            return try login.catalog { false }
+        }
+        try rejects("never send a password to a trust-only host") { try passwordTest("impulse_reader",secret) }
+        try rejects("empty password refused") { try passwordTest("impulse_password","") }
+        try rejects("login refused for incorrect password") { try passwordTest("impulse_password",UUID().uuidString) }
+        if db.clientVersion>=160000 {
+            let login = try passwordTest("impulse_password",secret)
+            try expect((login["tables"] as? [Payload])?.count == 3 && !String(describing:login).contains(secret),
+                       "SCRAM connection to the temporary server")
+            print("Impulse PostgreSQL · password login with SCRAM verified")
+        } else {
+            try rejects("older libpq refuses password authentication") { try passwordTest("impulse_password",secret) }
+        }
+        let metadata = try db.inspect("accounts") { false }
+        let columns = metadata["columns"] as? [Payload]
+        try expect(columns?.first?["primary"] as? Bool == true,"PostgreSQL primary key")
+        try expect(columns?.last?["generated"] as? Bool == true,"PostgreSQL generated column")
+        try expect((metadata["indexes"] as? [Payload])?.count==2,"PostgreSQL indexes")
+        let accountIndex = (metadata["indexes"] as? [Payload])?.first { $0["name"] as? String == "account_names" }
+        let terms = accountIndex?["fields"] as? [Payload]
+        try expect(accountIndex?["partial"] as? Bool == true, "PostgreSQL partial index")
+        try expect(terms?.first?["name"] as? String == "title" && terms?.first?["descending"] as? Bool == true, "PostgreSQL descending term")
+        try expect(terms?.last?["expression"] as? Bool == true, "PostgreSQL expression index")
+        let jobs = try db.inspect("jobs") { false }
+        let link = (jobs["foreignKeys"] as? [Payload])?.first
+        try expect(link?["single"] as? Bool == true && link?["delete"] as? String == "CASCADE", "PostgreSQL reference action")
+        try expect((jobs["foreignKeys"] as? [Payload])?.first?["table"] as? String == "accounts","PostgreSQL foreign key")
+        func page(_ name: String, filter: String="", value: String="", sort: String="", offset: Int=0) throws -> [[Any]] {
+            let result = try db.page(table:name,column:filter,value:value,sort:sort,descending:true,offset:offset,explain:false,cancel:{false})
+            return result["rows"] as? [[Any]] ?? []
+        }
+        let exact = try db.page(table:"accounts",column:"id",value:"2",exact:true,sort:"",descending:false,offset:0,explain:false,cancel:{false})
+        try expect((exact["rows"] as? [[Any]])?.count==1,"PostgreSQL exact parent row")
+        let first = try page("accounts",sort:"id")
+        try expect(first.count==101 && first.first?.first as? String=="220","PostgreSQL sorted first page")
+        try expect(first.first?[2] as? String == ServicesPrivacy.mask,"PostgreSQL secret column")
+        let tail = try page("accounts",sort:"id",offset:200)
+        try expect(tail.count==20 && tail.last?.first as? String=="1","PostgreSQL pagination")
+        let filtered = try page("accounts",filter:"title",value:"a'_100%")
+        try expect(filtered.count==1 && filtered.first?.first as? String=="2","PostgreSQL literal filter")
+        try expect(try page("accounts",filter:"title",value:"No Match").isEmpty,"PostgreSQL unmatched filter")
+        try expect(try page("quote\"table").first?.first as? String=="active","PostgreSQL quoted names")
+        let job = try page("jobs").first
+        try expect(job?[0] as? String=="9223372036854775807","PostgreSQL exact integers")
+        try expect(job?[2] as? String=="BLOB · 3 bytes","PostgreSQL bytea summary")
+        try expect(job?[3] as? String=="Unsupported · colour","PostgreSQL custom type")
+        try expect(job?[4] as? String==ServicesPrivacy.mask,"PostgreSQL value redaction")
+        let plan = try db.page(table:"accounts",column:"title",value:"Person",sort:"",descending:false,offset:0,explain:true,cancel:{false})
+        try expect((plan["plan"] as? [Payload])?.isEmpty==false && !String(describing:plan).contains("Person"),"PostgreSQL plan omits predicate")
+        try rejects("hidden PostgreSQL filter") { try page("accounts",filter:"access_token",value:"secret") }
+        try rejects("hidden PostgreSQL sort") { try page("accounts",sort:"access_token") }
+        try rejects("unsupported PostgreSQL sort") { try page("jobs",sort:"label") }
+        try rejects("unknown PostgreSQL table") { try db.inspect("account_view") { false } }
+        try rejects("PostgreSQL offset") { try page("accounts",offset:-100) }
+        func selected(_ sql: String) throws -> [[Any]] {
+            try db.query(sql)["rows"] as? [[Any]] ?? []
+        }
+        let joined = try db.query("""
+            -- A single explicitly qualified join
+            SELECT a.title AS "Owner", j.id, j.owner, j.label, j.body, j.note
+            FROM public.accounts AS a INNER JOIN jobs j ON j.owner = a.id
+            WHERE (a.id IN (1,2,7) OR a.size > 50) AND a.title ILIKE 'person %'
+            ORDER BY j.id DESC NULLS LAST LIMIT 10;
+            """)
+        let linked = (joined["rows"] as? [[Any]])?.first
+        try expect(linked?[0] as? String=="Person 1" && linked?[1] as? String=="9223372036854775807","PostgreSQL SELECT join")
+        try expect(linked?[3] as? String=="Unsupported · colour" && linked?[4] as? String=="BLOB · 3 bytes","SELECT unsupported and bounded binary")
+        try expect(linked?[5] as? String==ServicesPrivacy.mask, "SELECT value masking")
+        try expect((joined["origins"] as? [Payload])?.first?["column"] as? String=="title","SELECT column origins")
+        let totals = try selected("""
+            SELECT a.id, count(j.id) AS total, min(a.title), max(a.size), sum(a.size), avg(a.size)
+            FROM accounts a LEFT OUTER JOIN jobs j ON a.id = j.owner
+            WHERE a.id BETWEEN 1 AND 2 AND a.title IS NOT NULL
+            GROUP BY a.id ORDER BY total DESC
+            """)
+        try expect(totals.count==2 && totals[0][1] as? String=="1" && totals[1][1] as? String=="0","SELECT grouped joins and aliases")
+        try expect(try selected("SELECT count(*) FROM accounts")[0][0] as? String=="220","SELECT counts")
+        try expect(try selected("SELECT count(*) FROM accounts WHERE title='A''_100%'")[0][0] as? String=="1","SELECT literal apostrophe")
+        try expect(try selected("SELECT count(*) FROM accounts WHERE title='A''_100% ; /*text*/'")[0][0] as? String=="0","SELECT bound literal punctuation")
+        try expect(try selected("SELECT DISTINCT size FROM accounts /* simple */ ORDER BY size").count==4,"SELECT DISTINCT")
+        try expect(try selected("SELECT q.\"order\" FROM \"quote\"\"table\" q WHERE q.\"order\"='active'")[0][0] as? String=="active","SELECT quoted names")
+        try expect(try selected("SELECT a.* FROM accounts AS a ORDER BY id LIMIT 2 OFFSET 1")[0][0] as? String=="2","SELECT pages")
+        try expect(try selected("SELECT access_token AS field FROM accounts LIMIT 1")[0][0] as? String==ServicesPrivacy.mask,
+                   "SELECT sensitive aliases")
+        try expect(try selected("SELECT id FROM accounts WHERE id >= -2 AND id <> 50 LIMIT 0").isEmpty,"SELECT zero limit")
+        let report = try db.query("SELECT title FROM accounts WHERE title='Person 1' ORDER BY title",explain:true)
+        try expect((report["plan"] as? [Payload])?.isEmpty==false && !String(describing:report).contains("Person 1"),"SELECT redacted plan")
+        for invalid in [
+            "", "UPDATE accounts SET title='test'", "SELECT * FROM accounts; SELECT * FROM jobs",
+            "WITH values AS (SELECT id FROM accounts) SELECT id FROM values", "SELECT now() FROM accounts",
+            "SELECT * INTO draft FROM accounts", "SELECT * FROM accounts FOR UPDATE", "SELECT * FROM accounts LIMIT 1,2",
+            "SELECT * FROM accounts WHERE title = 'unterminated", "SELECT * FROM accounts WHERE title = 'Bearer sample'",
+            "SELECT * FROM accounts WHERE id = (SELECT max(id) FROM accounts)", "SELECT * FROM accounts WHERE id LIKE '%1%'",
+            "SELECT * FROM accounts WHERE id = 'invalid'", "SELECT * FROM accounts LIMIT -1", "SELECT * FROM accounts LIMIT 1.5",
+            "SELECT sum(title) FROM accounts", "SELECT max(access_token) FROM accounts", "SELECT label FROM jobs GROUP BY label",
+            "SELECT * FROM accounts ORDER BY access_token", "SELECT a.access_token AS field FROM accounts a ORDER BY field",
+            "SELECT * FROM accounts WHERE access_token IS NULL", "SELECT * FROM jobs WHERE label='violet'",
+            "SELECT id, count(*) FROM accounts", "SELECT id FROM accounts a JOIN jobs b ON a.id=b.id",
+            "SELECT a.id FROM accounts a JOIN jobs b ON a.id=a.id", "SELECT * FROM accounts, jobs",
+            "SELECT * FROM account_view", "SELECT * FROM protected","SELECT * FROM restricted","SELECT * FROM other.accounts",
+            "SELECT * FROM accounts WHERE id=0\u{0}", "SELECT * FROM accounts WHERE id=1 /* open",
+            "SELECT * FROM accounts WHERE " + String(repeating:"(",count:100) + "id=1" + String(repeating:")",count:100)
+        ] { try rejects("PostgreSQL unsupported query") { try db.query(invalid) } }
+        try expect(try selected("SELECT count(*) FROM accounts")[0][0] as? String=="220", "SELECT rollback and recovery")
+        try setup("INSERT INTO accounts SELECT n, repeat('a',6000), 'fixture' FROM generate_series(221,700) n;")
+        let bounded = try db.query("SELECT id, title FROM accounts ORDER BY id DESC LIMIT 9999")
+        try expect((bounded["rows"] as? [[Any]])?.count==300 && bounded["truncated"] as? Bool==true &&
+            bounded["clipped"] as? Bool==true, "PostgreSQL row and cell limits")
+        try rejects("cancelled PostgreSQL query") { try db.query("SELECT id FROM accounts",cancelled:{true}) }
+        try setup("DROP TABLE jobs; CREATE TABLE jobs(id integer); GRANT SELECT ON jobs TO impulse_reader;")
+        try rejects("stale PostgreSQL console table") { try db.query("SELECT id FROM jobs") }
+        try rejects("replaced PostgreSQL table") { try page("jobs") }
+        try expect(try page("accounts").count==101,"PostgreSQL remains usable after rollback")
+        print("Impulse PostgreSQL passed · temporary server, bounded data pages, schema, masking and plan")
+    }
+
+
+    /// Pass the fixed Relay Lab sample through the native client so the browser
+    /// fixture can check real responses from an isolated Spring Boot process.
+    @MainActor private static func relaySuite(port: Int) async throws {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        let input = try JSONSerialization.jsonObject(with: data) as? Payload ?? [:]
+        if input["kind"] != nil {
+            try expect(input["base"] as? String == "/actuator" && input["port"] as? Int == port, "Relay Lab Actuator URL")
+            let result = try await actuatorRequest(input)
+            try FileHandle.standardOutput.write(contentsOf: JSONSerialization.data(withJSONObject:result))
+            return
+        }
+        let suite = try ServicesHTTPSuite(input)
+        try expect(suite.inputs.map { $0.method + " " + $0.path } == [
+            "GET /api/relays?slow=true","GET /api/relays/2","POST /api/relays/simulate"
+        ] && suite.inputs.allSatisfy { $0.port == port }, "Relay Lab URLs")
+        let body = try JSONSerialization.jsonObject(with: suite.inputs[2].request.httpBody ?? Data()) as? NSDictionary
+        try expect(body == ["id": 2, "latency": 42, "name": "Echo"], "Relay Lab sample payload")
+        let reply: Payload = await withCheckedContinuation { continuation in
+            suite.run(active: { true }, started: { _ in }, done: { continuation.resume(returning: $0) })
+        }
+        try FileHandle.standardOutput.write(contentsOf: JSONSerialization.data(withJSONObject: reply))
+    }
+
     static func main() async throws {
+        if let value = ProcessInfo.processInfo.environment["IMPULSE_RELAY_PORT"], let port = Int(value) {
+            try await relaySuite(port: port)
+            return
+        }
+        try postgres()
         try sql()
         try await network()
+        try await actuator()
         try await bridge()
         print("Impulse services passed · SQLite snapshot, schema, query restrictions, bounded loopback HTTP, redaction and bridge lifecycle")
     }

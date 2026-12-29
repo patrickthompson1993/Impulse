@@ -10,8 +10,8 @@ Press Shift twice to run any of these actions.
 
 | Goal | Where to start |
 | --- | --- |
-| Inspect Java and Kotlin overloads, sync Gradle and preview refactorings | [Sync JVM project](IDE-JVM.md) |
-| Follow a Spring route to its bean and configuration, run a local request or query SQLite | [Spring Boot endpoints and beans](IDE-SERVICES.md) |
+| Inspect Java and Kotlin overloads, sync Gradle or Maven and preview refactorings | [Sync JVM project](IDE-JVM.md) |
+| Follow a Spring route to its bean and configuration, run a local request or query SQLite or PostgreSQL | [Spring Boot endpoints and beans](IDE-SERVICES.md) |
 | Record a JVM application, drill into allocations or time a Cradle calculation | [CPU, memory and allocation profiler](IDE-PROFILER.md) |
 | Write a formatter, interactive tool window or inspection in Cradle | [Manage Cradle plugins](IDE-PLUGINS.md) |
 | Apply checked fixes across selected files or export diagnostics | [Inspect code…](IDE-PLUGINS.md#inspect-a-whole-project) |
@@ -80,7 +80,7 @@ Select **Edit colors → Duplicate** to make your own copy. Give it a name, then
 
 ## Java, Kotlin and Gradle
 
-All editions can open Java, Kotlin, Gradle Groovy and Gradle Kotlin files. Open the language guide and choose **Example projects** to try the three starters. The editor uses a local source index for completions, navigation, usages, reindentation and rename previews. Review the proposed locations. Overloads, inheritance and external dependencies can make name-based matches ambiguous. On Mac, **Run → Sync JVM project** adds compiler-resolved Java calls. Browser and Windows editions show command previews for JVM runs.
+All editions can open Java, Kotlin, Gradle Groovy, Gradle Kotlin and Maven files. Open **Example projects** to try the starters. The editor uses a local source index for completions, navigation, usages, reindentation and rename previews. Review the proposed locations. Overloads, inheritance and external dependencies can make name-based matches ambiguous. On a trusted desktop project, **Run → Sync JVM project** adds compiler-resolved calls. Turn on compiler analysis to check changed buffers before saving. The browser shows command previews for JVM runs. See the [JVM guide](IDE-JVM.md) for compiler requirements, supported refactorings and Maven examples.
 
 ### Save repeatable runs
 
@@ -108,7 +108,13 @@ Use the run configuration to choose the build system, a task such as `:app:run`,
 
 ### Work with a large build
 
-Open **JVM tools and tasks** to watch the first index build, pause it or resume it. Edits update the affected file in the local index. The compiler view needs a new sync after source changes. The local index stops at 10,000 files, 32 million UTF-16 code units or 2.5 million tokens. Check **Partial index** before relying on search or refactoring. A truncated folder listing also makes the index partial.
+Open **JVM tools and tasks** to watch the first index build, pause it or resume it. Edits update the affected file in the local index. The compiler view needs a new sync after source changes. The local index stops at 50,000 files, 32 million UTF-16 code units or 2.5 million tokens. Check **Partial index** before relying on search or refactoring. A truncated folder listing also makes the index partial.
+
+On the desktop, open **JVM index cache** and choose **Enable for this folder** to reuse saved symbols between visits. Enable this only for a trusted folder. The local database stores paths, symbol names, types, references, positions and file metadata. It excludes comments, literals and unsaved changes. The active file and files without matching disk metadata are read again. Refactoring and compiler analysis use live source. Records expire after 30 days of inactivity and are removed when the database is next opened. Choose **Turn off and clear** to remove a folder’s records immediately. The Windows implementation still needs a live Windows session to verify its file metadata checks.
+
+**Find in Files** builds a separate index in memory as it reads files. Later literal searches can skip files that lack a required three-character sequence. Impulse verifies potential matches against the actual text. Regular expressions, short terms and ambiguous Unicode case matches fall back to scanning. The filter uses up to 24 MiB for its bit sets. It disappears when you close the workspace.
+
+In a `.sql` file, try **Database → Try sample**, inspect the requests table, then close the dialog. Type `SELECT * FROM requests AS r WHERE r.sta` and invoke completion to insert `status`. Choose **Forget schema hints** to remove the names. In `.http` and `.rest` files, completion suggests HTTP methods and headers. For Spring configuration it understands property keys and indented YAML.
 
 On Mac, open the saved build root and choose **Gradle** in **Configure**. You can discover tasks, sync modules, compile, test, run and debug. Gradle reads its own source sets from disk, including files outside the editor index. Save changes before launching. Navigation, diagnostics and breakpoint locations can be incomplete for unindexed files.
 
@@ -314,7 +320,7 @@ Use **Mod+S** for one file or **Mod+Alt+S** for all. **Project → Export projec
 
 ### Windows preview
 
-Extract the x64 or ARM64 ZIP for your processor, keep its support files together and launch `Impulse.exe`. The Windows host uses Microsoft Edge WebView2 Runtime. Try **File → Open** or drop a file or folder onto the executable. Run the included `Welcome\Hello.cradle` tests from the editor, or use `.\cradle.exe test .\Welcome\Hello.cradle` from PowerShell in the extracted folder. The editor runs Cradle in a worker. Use an external terminal for Git, JVM tools and Relay on Windows.
+Extract the x64 or ARM64 ZIP for your processor, keep its support files together and launch `Impulse.exe`. The Windows host uses Microsoft Edge WebView2 Runtime. Try **File → Open** or drop a file or folder onto the executable. Run the included `Welcome\Hello.cradle` tests from the editor, or use `.\cradle.exe test .\Welcome\Hello.cradle` from PowerShell in the extracted folder. The editor runs Cradle in a worker. Set `JAVA_HOME` to your JDK and follow the [Windows setup guide](../native/windows/README.txt) for JVM builds, debugging and profiling. The Windows integration has portable fixture coverage. It still needs a Windows desktop test. Use an external terminal for Git and Relay on Windows.
 
 ### Local Git on Mac
 

@@ -37,8 +37,8 @@ page = dist / 'IDE.html'
 app = dist / 'Impulse.app'
 archive = dist / f'Impulse-macOS-{os.uname().machine}.zip'
 native = Path('native/ide')
-jvm_assets = ('ImpulseModel.gradle', 'ImpulseProbe.java', 'ImpulseSymbols.java',
-              'ImpulseKotlin.java', 'ImpulseProfile.java')
+jvm_assets = ('ImpulseAnalysis.java', 'ImpulseHeap.java', 'ImpulseModel.gradle', 'ImpulseProbe.java', 'ImpulseSymbols.java',
+              'ImpulseKotlin.java', 'ImpulseMaven.java', 'ImpulseProfile.java', 'ImpulseNative.c')
 if not page.is_file() or page.is_symlink():
     sys.exit(f'Build a self-contained {page} before packaging Impulse.')
 if not compiler.is_file() or compiler.is_symlink() or not os.access(compiler, os.X_OK):
@@ -185,10 +185,15 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
         swift('-parse-as-library', native / 'Workspace.swift', native / 'JVMTools.swift', native / 'Profiler.swift',
               native / 'tests/ProfilerFixtures.swift', '-o', work / 'profile-check')
         recording = work / 'profiling.json'
-        run(work / 'profile-check', '--write-if-available', recording)
+        profile_dir = work / 'extra-profiles'
+        profile_dir.mkdir()
+        profile_env = dict(os.environ, IMPULSE_PROFILE_EXTRA_DIR=str(profile_dir),
+                           IMPULSE_PROFILE_COMPILER=str((helpers / 'cradle').resolve()))
+        subprocess.run([work / 'profile-check', '--write-if-available', recording], check=True,
+                       env=profile_env)
         if recording.exists():
             subprocess.run(['node', 'tests/ide-profiler.mjs'], check=True,
-                           env=dict(os.environ, IMPULSE_PROFILE_JSON=str(recording), CRADLE_IDE=str(page)))
+                           env=dict(profile_env, IMPULSE_PROFILE_JSON=str(recording), CRADLE_IDE=str(page)))
         swift('-parse-as-library', native / 'Workspace.swift', native / 'JVMTools.swift', native / 'Profiler.swift',
               native / 'Terminal.swift', native / 'tests/TerminalFixtures.swift',
               '-o', work / 'terminal')
@@ -215,6 +220,7 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
         run(smoke / 'Contents/MacOS/Impulse', '--check-window', '--project', selected)
         run(sys.executable, native / 'tests/Workbench.py', staged)
         run(sys.executable, native / 'tests/Search.py', staged)
+        run(sys.executable, native / 'tests/IndexCache.py', staged)
     package(staged, work / archive.name)
     # Swap the validated copy on the destination volume. Only this copy may
     # acquire Finder metadata. The ZIP always comes from the clean staging area.

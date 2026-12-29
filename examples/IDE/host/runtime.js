@@ -16,9 +16,21 @@ function charRange(source, span) {
   return {start,end:start + dec.decode(data.subarray(span.start,span.end)).length}
 }
 
-let kernel, program, compiler, wasmEngine, wasmBytes, commandList, lexicon, templates
+let kernel, program, toolProgram, compiler, wasmEngine, commandList, lexicon, templates
+// Keep the initial editor independent of less frequently used subsystems.
+// Both groups use the same compiler module. Their Cradle sources stay
+// separately editable and the tool instance is created on first use.
+const startupModules=new Set(['workbench','language','frame','projects'])
+function loadProgram(core){
+  const files=Object.fromEntries(Object.entries(EMBED.modules).filter(([name])=>startupModules.has(name)===core))
+  const runtime=makeRuntime(wasmEngine)
+  const info=runtime.ask({method:'compile',files})
+  if(!info.report?.ok)throw Error(info.error?.message||'The IDE modules failed their self-tests.')
+  return runtime
+}
 function cr(name,...args) {
-  const result = program.ask({method:'invoke',name,args})
+  const runtime=startupModules.has(name.slice(0,name.indexOf('.')))?program:(toolProgram??=loadProgram(false))
+  const result = runtime.ask({method:'invoke',name,args})
   if(result.error || result.ok===false) throw Error(name+' · '+(result.error?.message || 'Call failed'))
   return result.value
 }
@@ -68,12 +80,12 @@ const ask = request => compiler.call(request)
 async function loadEngine() {
   kernel = new WebAssembly.Instance(new WebAssembly.Module(from64(EMBED.kernel)),{math:Math}).exports
   const stream = new Blob([from64(EMBED.compiler)]).stream().pipeThrough(new DecompressionStream('gzip'))
-  wasmBytes = new Uint8Array(await new Response(stream).arrayBuffer())
-  wasmEngine = await WebAssembly.compile(wasmBytes)
+  const response=new Response(stream,{headers:{'Content-Type':'application/wasm'}})
+  wasmEngine=typeof WebAssembly.compileStreaming==='function'
+    ?await WebAssembly.compileStreaming(response)
+    :await WebAssembly.compile(await response.arrayBuffer())
   compiler = new Compiler(wasmEngine)
-  program = makeRuntime(wasmEngine)
-  const info = program.ask({method:'compile',files:EMBED.modules})
-  if(!info.report?.ok) throw Error(info.error?.message || 'The IDE modules failed their self-tests.')
+  program = loadProgram(true)
   commandList=cr('workbench.menu','')
   lexicon=Object.fromEntries(Object.entries(cr('language.words')).map(([k,v])=>[k,new Set(v)]))
   templates=cr('language.snippets')

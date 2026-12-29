@@ -143,33 +143,47 @@ function statusBar(){
 // Group paths once. Walking every project file for each open folder becomes
 // quadratic in deep workspaces. Keep icons and DOM creation out of this pass.
 function projectRows(){
-  const groups=new Map([['',[]]])
-  function add(path,folder=false){
-    const parent=dirname(path),key=folder?path+'/':path
-    if(folder&&groups.has(key))return
-    if(!groups.has(parent))add(parent.slice(0,-1),true)
-    if(folder)groups.set(key,[])
-    groups.get(parent).push({path:key,name:path.slice(parent.length),folder})
+  const space=S.space,docs=space.docs,dirs=foldersOf(space)
+  let cache=space.treeCache
+  if(cache?.docs!==docs||cache?.dirs!==dirs||cache.count!==docs.size||cache.dirCount!==dirs.size||cache.name!==space.name){
+    const groups=new Map([['',[]]])
+    function add(path,folder=false){
+      const parent=dirname(path),key=folder?path+'/':path
+      if(folder&&groups.has(key))return
+      if(!groups.has(parent))add(parent.slice(0,-1),true)
+      if(folder)groups.set(key,[])
+      groups.get(parent).push({path:key,name:path.slice(parent.length),folder})
+    }
+    for(const file of docs.keys())add(file)
+    for(const dir of dirs)add(dir,true)
+    cache=space.treeCache={docs,dirs,groups,sorted:new Set(),count:docs.size,dirCount:dirs.size,name:space.name}
   }
-  for(const file of S.space.docs.keys())add(file)
-  for(const dir of foldersOf(S.space))add(dir,true)
-  const items=[]
+  // Focus, diagnostics and dirty flags change every edit. Keep those out of
+  // the structural cache. A new file map also invalidates same-size renames.
+  if(cache.open?.size===S.expanded.size&&[...S.expanded].every(p=>cache.open.has(p)))return cache.items
+  const items=[],positions=new Map()
   function visit(group,parent,depth){
-    group.sort((a,b)=>Number(b.folder)-Number(a.folder)||a.name.localeCompare(b.name))
+    if(!cache.sorted.has(group)){
+      group.sort((a,b)=>Number(b.folder)-Number(a.folder)||a.name.localeCompare(b.name))
+      if(depth)cache.sorted.add(group)
+    }
     for(const [index,row] of group.entries()){
       const open=row.folder&&S.expanded.has(row.path)
       const rank=items.push({...row,parent,depth,open,index,count:group.length})-1
-      if(open)visit(groups.get(row.path),rank,depth+1)
+      positions.set(row.path,rank)
+      if(open)visit(cache.groups.get(row.path),rank,depth+1)
     }
   }
-  visit([{path:'',name:S.space.name,folder:true}],-1,0)
+  visit([{path:'',name:space.name,folder:true}],-1,0)
+  Object.assign(cache,{open:new Set(S.expanded),items,positions})
   return items
 }
 function drawTree(tree,old,focus){
   const items=projectRows(),currentPath=activePath()
   const same=old?.project===S.space
-  const selected=currentPath?items.findIndex(item=>item.path===currentPath):-1
-  const restore=focus!=null&&same?items.findIndex(item=>item.path===focus):-1
+  const positions=S.space.treeCache.positions
+  const selected=currentPath?(positions.get(currentPath)??-1):-1
+  const restore=focus!=null&&same?(positions.get(focus)??-1):-1
   const errors=new Set(S.problems.map(p=>p.path))
   tree.project=S.space
   tree.dataset.active=currentPath
@@ -431,10 +445,21 @@ function renderDock(quiet=false) {
   }
   if(key==='usages'){
     if(!S.usages.length)body.append(blank('Find usages','Select a name and press Shift F12.'))
-    for(const site of S.usages){
-      const b=button(fileName(site.path)+' · '+site.line,()=>navigate(site),'usage','link')
-      b.append(code(S.space.docs.get(site.path).line(site.line-1).trim()));body.append(b)
+    const sites=S.usages
+    const page=start=>{
+      body.replaceChildren()
+      if(sites.length>100){
+        const prev=button('Previous',()=>page(start-100),'soft'),next=button('Next',()=>page(start+100),'soft')
+        prev.disabled=start===0;next.disabled=start+100>=sites.length
+        body.append(row(small((start+1)+'–'+Math.min(start+100,sites.length)+' of '+sites.length),grow(),prev,next))
+      }
+      for(const site of sites.slice(start,start+100)){
+        const doc=S.space.docs.get(site.path)
+        const b=button(fileName(site.path)+' · '+site.line,()=>navigate(site),'usage','link')
+        b.append(code(doc?.loaded?doc.line(site.line-1).trim():site.path));body.append(b)
+      }
     }
+    if(sites.length)page(0)
   }
   if(key==='terminal'||key==='repl')body.append(consolePanel(key))
 }

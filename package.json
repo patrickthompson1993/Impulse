@@ -11,6 +11,7 @@
     "test": "bash tools/test.sh",
     "test:mac": "bash tools/build-ide-mac.sh --test",
     "test:jvm": "bash tools/test-jvm.sh",
+    "plugins": "node tools/plugin.cjs",
     "bench": "node bench/ide.mjs"
   },
   "engines": { "node": ">=22.14" },

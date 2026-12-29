@@ -212,7 +212,7 @@ function attachDisk(doc,data,adopt=false){
     for(const [pane,pos] of selections)pane.sync(pos,true)
   }
   doc.saved=text;doc.eol=data.text.includes('\r\n')?'\r\n':'\n';doc.external=false;doc.fresh=false
-  doc.version=data.version
+  doc.version=data.version;doc.diskStamp=data.diskStamp||null;doc.size=data.size??doc.size
   if(doc.source===text)doc.snapshot('Disk version')
   renderTabs();renderSide();statusBar()
 }
@@ -241,12 +241,21 @@ async function mergeListing(space,payload){
     if(!space.truncated){space.truncated=true;jvm.refreshListing();S.generation++;if(isJvm(activePath()))await checkProject()}
     return false
   }
-  const next=nativeSpace(payload)
+  const next=nativeSpace(payload,space.docs)
   const open=new Set(S.panes.flatMap(p=>p.tabs))
   let changed=!!space.truncated
   space.truncated=false
+  for(const item of payload.files){
+    const doc=next.docs.get(item.path)
+    if(!doc)continue
+    if(!doc.loaded){
+      if(doc.diskStamp&&doc.diskStamp!==item.diskStamp&&isJvm(item.path))changed=true
+      doc.diskStamp=item.diskStamp||null;doc.size=item.size
+    }
+    doc.listedStamp=item.diskStamp||null
+  }
   for(const [p,doc] of space.docs){
-    if(next.docs.has(p)){next.docs.set(p,doc);continue}
+    if(next.docs.has(p))continue
     if(doc.fresh)next.docs.set(p,doc)
     else if(doc.loaded&&(open.has(p)||doc.dirty)){
       doc.external=true;doc.fresh=true;doc.version=null
@@ -255,8 +264,8 @@ async function mergeListing(space,payload){
     }else changed=true
   }
   for(const p of next.docs.keys())if(!space.docs.has(p))changed=true
-  space.docs=next.docs
-  space.folders=next.folders
+  if(changed)space.docs=next.docs
+  if(space.folders.size!==next.folders.size||[...next.folders].some(p=>!space.folders.has(p)))space.folders=next.folders
   if(changed){jvm.refreshListing();S.generation++}
   renderSide();renderTabs()
   return changed
@@ -268,12 +277,18 @@ async function checkDisk(paths=null,rescan=false){
   space.reading=true
   if(rescan||paths?.length)invalidateFileSearch(space,rescan?null:paths)
   try{
-    let dirtyStructure=false
-    if(space.kind==='native'&&rescan)dirtyStructure=await mergeListing(space,await nativeRequest(space,'workspace'))
+    let dirtyStructure=false,completeListing=false
+    if(space.kind==='native'&&rescan){
+      const listing=await nativeRequest(space,'workspace')
+      dirtyStructure=await mergeListing(space,listing)
+      completeListing=!!listing&&!listing.truncated&&listing.root===space.root
+    }
     if(space!==S.space)return
     const visible=new Set([...S.panes.flatMap(p=>p.tabs),...Object.values(S.context?.byName||{}),...dirty().map(d=>d.path)])
     let any=false
-    const candidates=documents().filter(doc=>doc.loaded&&!doc.fresh&&(rescan||
+    const candidates=documents().filter(doc=>doc.loaded&&!doc.fresh&&
+      !(completeListing&&doc.diskStamp&&doc.diskStamp===doc.listedStamp&&!doc.external)&&
+      (rescan||
       (paths?paths.some(p=>withinPath(p,doc.path)):visible.has(doc.path)||fileName(doc.path)==='cradle.json')))
     const stride=space.kind==='native'?64:16
     for(let start=0;start<candidates.length;start+=stride) {
@@ -286,7 +301,7 @@ async function checkDisk(paths=null,rescan=false){
         const data=items[i].value,version=versions[i]
         if(space.editing||S.saving||version!==doc.version||space.docs.get(doc.path)!==doc)continue
         const text=data.text.replace(/\r\n?/g,'\n')
-        if(data.version===version&&doc.saved===text)continue
+        if(data.version===version&&doc.saved===text){doc.diskStamp=data.diskStamp||null;doc.size=data.size??doc.size;continue}
         if(text===doc.saved||text===doc.source){attachDisk(doc,data);continue}
         if(doc.dirty){
           if(!doc.external)notify('External changes in '+doc.path+'. Compare from the file menu before saving.','bad')

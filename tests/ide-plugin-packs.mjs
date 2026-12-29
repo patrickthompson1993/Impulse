@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+import {chromium} from 'playwright'
+import {pathToFileURL,fileURLToPath} from 'node:url'
+import {dirname,join,resolve} from 'node:path'
+import {tmpdir} from 'node:os'
+import {readFileSync as read,writeFileSync as write,mkdtempSync,rmSync,existsSync} from 'node:fs'
+import {spawnSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import assert from 'node:assert/strict'
+import {binary} from './helpers.mjs'
+
+const root=fileURLToPath(new URL('../',import.meta.url))
+const tool=join(root,'tools/plugin.cjs')
+const scratch=mkdtempSync(join(tmpdir(),'impulse-sdk-'))
+const cli=(ok,...args)=>{
+  const done=spawnSync(process.execPath,[tool,...args,'--json'],{cwd:scratch,encoding:'utf8',timeout:30000})
+  assert.equal(done.status,ok?0:1,done.stdout+' '+done.stderr)
+  const result=JSON.parse(done.stdout)
+  assert.equal(result.ok,ok)
+  return result
+}
+const hash=text=>createHash('sha256').update(text).digest('hex')
+const pack=join(scratch,'team.impulse-plugins.json')
+const alt=join(scratch,'again.json'),broken=join(scratch,'broken.json')
+const files=['CleanLines','TaskLens','MotionHints'].map(f=>join(root,'examples/IDE/Plugins/'+f+'.cradle'))
+let browser
+try{
+  const summary=cli(true,'check',...files)
+  assert.equal(summary.plugins.length,3)
+  assert.equal(summary.plugins[0].access.inspection,true)
+  assert.equal(summary.plugins[2].access.hover,true)
+  cli(true,'pack',pack,...files)
+  cli(true,'pack',alt,...files.slice().reverse())
+  const raw=read(pack,'utf8'),data=JSON.parse(raw)
+  assert.equal(read(alt,'utf8'),raw)
+  assert.match(cli(false,'pack',alt,files[0]).message,/EEXIST/)
+  assert.equal(read(alt,'utf8'),raw)
+  assert.ok(cli(true,'verify',pack).plugins.every(p=>p.passed>0))
+  const modify=(fn,index=2)=>{
+    const copy=structuredClone(data)
+    fn(copy.plugins[index],copy)
+    write(broken,JSON.stringify(copy))
+    return cli(false,'verify',broken).message
+  }
+  assert.match(modify(f=>f.sha256='0'.repeat(64)),/Checksum mismatch/)
+  assert.match(modify(f=>f.version='2.0.0'),/ID or version/)
+  assert.match(modify(f=>f.id='pretender'),/ID or version/)
+  assert.match(modify((f,d)=>d.plugins.push(f)),/only once/)
+  assert.match(modify(f=>f.enabled=true),/Invalid plugin record/)
+  assert.match(modify(f=>{f.source+='\ntest "pack failure" { false }\n';f.sha256=hash(f.source)}),/pack failure/)
+  const huge=join(scratch,'large.cradle'),bad=join(scratch,'bad.cradle'),none=join(scratch,'unchecked.json')
+  write(huge,'💠'.repeat(18000));write(bad,Buffer.from([0xff,0xfe]))
+  assert.match(cli(false,'check',huge).message,/65536 bytes/)
+  assert.match(cli(false,'check',bad).message,/utf-8/i)
+  assert.match(cli(false,'pack',none,files[0],files[0]).message,/only once/)
+  assert(!existsSync(none))
+
+  browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
+  const p=await browser.newPage({offline:true,viewport:{width:1420,height:920},reducedMotion:'reduce'})
+  const errors=[]
+  p.on('pageerror',e=>errors.push(e.message))
+  p.setDefaultTimeout(8500)
+  await p.goto(pathToFileURL(resolve(process.env.CRADLE_IDE||join(dirname(binary),'IDE.html'))).href)
+  await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+  const manage=()=>p.evaluate(()=>window.cradleWorkbench.dispatch('plugins'))
+  const d=p.locator('#dialog')
+  const button=name=>d.getByRole('button',{name,exact:true})
+  const click=name=>button(name).click()
+  const include=name=>d.getByLabel('Include '+name)
+  const saved=()=>p.evaluate(()=>JSON.parse(localStorage.getItem('cradle.ide.plugins.v1')||'[]'))
+  const open=async path=>{
+    const next=p.waitForEvent('filechooser')
+    await click('Install from file…')
+    await (await next).setFiles(path)
+  }
+  const review=async path=>{
+    await open(path)
+    await d.locator('.plPack').waitFor()
+  }
+  await manage()
+  await open(broken)
+  await d.getByText(/pack failure/).waitFor()
+  assert.deepEqual(await saved(),[])
+  await click('Manage plugins')
+  await review(pack)
+  assert(await button('Install selected').isDisabled())
+  assert.equal(await d.locator('.plFingerprint code').textContent(),data.plugins[0].sha256)
+  await include('Clean Lines').check()
+  await include('Motion Hints').check()
+  await click('Source')
+  assert.match(await d.innerText(),/const complete/)
+  await click('Install selected')
+  await button('Export pack…').waitFor()
+  const first=await saved()
+  assert.deepEqual(first.map(it=>it.id),['clean-lines','motion-hints'])
+  assert(first.every(item=>item.enabled))
+  await click('Export pack…')
+  await include('Motion Hints').check()
+  await include('Clean Lines').check()
+  const download=p.waitForEvent('download')
+  await click('Save pack')
+  const exported=await (await download).path()
+  assert.deepEqual(cli(true,'verify',exported).plugins.map(p=>p.id),['clean-lines','motion-hints'])
+  assert.equal(read(exported,'utf8'),JSON.stringify({...data,plugins:data.plugins.slice(0,2)},null,2)+'\n')
+  await review(pack)
+  assert(await include('Clean Lines').isDisabled())
+  await p.setViewportSize({width:468,height:720})
+  await include('Task Lens').check()
+  assert(await d.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+  await click('Cancel')
+  await p.setViewportSize({width:1420,height:920})
+  assert.deepEqual(await saved(),first)
+  await d.locator('.plLink').filter({hasText:'Motion Hints'}).first().click()
+  await click('Disable')
+  // Same version, wider target. Retain disabled state and reveal the change.
+  const update=structuredClone(data),motion=update.plugins[1]
+  motion.source=motion.source.replace('language: "Cradle"','language: "*"')
+  motion.sha256=hash(motion.source)
+  assert.notEqual(motion.sha256,data.plugins[1].sha256)
+  write(alt,JSON.stringify(update))
+  await review(alt)
+  await include('Motion Hints').check()
+  assert.match(await d.innerText(),/Same version, new source/)
+  assert.match(await d.innerText(),/additional file types/)
+  assert.match(await d.innerText(),/will stay disabled/)
+  await click('Changes')
+  await d.locator('.diffView').waitFor()
+  assert.match(await d.innerText(),/language: "\*"/)
+  await include('Task Lens').check()
+  await click('Install selected')
+  await button('Roll back').waitFor()
+  const after=await saved()
+  assert.equal(after.length,3)
+  assert.equal(after[1].previous,first[1].source)
+  assert.equal(after[1].enabled,false)
+  assert.equal(after[1].source,motion.source)
+  await click('Roll back')
+  await click('Update plugin')
+  const rollback=await saved()
+  assert.equal(rollback[1].source,first[1].source)
+  assert.equal(rollback[1].enabled,false)
+  const downgrading=structuredClone(update)
+  for(const f of downgrading.plugins){
+    f.version='0.9.0';f.source=f.source.replace('version: "1.0.0"','version: "0.9.0"');f.sha256=hash(f.source)
+  }
+  write(alt,JSON.stringify(downgrading))
+  await review(alt)
+  assert.match(await d.innerText(),/Downgrade from v1\.0\.0/)
+  await include('Clean Lines').check()
+  await include('Task Lens').check()
+  await p.evaluate(()=>localStorage.setItem('cradle.ide.plugins.v1','[]'))
+  await click('Install selected')
+  await p.getByText(/Plugins changed\. Open the pack again/).first().waitFor()
+  assert.deepEqual(await saved(),[])
+  assert.deepEqual(errors,[])
+  console.log('PASS · Offline SDK, deterministic plugin packs, integrity and tests, selective import/export, permission changes, diff, rollback, downgrade, atomic saves and stale-window rejection')
+}finally{
+  if(browser)await browser.close()
+  rmSync(scratch,{recursive:true,force:true})
+}

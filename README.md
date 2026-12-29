@@ -33,14 +33,14 @@ See the [Impulse handbook](docs/IDE.md#edit-and-navigate) for live templates, ch
 | --- | --- | --- |
 | Editing | Highlighting, completion, navigation, search, rename and refactoring previews, themes and custom keymaps | Native windows, menus and direct folder access |
 | Cradle | Run, test, REPL, execution replay, live values, UI preview, captured interactions and WebAssembly builds | Bundled command-line compiler |
-| Java, Kotlin, Gradle | Incremental source indexing, highlighting, suggestions, references and sample projects | [JDK and K2 compiler analysis, checked refactorings](docs/IDE-JVM.md), Gradle sync, task execution, test results and JDI debugging |
-| Services and data | [Spring routes, beans and configuration, SQLite explorer and SQL console](docs/IDE-SERVICES.md) | Local Spring requests and access to live SQLite files |
-| Performance | [Cradle measurements, report comparison and flame graphs](docs/IDE-PROFILER.md) | Java Flight Recorder for Java, Kotlin and Gradle |
-| Extensions | [Write Cradle plugins](docs/IDE-PLUGINS.md), run project inspections, preview grouped fixes and build tool windows | Same SDK and native menus |
+| Java, Kotlin, Gradle and Maven | Incremental source indexing, highlighting, suggestions, references and sample projects | [JDK and K2 compiler analysis, checked refactorings](docs/IDE-JVM.md), Gradle and Maven sync, task execution, test results and JDI debugging |
+| Services and data | [Spring routes, beans and configuration, SQLite explorer and SQL console](docs/IDE-SERVICES.md) | Local Spring requests, SQLite copies, migration previews and read-only PostgreSQL sessions |
+| Performance | [Cradle measurements, report comparison and flame graphs](docs/IDE-PROFILER.md) | Native Cradle CPU sampling, Java Flight Recorder, JVM attachment and heap dump analysis |
+| Extensions | [Write Cradle plugins](docs/IDE-PLUGINS.md), run project inspections, preview grouped fixes, build tool windows and exchange tested plugin packs | Same SDK and native menus |
 | Impulse Relay | Compare saved project snapshots and trace dependency paths | Multi-folder history, Git import/export, parallel copies, read-only MCP and live events |
 | Development tools | Project import and ZIP export | Interactive terminal, Git graph, staging, branch and remote controls, conflict resolution and GitHub reviews |
 
-The Windows preview adds native file and folder access, external file change detection, recovery and a local Cradle command-line compiler. See the [Windows guide](native/windows/README.md) for platform details.
+The Windows preview adds native file and folder access, external file change detection, recovery and a local Cradle command-line compiler. Its desktop bridge also supports compiler analysis, Gradle and Maven, debugging, Flight Recorder and heap dump analysis. The JVM checks run through a portable host fixture and Chromium. Windows execution and WebView2 integration still need validation on Windows. See the [Windows guide](native/windows/README.md) for prerequisites.
 
 This is an early release. See [the IntelliJ workflow comparison and current boundaries](ROADMAP.md) for the differences between source indexing and compiler-backed analysis, and between replay and live debugging.
 

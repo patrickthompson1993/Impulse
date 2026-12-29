@@ -87,7 +87,7 @@ public final class ImpulseProbe {
         }
     }
     private static String path(Location l) {
-        try { return l.sourcePath(); }
+        try { return l.sourcePath().replace('\\', '/'); }
         catch (AbsentInformationException x) { return ""; }
     }
     private static boolean matches(String requested, String source) {

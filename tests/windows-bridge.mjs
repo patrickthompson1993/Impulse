@@ -17,15 +17,17 @@ mkdirSync(project)
 const sample=join(project,'Hello.cradle')
 const original=read('examples/Arrows.cradle').replace(/\r\n?/g,'\n')
 writeFileSync(sample,original.replace(/\n/g,'\r\n'))
+const checkJvm=process.env.IMPULSE_WINDOWS_TEST_JVM==='1'
 const marks={
   'Hello.cradle':'cradle','RelayTest.cradle':'cradle','Latest.cradle':'cradle',
   'Helper.java':'java','Start.kt':'kotlin','build.gradle.kts':'gradle',
   'cradle.json':'manifest','package.json':'package','App.tsx':'tsx','README.md':'readme',
   'test.ps1':'powershell','theme.css':'css','notes.txt':'text'
 }
+if(checkJvm){delete marks['Start.kt'];delete marks['build.gradle.kts']}
 for(const name of Object.keys(marks))if(name!=='Hello.cradle'){
   const text=name==='cradle.json'?JSON.stringify({projects:{hello:'Hello.cradle'}})
-    :name.endsWith('.json')?'{}':name==='Helper.java'?'class Helper {}':''
+    :name.endsWith('.json')?'{}':name==='Helper.java'?'public class Helper {public static void main(String[] args){System.out.println("Windows host score: "+6*7);}}':''
   writeFileSync(join(project,name),text)
 }
 const fixture=spawn('cargo',['run','--quiet','--locked','--manifest-path','native/windows/Cargo.toml',
@@ -39,9 +41,11 @@ const p=await browser.newPage({viewport:{width:1450,height:900},reducedMotion:'r
 p.setDefaultTimeout(9000)
 p.on('pageerror',e=>errors.push(e.message))
 p.on('console',e=>{if(e.type()==='error')errors.push(e.text().slice(0,220))})
-const deliver=data=>p.evaluate(data=>window.receiveFromHost({data}),data)
+let deliveries=Promise.resolve()
+const deliver=data=>deliveries=deliveries.then(()=>p.evaluate(data=>window.receiveFromHost({data}),data))
 createInterface({input:fixture.stdout}).on('line',line=>{
   const msg=JSON.parse(line)
+  if(msg.event)return void deliver(msg).catch(err=>errors.push(err.message))
   const reply=pending.get(msg.id)
   if(!reply)return errors.push('Unknown request id '+msg.id)
   pending.delete(msg.id)
@@ -66,6 +70,8 @@ const ready=()=>p.waitForFunction(()=>window.cradleWorkbench?.ready,null,{timeou
 try{
   await p.exposeFunction('postToHost',ask)
   await p.addInitScript(()=>{
+    window.seen=[]
+    addEventListener('impulse-jvm',e=>window.seen.push(e.detail))
     window.chrome??={}
     window.chrome.webview={
       postMessage:message=>{window.postToHost(message)},
@@ -90,6 +96,20 @@ try{
     await p.locator('.treeEntry[data-doc="'+name+'"]').click()
     await p.locator('.tab.active[data-doc="'+name+'"] .fileMark[data-file-icon="'+mark+'"]').waitFor()
     assert.equal(await p.locator('.crumbPart .fileMark').first().getAttribute('data-file-icon'),mark)
+    if(checkJvm&&name==='Helper.java'){
+      for(const action of ['jvmSync','run']){
+        await p.evaluate(action=>{window.seen=[];window.cradleWorkbench.dispatch(action)},action)
+        await p.waitForFunction(()=>window.seen.some(e=>e.event==='end'),null,{timeout:30000})
+        const seen=await p.evaluate(()=>window.seen)
+        const spec=sent.filter(m=>m.op==='jvmStart').at(-1).args
+        assert.equal(spec.engine,'javac')
+        assert.equal(spec.action,action==='jvmSync'?'sync':'run')
+        assert.equal(seen.at(-1).code,0,JSON.stringify(seen).slice(-700))
+        if(action==='jvmSync')assert.ok(seen.some(e=>e.event==='symbols'))
+        else await p.getByText(/Windows host score: 42/).first().waitFor()
+      }
+      console.log('Windows bridge editor sync, Java compiler symbol packets and Run output verified.')
+    }
   }
   await sourceIs(original)
   await ink.focus()

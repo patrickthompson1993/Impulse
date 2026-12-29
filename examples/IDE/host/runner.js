@@ -223,7 +223,10 @@ async function runTests(checkOnly=false){
   }else showPanel('bottom','test',true)
 }
 function breakpoints(){
-  return documents().flatMap(doc=>Array.from(doc.breakpoints,([line,attrs])=>({path:doc.path,line,...attrs})))
+  const rows=[]
+  for(const doc of S.space.docs.values())if(doc.loaded||doc._breakpoints)
+    for(const [line,attrs] of doc.breakpoints)rows.push({path:doc.path,line,...attrs})
+  return rows
 }
 function toggleBreakpoint(path,line,condition,enabled=true) {
   const doc=S.space.docs.get(path)

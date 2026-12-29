@@ -7,7 +7,7 @@
   if (!webview) throw Error('The Windows WebView2 bridge is missing.')
   const pending = new Map()
   let serial = 0, activeRoot = ''
-  const approved = new Set(['cradle-change', 'cradle-jvm', 'cradle-shell', 'cradle-command'])
+  const approved = new Set(['cradle-change', 'impulse-jvm', 'cradle-shell', 'cradle-command'])
   const request = (op, args = {}) => new Promise((resolve, reject) => {
     if (pending.size >= 256) return reject(Error('Too many pending requests. Try again in a moment.'))
     const id = ++serial
@@ -47,6 +47,6 @@
     update()
   }, {once:true})
   Object.defineProperty(window, 'cradleIDE', {value:Object.freeze({
-    platform:'windows', capabilities:Object.freeze(['files']), request
+    platform:'windows', capabilities:Object.freeze(['files','jvm','profile']), request
   })})
 })()

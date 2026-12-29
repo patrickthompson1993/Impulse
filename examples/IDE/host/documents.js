@@ -18,7 +18,7 @@ const documents=()=>[...S.space.docs.values()]
 const dirty=()=>documents().filter(d=>d.loaded&&d.dirty)
 const actualFile=p=>typeof p==='string' && !p.includes('\0') && !p.includes('\\') &&
   p.split('/').every(n=>n!==''&&!n.startsWith('.')&&!['node_modules','target','vendor','__pycache__','build','out','gradle.properties','local.properties'].includes(n.toLowerCase())) &&
-  /\.(?:cradle|md|json|txt|js|mjs|ts|css|html|svg|java|kt|kts|gradle|groovy|properties|toml|xml|cjs|jsx|tsx|yaml|yml|sql|rs|swift|py|rb|sh|ps1)$/i.test(p)
+  /\.(?:cradle|md|json|txt|js|mjs|ts|css|html|svg|java|kt|kts|gradle|groovy|properties|toml|xml|cjs|jsx|tsx|yaml|yml|sql|http|rest|rs|swift|py|rb|sh|ps1)$/i.test(p)
 const isSource=p=>p.endsWith('.cradle')
 const disk=()=>!!S.space && ['native','folder','file'].includes(S.space.kind)
 function safeName(path) {
@@ -27,16 +27,26 @@ function safeName(path) {
 function sampleSpace(name='Pendulum',inputs=EMBED.starters[name]) {
   const docs=new Map()
   for(const [path,text] of Object.entries(inputs)) docs.set(path,new EditBuffer(path,text))
-  const primary=name==='Live UI'?'Deck.cradle':name==='Website'?'views/index.html':name==='Pendulum'?'app/Motion.cradle':name==='IDE core'?'Frame.cradle':name==='Gradle'?'build.gradle.kts':[...docs.keys()].find(isSource)||[...docs.keys()].find(p=>/\/Main\.(java|kt)$/.test(p))
+  const primary=name==='Live UI'?'Deck.cradle':name==='Website'?'views/index.html':name==='Pendulum'?'app/Motion.cradle':name==='IDE core'?'Frame.cradle':name==='Maven'?'app/src/main/java/dev/example/App.java':name==='Gradle'?'build.gradle.kts':[...docs.keys()].find(isSource)||[...docs.keys()].find(p=>/\/Main\.(java|kt)$/.test(p))
   return {name,kind:'local',docs,path:primary,root:'',id:'local:'+name}
 }
-function nativeSpace(data) {
+// The overwhelming majority of files in a large workspace are unopened.
+// Allocate editing state on first use, including optional navigation markers.
+class PendingDocument {
+  constructor(path,size=0,diskStamp=null){
+    this.path=path;this.size=size;this.diskStamp=diskStamp
+    this.rev=0;this.loaded=false
+  }
+  get breakpoints(){return this._breakpoints??=new Map()}
+  get bookmarks(){return this._bookmarks??=new Set()}
+}
+function nativeSpace(data,previous) {
   if(!data?.root)return null
   const docs=new Map()
-  for(const {path,size} of data.files)if(actualFile(path)) {
-    const buffer=new EditBuffer(path)
-    buffer.size=size
-    docs.set(path,buffer)
+  for(const {path,size,diskStamp} of data.files) {
+    const old=previous?.get(path)
+    if(old)docs.set(path,old)
+    else if(actualFile(path))docs.set(path,new PendingDocument(path,size,diskStamp))
   }
   if(data.truncated)notify('This folder exceeded the file limit. Open a smaller subfolder for complete results.')
   return {id:(windows?'windows:':'mac:')+data.root,kind:'native',name:data.name,path:data.path,root:data.root,docs,truncated:!!data.truncated,folders:new Set(data.folders||[])}
@@ -77,10 +87,12 @@ async function readGroup(space,paths) {
   return out
 }
 function beginLoad(space,path,buffer,promise) {
-  buffer.loading=promise.then(({text,version})=>{
+  buffer.loading=promise.then(({text,version,diskStamp,size})=>{
     if(space.docs.get(path)!==buffer||buffer.path!==path)throw Error(path+' changed during loading. Try again.')
     const doc=new EditBuffer(path,text,version)
-    doc.breakpoints=buffer.breakpoints;doc.bookmarks=buffer.bookmarks
+    doc.size=size??buffer.size;doc.diskStamp=diskStamp||null
+    if(buffer.loaded||buffer._breakpoints)doc.breakpoints=buffer.breakpoints
+    if(buffer.loaded||buffer._bookmarks)doc.bookmarks=buffer.bookmarks
     space.docs.set(path,doc)
     return doc
   }).finally(()=>{buffer.loading=null})
@@ -262,13 +274,15 @@ async function saveDocs(list,quiet=false) {
     if(space.kind==='local')await storeLocal(space,pairs)
     for(const [doc,source,text] of pairs) {
       if(space.kind==='native') {
-        doc.version=(await nativeRequest(space,'save',{path:doc.path,text,version:doc.version})).version
+        const saved=await nativeRequest(space,'save',{path:doc.path,text,version:doc.version})
+        doc.version=saved.version;doc.diskStamp=saved.diskStamp||null;doc.size=saved.size??doc.size
       }else if(space.kind==='folder'||space.kind==='file') {
         doc.version=await saveBrowser(space,doc,text)
       }
       doc.saved=source;doc.fresh=false;doc.external=false
       if(source===doc.source)doc.snapshot('Saved')
     }
+    if(space===S.space&&space.kind==='native'&&typeof jvm!=='undefined')jvm.saved?.(selected)
     if(!quiet)notify('Saved '+(pairs.length===1?fileName(pairs[0][0].path):pairs.length+' files')+
       (space.kind==='local'?' in this workspace':''),'ok')
     return true
@@ -338,9 +352,9 @@ async function pickWorkspace(folder=false) {
   let dir,name,kind='local'
   function include(path,handle) {
     if(!actualFile(path))return
-    if(docs.size>=10000)throw Error('This workspace contains over 10,000 text files. Open a smaller folder.')
+    if(docs.size>=50000)throw Error('This workspace contains over 50,000 text files. Open a smaller folder.')
     handles.set(path,handle)
-    docs.set(path,new EditBuffer(path))
+    docs.set(path,new PendingDocument(path))
   }
   if(folder&&window.showDirectoryPicker){
     dir=await window.showDirectoryPicker()

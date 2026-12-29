@@ -30,6 +30,8 @@ const kind = (path: text) -> text -> {
         "yaml" -> "YAML",
         "yml" -> "YAML",
         "sql" -> "SQL",
+        "http" -> "HTTP",
+        "rest" -> "HTTP",
         "rs" -> "Rust",
         "swift" -> "Swift",
         "py" -> "Python",
@@ -51,6 +53,9 @@ const glyph = (path: text) -> text -> {
         ".gitignore" -> "git",
         "gradlew" -> "gradle",
         "gradlew.bat" -> "gradle",
+        "pom.xml" -> "maven",
+        "mvnw" -> "maven",
+        "mvnw.cmd" -> "maven",
         _ -> kind(name).lower()
     }
 }
@@ -112,6 +117,7 @@ test "branch changes protect pending work" {
     branchBlock(0, false, false) != "" && branchBlock(0, true, true) != ""
 }
 test "Gradle scripts win over Kotlin" { glyph("app/build.gradle.kts") == "gradle" && glyph("Tools.kts") == "kotlin" }
+test "Maven projects have a dedicated mark" { glyph("lib/pom.xml") == "maven" && glyph("lib/config.xml") == "xml" && glyph("mvnw.cmd") == "maven" }
 test "use project and documentation marks" { glyph("ui/Cradle.json") == "manifest" && glyph("README.md") == "readme" }
 test "case and fallback" { glyph("docs/API.MD") == "markdown" && glyph("vendor/file.xyz") == "text" }
 test "do not confuse Java and JavaScript" { kind("Main.java") == "Java" && kind("Main.mjs") == "JavaScript" }

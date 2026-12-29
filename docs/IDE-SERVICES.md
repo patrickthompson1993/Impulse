@@ -1,4 +1,4 @@
-# Spring Boot and SQLite in Impulse
+# Spring Boot and databases in Impulse
 
 Open **Tools → Spring Boot endpoints and beans** to inspect a Java or Kotlin project. For a database, choose **Tools → Database explorer and SQL console**. Both open the same workspace. You can also search the actions for `spring boot` or `sql`.
 
@@ -14,7 +14,7 @@ Open **Tools → Spring Boot endpoints and beans** to inspect a Java or Kotlin p
 
 The starter uses [Spring Boot 4.2.1](https://plugins.gradle.org/plugin/org.springframework.boot/4.2.1). JDK 21 and Gradle 8.14.3 work with this project. Check [Spring Boot's requirements](https://docs.spring.io/spring-boot/system-requirements.html) for other toolchains. The first Gradle build needs network access unless its dependencies are already cached.
 
-For the complete application including properties, save the example as a folder and open that folder. Review the Gradle scripts before trusting it. From an endpoint, choose the run or debug action. Impulse uses the Gradle `bootRun` task for the associated module. Where native JVM execution is unavailable, use the command preview with your own Gradle installation.
+For the complete application including properties, save the example as a folder and open that folder. Review the Gradle scripts before trusting it. From an endpoint, set **Launch profile** to `dev` and choose the run or debug action. The launcher sets `SPRING_PROFILES_ACTIVE` for that Gradle run. Keep the default to leave the environment unchanged. This selector belongs to the module and lasts for the session. **Preview profile** only changes source analysis. Impulse uses the Gradle `bootRun` task for the associated module. Where native JVM execution is unavailable, use the command preview with your own Gradle installation.
 
 To run the example with its development profile in a terminal, start in the project folder.
 
@@ -36,6 +36,8 @@ The result has `latency` equal to `40`. Stop the server when you finish.
 
 ### Local requests
 
+For handlers with a Java record or Kotlin data class as the request body, **Insert example** fills an empty editor with synthetic JSON. Expand **Request fields** to jump to the type or a nested field. Lists include one example item. The builder recognizes simple `@JsonProperty` names and skips ignored, read-only and recognized sensitive fields. Unknown types, recursive references and large models yield partial examples. Review validation rules and serializer settings before sending. Shape hints are advisory.
+
 **Send once** is available for trusted folders in Impulse for Mac. Review the method, destination and body, then confirm the individual request in the native prompt. Even local endpoints can modify real data.
 
 - The destination is HTTP on `127.0.0.1`, port 1024–65535. The client doesn't follow redirects, send saved credentials or attach cookies.
@@ -43,18 +45,73 @@ The result has `latency` equal to `40`. Stop the server when you finish.
 - The response view shows elapsed time, HTTP status, bytes and a filtered preview. The native client limits response size to 256 KiB. Edited requests retain a clearly marked previous response until you send again.
 - Keep credentials out of previews and copied requests. Sensitive-name checks and value detection are best effort. **Copy HTTP** puts the text shown in the preview on your system clipboard.
 
+### Reuse request files
+
+Open **HTTP client · local requests** from Tools. Use **Scratch request** for a temporary draft, or open a project with `.http` or `.rest` files. Relay Lab includes `Relay.http`. Selecting a request previews it without sending anything. Choose a matching path to inspect a Spring handler, or use **Open source** to edit the original. Preview edits stay in memory until you close the panel.
+
+```http
+@base = http://127.0.0.1:8080
+@relay = 2
+
+### Inspect one
+# @expect status = 200
+# @expect $.name = "Catalog"
+GET {{base}}/api/relays/{{relay}}
+Accept: application/json
+
+### Simulate a delay
+# @expect status = 200
+# @expect $.latency < 42
+POST {{base}}/api/relays/simulate
+Content-Type: application/json
+
+{"id": {{relay}}, "name": "Echo", "latency": 42}
+```
+
+The client reads a subset of [HTTP request files](https://www.jetbrains.com/help/idea/http-client-in-product-code-editor.html) with simple [in-place variables](https://www.jetbrains.com/help/idea/http-client-variables.html). Start each request with a method. Use `###` to separate them. A relative path uses the module's local preview port. An absolute URL needs an explicit port and the host `localhost` or `127.0.0.1`. Both use IPv4 loopback. Use only JSON Accept and Content-Type headers. Variables need literal, non-sensitive values above the request. Scripts, private environments and uploads are unsupported. Handler links compare the saved method and literal segments, treating path variables as one segment. Check matching conditions in the source.
+
+### Test several requests together
+
+1. Start Relay Lab with the dev profile. In **Requests**, select **Slow relays**. Choose `dev` under **HTTP environment**. Verify the resolved URL uses port 8181.
+2. Choose **Review collection** to see the requests in the same file. **Read only** selects up to 16 eligible GET, HEAD and OPTIONS requests. Inspect each target before sending because even a GET can change a server.
+3. Include **Simulate a delay** and choose **Run collection**. Review the full method, URL and JSON body of every selection in the Mac confirmation dialog. The client sends requests in order. All nine checks should pass.
+4. Expand a result to inspect timing and redacted JSON. A failed status or check is visible alongside subsequent results. A network failure or cancellation stops the remaining requests. Closing the tool cannot undo server side effects.
+
+Create a public `http-client.env.json` beside the request file or in the workspace root to switch ports or sample IDs. File defaults remain active until you choose an environment. Values from the selected environment override simple `@name` declarations. Use non-sensitive strings, numbers or booleans. Keep the file under 64 KiB with up to 24 environments and 64 variables per environment.
+
+```json
+{
+  "dev": { "base": "http://127.0.0.1:8181", "relay": 2 }
+}
+```
+
+Put an Impulse `# @expect` line above the method to check `status`, `elapsed` in milliseconds, or the redacted JSON body. A path like `$.items[0].id` reads fields by name and zero-based array index. Use `exists` for presence, `=` or `!=` for scalar JSON values and `<`, `<=`, `>` or `>=` for numbers. Quote strings as JSON. Missing paths and masked fields fail the check. No check runs JavaScript. Keep to 16 checks per request, 16 requests per run and 64 KiB of combined request bodies.
+
 ## Understand the source index
 
 The worker parses local declarations without running the application. Reopening reuses unchanged source entries. The source budget is 48 MiB overall and 1 MiB per file. A partial-index notice means some declarations may be missing.
 
-- **Endpoints** combines class and handler mappings. Filter by method, route, class, handler or file. Inspect matching paths when several handlers use the same method. Check [Spring's mapping conditions](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html) before treating an overlap as a conflict.
-- **Beans** follows constructor, field and method dependencies, with reverse links to consumers. Inspect qualifiers, primary candidates, active profiles and possible missing or ambiguous dependencies. A source link opens the matching declaration.
+- **Endpoints** combines class and handler mappings. Filter by method, route, class, handler, parameter type or file. Inspect matching paths when several handlers use the same method. Check [Spring's mapping conditions](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html) before treating an overlap as a conflict.
+- **Beans** follows constructor, field and method dependencies, with reverse links to consumers. Inspect qualifiers, primary candidates, active profiles and possible missing or ambiguous dependencies. A source link opens the matching declaration. Filter by type, provider alias or qualifier as well as name.
 - **Configuration** compares local application properties and YAML profile declarations. Follow a key to a source or consumer. The preview uses available literal settings for server paths and ports. Environment variables, external files, command-line settings and application code may override them.
 - **Database** also indexes local SQL table and view declarations and JPA entity mappings. Select a declaration and inspect its source location or compare mapped names against a matching open snapshot. This check finds possible drift. It doesn't apply migrations.
 
+Choose **Beans → Check wiring** to list shared names, possible missing or ambiguous dependencies and cycles. Select a flagged bean and follow each linked step of a cycle. **Show all beans** restores the full list. Changing the preview profile clears the inspection so you can run it again. The check examines up to 256 inputs per declaration and traces only unambiguous, eager constructor or factory dependencies in the same module. Field injection, setters, lazy providers and optional values do not create cycle warnings.
+
 This is static analysis. Custom composed annotations, generated sources, framework defaults, runtime conditions, nonliteral mappings, custom naming strategies, external bean providers and component scan boundaries may change actual behavior. Confirm warnings against the running application.
 
-## Inspect a database
+### Follow an entity to its table
+
+1. Open a Spring Data repository in **Beans** and select the entity under **Domain model**, or choose a class in **Database → Entities**.
+2. Follow a field to Java or Kotlin, open a linked relationship, or inspect the corresponding migration. **Show issues only** filters possible mismatches.
+3. Attach an SQLite snapshot or connect PostgreSQL, then reopen the entity and choose **Compare snapshot** or **Compare live schema**. Once the schema has loaded, switch between it and individual migrations using **Compare mapping with**. This operation reads metadata only.
+4. Choose **Inspect table** to browse indexes, key actions and links to matching source fields. **Data** shows the rows.
+
+The review checks simple names, text and numeric type families, primary keys, explicit required and unique constraints, and single-column joins. It recognizes Java fields, zero-argument property getters, Kotlin properties, and direct annotations including `@Table`, `@Column`, `@Id` and `@JoinColumn`. It uses `@Access` or the placement of `@Id` to choose a Java access style. When a name is absent it tries snake case, and for an owning to-one relationship it assumes an `_id` suffix unless a referenced name is available. Confirm inferred names against the actual provider. See the [Jakarta Persistence access rules](https://jakarta.ee/specifications/persistence/3.2/jakarta-persistence-spec-3.2).
+
+Treat these results as review hints. Each comparison uses one `CREATE TABLE` declaration or the selected database schema. It does not replay changes across migration files, resolve custom converters, infer an entire inheritance hierarchy or expand embedded, collection and multi-column relationship mappings. Up to 128 direct members appear per entity.
+
+## Inspect an SQLite database
 
 **Choose database** reads a private in-memory snapshot of a `.db`, `.sqlite` or `.sqlite3` file. Disconnect and reopen it to see newer changes. Close writers first. For a database in use, export a consistent SQLite backup with your database tools. Never remove journal or WAL files to force the explorer to open a database.
 
@@ -63,7 +120,13 @@ This is static analysis. Custom composed annotations, generated sources, framewo
 | Mac desktop | System SQLite | Up to 128 MiB. A changing file or active journal is rejected. |
 | Browser and Windows | Bundled SQLite WebAssembly worker | Up to 64 MiB. Use a standalone export in rollback journal mode. The file picker can't verify companion WAL files. |
 
-Choose a table. In **Data**, sort with a column heading, search a column for literal text or click a cell to inspect it. Pages contain up to 100 rows. **JSON** and **TSV** copy the displayed result data. In **Structure**, inspect columns, indexes and foreign keys.
+Choose a table. In **Data**, sort with a column heading. Use **Contains** for literal substring matching or **Equals** for an exact value. Click a cell to inspect it, or move with the arrow keys and press Enter. Pages contain up to 100 rows. **JSON** and **TSV** copy the displayed result data.
+
+In **Structure**, inspect columns, foreign keys, update and delete rules and index field order. Select an underlined single-column key in **Data**, then choose **View related** to fetch matching rows. For a quick example, open **requests**, select a value in **service_id** and choose **View related services**. **Back to requests** reloads the original page with its sort and filter intact. Composite keys remain visible in **Structure**. Masked, empty, unsupported and long key values have no direct lookup. These navigation controls also work with local PostgreSQL.
+
+Select a query result cell to follow its original column through a SQL alias or join. **Structure** focuses the column definition. The SQL file and entity buttons open matching declarations in your editor. Pure expressions may have no source column. PostgreSQL summaries can point to an aggregate input. A source link closes the database session. If you have staged or committed a private copy, Impulse asks before discarding it.
+
+When you close the explorer, the SQL file editor remembers up to 1,024 table or view names and 2,048 column names with type labels from inspected tables. These suggestions stay in memory in this workspace. They omit values and recognized sensitive names. Use **Disconnect snapshot** before closing, or reopen the explorer and choose **Forget schema hints**, to clear them.
 
 ### Compare a query with its plan
 
@@ -85,12 +148,68 @@ Choose **Run query**, then **Explain** to compare the rows with SQLite's query p
 | Run the selection or the whole editor | ⌘ Enter on Mac, Ctrl+Enter elsewhere |
 | Show the query plan | ⌘ Shift Enter on Mac, Ctrl+Shift+Enter elsewhere |
 | Start from the selected table | **Use table** |
-| Bring in the active SQL file | **Use editor SQL** |
+| Bring in the active SQL file or highlighted text without running | **Use editor SQL** or **Use selection** |
 | Reuse a query | **History** stores up to 30 successful entries for this connection |
 
 The console accepts one read-only query at a time using supported SQLite functions. It enforces limits on statement size, runtime and result size. Expect up to 300 rows. Long cells may be shortened. Byte arrays show their size. A warning flags incomplete or masked results. Use **Cancel** for a slow query. Disconnecting or closing the workspace discards the snapshot, query history and result data.
 
 SQLite [deserialization](https://sqlite.org/c3ref/deserialize.html) keeps the original file outside the engine. A query authorizer, read-only mode, resource limits and a function allowlist restrict operations. Follow [SQLite guidance for untrusted databases](https://sqlite.org/security.html). Open only files you trust. Display masking can't reliably identify every secret inside a database.
+
+### Compare and rehearse migrations
+
+Select a table declaration under **Migrations** with SQLite or PostgreSQL open. Choose **Compare schema** to inspect the matching database definition. Impulse compares names, common type families, primary and foreign keys, required fields and single-column uniqueness. Additional database columns are listed separately. This checks the selected declaration and can flag columns changed by subsequent migrations. PostgreSQL uses metadata only.
+
+To test proposed SQLite changes against the data in a snapshot or committed private copy, choose **Try sample** and open **SQL console**. Choose **Review migration → Example migration**. This puts the following example into the console.
+
+```sql
+ALTER TABLE requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 10;
+CREATE INDEX by_priority ON requests(priority DESC, status);
+CREATE TABLE alerts(id INTEGER PRIMARY KEY, request_id INTEGER REFERENCES requests(id));
+```
+
+1. Choose **Review migration**. Check the proposed statements and their order. You can also review a whole SQL file from a table declaration. For a mixed script, highlight just the supported schema statements in the console.
+2. Choose **Dry run**. Impulse creates a temporary memory copy, runs the statements in order and checks foreign keys. The transaction rolls back automatically. The preview has no save operation.
+3. Look for **Rolled back**, the verified operations and any skipped objects. To see the error path, try `CREATE UNIQUE INDEX by_status ON requests(status);`. Repeated status values make the constraint fail. The preview flags the failing statement and discards the entire copy.
+
+The preview accepts up to 16 statements and 64 KiB total on an SQLite snapshot up to 32 MiB. It supports ordinary `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX` and `ALTER TABLE … ADD COLUMN` with simple constraints. Statements requiring triggers, data changes, extension functions, attached databases or unsupported schema operations are blocked. Test a real migration with your application's database and migration tool before deployment.
+
+### Review a write on a private copy
+
+**Run query** stays read-only throughout this workflow. A separate action stages writes to an isolated database up to 32 MiB. The original file remains untouched.
+
+1. Choose **Try sample**, then **New working copy**. Try `UPDATE requests SET status = 200 WHERE status = 503;`.
+2. Choose **Stage write**. Compare the previous rows and staged values side by side. Expand the statement summary to review the exact SQL. Run another SELECT to compare it on both versions.
+3. Choose **Roll back** to abandon this statement, or **Commit to copy** to keep it in memory. A later rollback preserves earlier commits. **Discard copy** returns to the original snapshot.
+4. **Export copy** saves the full database in a separate file, including any sensitive content masked in the grid. Confirm the destination and keep it private. On desktop, Impulse requires a new filename. In a browser, check your browser's download prompt.
+
+To change rows directly, open a table in **Data** while a private copy is active. Choose **Add row**, or select a cell and choose **Edit cell** or **Delete row**. Select a value type and review the SQL preview before staging. Explicit NULL and the column default are separate choices. Edits and deletions need a visible, complete primary key of up to 16 columns. Generated columns, sensitive fields, primary key updates and incomplete or masked values stay out of the edit controls. If the operation did not change exactly one row, the only option is to roll back.
+
+Each stage accepts one INSERT, UPDATE or DELETE on an ordinary table. The engine checks foreign keys and rejects triggers, RETURNING clauses, attached databases and reads from recognized sensitive columns. The default preview follows up to 20 affected row IDs. Tables without row IDs show a sample instead. Check a targeted SELECT before committing if a key changed, a replacement occurred or the grid shows only a sample. Browser cancellation is unavailable while a copy is active because it would discard the entire in-memory database. The engine's execution deadline still applies. Closing Services loses every unexported copy.
+
+## Inspect local PostgreSQL on Mac
+
+1. Open a saved, trusted project in Impulse for Mac. Install a local PostgreSQL client with libpq 14 or newer. Impulse looks in standard Homebrew, Postgres.app and EnterpriseDB installation paths.
+2. Start your own trusted PostgreSQL 14+ development server. Use a dedicated role with read-only grants. Impulse refuses superusers and replication roles.
+3. Choose **Connect PostgreSQL**. Enter the local port, database, role, schema and optional password in the Mac dialog. Passwords require libpq 16+ and a server using [SCRAM authentication](https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-REQUIRE-AUTH). Traffic stays on 127.0.0.1 and is unencrypted. Do not use production credentials.
+4. Choose a table under **Live tables**. Filter by a column, sort, then choose **Explain page** to see the estimated rows and cost beside the grid. **Refresh data** reloads the current table. **Refresh schema** discovers changes to tables and columns. End the session with **Disconnect PostgreSQL** or close Services.
+
+The connection lives in the native process. Project settings, connection strings and password files are ignored. Launch Impulse without PostgreSQL environment overrides. Database, schema and role names must use simple identifiers. The explorer connects to one user-selected schema and lists up to 1,024 readable ordinary tables. Views, foreign tables and tables with row-level security are excluded. Recognized sensitive columns are masked and unsupported types are labeled.
+
+The explorer issues bounded [read-only transactions](https://www.postgresql.org/docs/15/sql-set-transaction.html) using [parameterized queries](https://www.postgresql.org/docs/15/libpq-exec.html). Page results can change between reads. Preview and export only data you're authorized to access. Working copies and writes require SQLite.
+
+Open **SQL console** on a PostgreSQL connection. Choose **Use table** or **Group by** to start a query. Run with Command+Enter, or add Shift to explain the query without executing it. Use Ctrl in place of Command on a PC keyboard. For example, a schema with requests and services could support this query.
+
+```sql
+SELECT s.name AS service, count(*) AS requests, avg(r.duration_ms) AS average
+FROM requests AS r
+INNER JOIN services AS s ON r.service_id = s.id
+WHERE r.status >= 400
+GROUP BY s.name
+ORDER BY requests DESC
+LIMIT 20
+```
+
+The PostgreSQL console accepts one `SELECT` on the connected schema. It validates identifiers against the visible tables, binds literal values and rebuilds the query. Supported forms include `DISTINCT`, up to two inner or left joins on matching columns, `WHERE` comparisons with `AND` and `OR`, `LIKE`, `ILIKE`, `IN`, `BETWEEN`, null checks, `GROUP BY`, `ORDER BY`, `LIMIT` and `OFFSET`. Summaries include `count`, `min`, `max`, `sum` and `avg`. Arbitrary expressions, casts, scripts, writes, subqueries and custom functions are outside this subset. Statements are limited to 16 KiB, 512 tokens, a two-second server timeout and 300 result rows. Explain shows estimated costs and row counts. Query history stays in the current connection.
 
 ## Verify a build
 
@@ -106,4 +225,6 @@ xcrun swiftc -swift-version 5 -parse-as-library \
 "$temp/check"
 ```
 
-These tests use temporary databases and a loopback HTTP fixture. They cover snapshot integrity, query restrictions, cancellation, request validation, response filtering and bridge lifetime.
+For an end-to-end loopback test, run `IMPULSE_RELAY_FIXTURE="$temp/check" node tests/ide-services.mjs` with JDK 21, Gradle and the starter dependencies already in the Gradle cache. The test builds the bundled starter offline, launches it in a temporary directory with a random loopback port, and routes three requests from the IDE through the Swift client. It checks the dev profile and all nine assertions. The test harness replaces the workspace bridge and confirmation dialog.
+
+These tests use temporary databases and a loopback HTTP fixture. To include a disposable local PostgreSQL server, install Homebrew PostgreSQL and run `IMPULSE_PG_FIXTURE=1 "$temp/check"`. The optional test creates a temporary data directory, a local port and throwaway roles. It checks a passwordless reader and verifies SCRAM login if the client is libpq 16 or newer. Older clients must reject password use. The fixtures also cover snapshot integrity, query restrictions, cancellation, request validation, response filtering and bridge lifetime.

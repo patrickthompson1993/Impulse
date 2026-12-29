@@ -4,6 +4,26 @@ Open **Tools → Manage Cradle plugins** or press Shift twice and type `plugin`.
 
 Select **Overview** to review the tests and access. Choose **Install plugin**. Select two lines in any file, press Shift twice, and run **Count nonempty lines**. Try **Trim line endings** to see a diff. Choose **Apply changes** to update the buffer. Undo works before you save.
 
+## Share a tested plugin pack
+
+In **Manage Cradle plugins**, choose **Export pack…**, select the enabled plugins to share and save the JSON file. Each entry contains its ID, version, Cradle source and a SHA-256 checksum. The file excludes your current project, previous plugin versions and session permissions. Inspect the sources before sharing, including any examples you put in your tests.
+
+On another computer choose **Install from file…**. Impulse checks the entire pack offline, compiles each source, matches its declared ID and version and runs every plugin test before showing the list. If any entry fails, the installed copies stay intact. Review **Overview** and **Source**. For updates use **Changes** to compare with the installed source and look for new access. Only check entries you trust. Checksums detect a change relative to a known copy. They do not verify authorship.
+
+**Install selected** writes all selected entries together. Identical sources are skipped. Disabled plugins remain disabled after an update. A changed source needs fresh permission for live checks and language help. To undo one update, select that plugin and choose **Roll back**. An update in a different window makes an older review stale.
+
+### Run the same checks from a terminal
+
+From the Impulse source checkout with Node 22.14 or newer, try these commands. The checker uses the included compiler and needs no package installation.
+
+```sh
+node tools/plugin.cjs check examples/IDE/Plugins/CleanLines.cradle
+node tools/plugin.cjs pack team.impulse-plugins.json examples/IDE/Plugins/CleanLines.cradle examples/IDE/Plugins/TaskLens.cradle
+node tools/plugin.cjs verify team.impulse-plugins.json --json
+```
+
+Use `--json` on any command for a report with test counts, access and checksums. Failure returns a nonzero exit status. `pack` sorts by plugin ID and refuses to overwrite an existing file. A pack holds up to 16 distinct IDs, 64 KiB of UTF-8 per source and 3 MiB of JSON in total. The command line never installs or enables a plugin.
+
 ## Your first command
 
 **New plugin** opens a separate, editable example. Replace its contents with this file. Use **Test plugin from editor** to run the tests and review the command. No build tool or remote registry is needed.
@@ -102,7 +122,22 @@ const snippets = () -> Template[] -> [
 ]
 ```
 
-Try the complete [Relay Kit plugin](../examples/IDE/Plugins/RelayKit.cradle) or the [Clean Lines inspection](../examples/IDE/Plugins/CleanLines.cradle). Include all entry points you use in the file's `export` list. At least one test must pass and no test may fail. Each plugin must provide an action, inspection or template.
+Try the complete [Relay Kit plugin](../examples/IDE/Plugins/RelayKit.cradle) or the [Clean Lines inspection](../examples/IDE/Plugins/CleanLines.cradle). Include all entry points you use in the file's `export` list. At least one test must pass and no test may fail. Each plugin must provide an action, inspection, template or language helper.
+
+## Context-aware completions and hover help
+
+Open **Manage Cradle plugins → Motion Hints → Review & install → Try it**. Click **Complete sample** to see a rebound formula. Replace the sample with `latch` and click **Hover sample**. After installation, enable **Allow language help in this session**. Type the line below in a Cradle file, trigger completion and accept `bounceSpeed`. Use Tab to edit the speed and rebound. Hover over `speed` for help.
+
+```cradle
+const impact = (speed: number) -> number -> boun
+```
+
+The [example](../examples/IDE/Plugins/MotionHints.cradle) exports two optional pure functions.
+
+- `complete(prefix: text, before: text, expected: text, language: text) -> Template[]` receives the typed prefix, up to 512 preceding characters on the same line, the expected type if known and the language name. Offer up to 16 unique identifiers starting with the prefix. Use regular template fields. Selection expansion is unavailable.
+- `hover(word: text, language: text) -> text` receives the identifier and language. Return a single printable line up to 1,600 characters or an empty string for no help.
+
+Target Cradle, Java, Kotlin, a pipe-separated combination or `*`. A helper receives no file path. Neither function runs on the editor until you opt in for that workspace session. Closing or reloading clears consent. Existing compiler suggestions keep their order and take priority over identical labels. Impulse cancels stale requests and pauses helpers that return invalid output. See the [offline checks](../tests/ide-providers.mjs).
 
 ## Distribution and limits
 

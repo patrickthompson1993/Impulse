@@ -2,6 +2,10 @@
 //! Win32 owns windows, native grants, file pickers and the message pump.
 //! One background queue serializes file operations without stalling input.
 use super::{
+    jvm::{
+        profile::{Profiles, Target},
+        Jvm,
+    },
     watch::Watch,
     webview::{self, Fallible},
     workspace::{field, replace_with, Reply, Workspace},
@@ -29,12 +33,19 @@ use windows::{
 
 const ROUTE: u32 = WM_APP + 61;
 const RETURN: u32 = WM_APP + 62;
+const PICK_TARGET: u32 = WM_APP + 63;
+struct ProfileChoice {
+    targets: Vec<Target>,
+    seconds: u64,
+    send: mpsc::Sender<Option<Target>>,
+}
 
 thread_local! {
     static VIEW:RefCell<Option<ICoreWebView2Controller>>=const{RefCell::new(None)};
     static INBOX:RefCell<VecDeque<String>>=const{RefCell::new(VecDeque::new())};
     static JOBS:RefCell<Option<mpsc::SyncSender<Job>>>=const{RefCell::new(None)};
     static EVENTS:RefCell<Option<mpsc::Receiver<String>>>=const{RefCell::new(None)};
+    static PROFILE_PICKER:RefCell<Option<mpsc::Receiver<ProfileChoice>>>=const{RefCell::new(None)};
     static CLOSING:Cell<bool>=const{Cell::new(false)};
 }
 
@@ -141,6 +152,10 @@ fn worker(hwnd: HWND, data: &Path) {
     let (events, replies) = mpsc::channel();
     let window = hwnd.0 as usize;
     let recovery = data.join("Recovery");
+    let builds = data.join("Builds");
+    let mut profiles = Profiles::new(data.join("Profiles"));
+    let (choices, profile_picker) = mpsc::channel::<ProfileChoice>();
+    PROFILE_PICKER.with(|s| s.replace(Some(profile_picker)));
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
     JOBS.with(|slot| slot.replace(Some(tx)));
     EVENTS.with(|slot| slot.replace(Some(replies)));
@@ -163,8 +178,64 @@ fn worker(hwnd: HWND, data: &Path) {
             })
         };
         let mut _watch = project.as_ref().map(start_watch);
+        let writer = events.clone();
+        let mut jvm = Jvm::new(builds, move |detail| {
+            writer
+                .send(json!({"event":"impulse-jvm","detail":detail}).to_string())
+                .is_ok()
+                && unsafe {
+                    PostMessageW(Some(HWND(window as *mut _)), RETURN, WPARAM(0), LPARAM(0))
+                }
+                .is_ok()
+        });
         while let Ok(job) = rx.recv() {
             let id = job.id;
+            if matches!(job.op.as_str(), "profile" | "jvmInspect") {
+                let output = events.clone();
+                let reply = move |result| {
+                    if output.send(response(id, result)).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(window as *mut _)),
+                                RETURN,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                };
+                if job.op == "profile" {
+                    let selector = choices.clone();
+                    profiles.request(
+                        job.args,
+                        job.chosen,
+                        move |targets, seconds| {
+                            let (send, choice) = mpsc::channel();
+                            selector
+                                .send(ProfileChoice {
+                                    targets,
+                                    seconds,
+                                    send,
+                                })
+                                .ok()?;
+                            unsafe {
+                                PostMessageW(
+                                    Some(HWND(window as *mut _)),
+                                    PICK_TARGET,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            }
+                            .ok()?;
+                            choice.recv().ok().flatten()
+                        },
+                        reply,
+                    );
+                } else {
+                    jvm.inspect(job.args, project.as_ref(), reply)
+                }
+                continue;
+            }
             let change = matches!(
                 job.op.as_str(),
                 "openFile" | "openFolder" | "forgetWorkspace"
@@ -173,9 +244,17 @@ fn worker(hwnd: HWND, data: &Path) {
             let error = if startup { launch_error.take() } else { None };
             let result = match error {
                 Some(reason) => Err(reason),
+                None if matches!(job.op.as_str(),"jvmTools"|"jvmStart"|"jvmCommand") =>
+                    jvm.handle(&job.op,job.args,project.as_ref(),|title| unsafe {
+                        let prompt=HSTRING::from(format!("Allow JVM tools to run code from\n\n{title}\n\nBuild scripts, wrappers, dependencies and programs can read or change your files and access the network. Only allow a project you trust.\n\nThis decision lasts until the folder closes. In-memory examples ask on each launch."));
+                        MessageBoxW(Some(HWND(window as *mut _)),&prompt,w!("Trust this project?  ·  Impulse"),
+                            MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES
+                    }),
                 None => execute(job, &mut project, &recovery),
             };
             if change && result.is_ok() {
+                profiles.reset();
+                jvm.reset();
                 _watch = project.as_ref().map(start_watch);
             }
             let payload = response(id, result);
@@ -189,6 +268,55 @@ fn worker(hwnd: HWND, data: &Path) {
             }
         }
     });
+}
+
+// Only the native UI sees the local JVM list. Recheck process identity
+// in the JDK worker after the user has selected and confirmed a JVM.
+unsafe fn choose_target(hwnd: HWND, pick: &ProfileChoice) -> Option<Target> {
+    let menu = CreatePopupMenu().ok()?;
+    let selected = (|| {
+        let heading = if pick.seconds == 0 {
+            "Inspect a local Java heap"
+        } else {
+            "Record a local Java process"
+        };
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, &HSTRING::from(heading)).ok()?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).ok()?;
+        for (index, t) in pick.targets.iter().enumerate() {
+            let line = HSTRING::from(format!("{}   ·   PID {}", t.name, t.pid));
+            AppendMenuW(menu, MF_STRING, index + 1, &line).ok()?;
+        }
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos).ok()?;
+        let _ = SetForegroundWindow(hwnd);
+        let n = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            pos.x,
+            pos.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0;
+        (n > 0)
+            .then(|| pick.targets.get(n as usize - 1).cloned())
+            .flatten()
+    })();
+    let _ = DestroyMenu(menu);
+    let target = selected?;
+    let message = if pick.seconds == 0 {
+        format!("Count objects in {} (PID {})?\n\nThis may briefly pause the application. The report contains class names and shallow byte counts. No object contents are read.", target.name,target.pid)
+    } else {
+        format!("Record {} (PID {}) for {} seconds?\n\nImpulse will start a temporary Flight Recording with method names, allocations, thread activity and timings. The application keeps running.",target.name,target.pid,pick.seconds)
+    };
+    (MessageBoxW(
+        Some(hwnd),
+        &HSTRING::from(message),
+        w!("Profiler  ·  Impulse"),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+    ) == IDYES)
+        .then_some(target)
 }
 
 unsafe fn picker(
@@ -226,6 +354,8 @@ unsafe fn picker(
     dialog.SetTitle(match op {
         "openFolder" => w!("Open project folder"),
         "export" => w!("Save a copy"),
+        "heap" => w!("Analyze a local .hprof heap dump up to 256 MiB"),
+        "open" => w!("Open a local .jfr recording up to 96 MiB"),
         _ => w!("Open in Impulse"),
     })?;
     if let Err(e) = dialog.Show(Some(hwnd)) {
@@ -300,8 +430,15 @@ unsafe fn route(hwnd: HWND, raw: String) {
         send(&response(id, Ok(Value::Null)));
         return;
     }
-    let chosen = if matches!(op.as_str(), "openFile" | "openFolder" | "export") {
-        match picker(hwnd, &op, args["name"].as_str()) {
+    let grant = match op.as_str() {
+        "openFile" | "openFolder" | "export" => Some(op.as_str()),
+        "profile" => args["action"]
+            .as_str()
+            .filter(|s| matches!(*s, "heap" | "open")),
+        _ => None,
+    };
+    let chosen = if let Some(kind) = grant {
+        match picker(hwnd, kind, args["name"].as_str()) {
             Ok(path) => path,
             Err(e) => {
                 send(&response(id, Err(e.to_string())));
@@ -345,6 +482,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let raw = INBOX.with(|q| q.borrow_mut().pop_front());
             if let Some(raw) = raw {
                 route(hwnd, raw)
+            }
+        }
+        PICK_TARGET => {
+            let prompt =
+                PROFILE_PICKER.with(|s| s.borrow().as_ref().and_then(|rx| rx.try_recv().ok()));
+            if let Some(request) = prompt {
+                let _ = request.send.send(choose_target(hwnd, &request));
             }
         }
         RETURN => {

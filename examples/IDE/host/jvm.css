@@ -42,3 +42,10 @@
 .jvmSignatureInputs>*{min-width:0;width:100%;box-sizing:border-box;font:13px var(--mono)}
 .jvmSignatureBody .danger{font-size:12px;line-height:1.45}
 @media(max-width:530px){.jvmSignatureInputs{grid-template-columns:minmax(0,1fr)}}
+.jvmLibraryDialog{width:min(900px,90vw)}
+.jvmLibraryDialog input{flex:1;min-width:100px}
+.jvmLibraryDialog code{overflow-wrap:anywhere}
+.jvmLibrary{position:relative;min-height:200px;max-height:55vh;font:12px/1.65 var(--mono);background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;overflow:auto;tab-size:4;padding:8px 0;margin:0;user-select:text;-webkit-user-select:text}
+.jvmLibrary>div{width:max-content;min-width:100%}
+.jvmLibrary .selected{background:var(--accent-bg)}
+.jvmLibrary .number{display:inline-block;color:var(--muted);user-select:none;-webkit-user-select:none}

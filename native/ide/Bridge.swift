@@ -136,6 +136,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
     private var trustedRoot: String?
     private var relay: RelaySession?
     private var jvmJob: JVMJob?
+    private let jvmAnalysis = JVMAnalysis()
     private var terminals = [String:TerminalJob]()
     private var selecting = 0
     private var sessionNumber = 0
@@ -414,6 +415,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         for terminal in jobs { terminal.cancel() }
         jvmJob?.cancel()
         jvmJob = nil
+        jvmAnalysis.reset()
         trustedRoot = nil
         sessionNumber += 1
     }
@@ -622,6 +624,23 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         case "openFolder", "openFile": pick(op == "openFolder", reply)
         case "relay": relayAction(args,reply)
         case "jvmTools": reply(JVMTools().available, nil)
+        case "jvmInspect":
+            let sessionID = sessionNumber
+            guard !activeRoot.isEmpty, activeRoot == trustedRoot else {
+                reply(nil, "Sync a trusted JVM project to enable live analysis.")
+                return
+            }
+            do {
+                try jvmAnalysis.inspect(args, activeRoot: activeRoot) { [weak self] response,error in
+                    DispatchQueue.main.async {
+                        guard self?.sessionNumber == sessionID else {
+                            reply(nil, "The active project changed.")
+                            return
+                        }
+                        reply(response,error)
+                    }
+                }
+            } catch { reply(nil, error.localizedDescription) }
         case "profile":
             profilerTools.handle(args, window: window, testing: testing, reply: reply)
         case "services":
@@ -683,6 +702,9 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
                 reply(nil, "Stop JVM tasks and close shells before changing the working tree or history.")
                 return
             }
+            serviceTools.close()
+            profilerTools.close()
+            jvmAnalysis.reset()
             trustedRoot = nil
             sessionNumber += 1
             session.submit(op, args, done: answer(reply))

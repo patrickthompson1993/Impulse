@@ -1,15 +1,16 @@
 // Shared by the offline index and the native workbench. No project scripts
 // run during indexing. A build always starts with an explicit action.
-record Syntax { keywords: text[], types: text[], calls: text[] }
+record Syntax { keywords: text[], contextual: text[], types: text[], calls: text[] }
 record Example { name: text, detail: text, body: text }
 record Plan { engine: text, task: text, label: text }
 
 const dialect = (file: text) -> text -> {
     let path = file.lower()
+    let other = if file == "pom.xml" || file.endsWith("/pom.xml") { "Maven" } else { "" }
     return if path.endsWith(".gradle.kts") { "Gradle Kotlin" } else {
         if path.endsWith(".gradle") { "Gradle Groovy" } else {
             if path.endsWith(".kt") || path.endsWith(".kts") { "Kotlin" } else {
-                if path.endsWith(".java") { "Java" } else { "" }
+                if path.endsWith(".java") { "Java" } else { other }
             }
         }
     }
@@ -32,6 +33,8 @@ const syntax = (language: text) -> Syntax -> {
     }
     return Syntax {
         keywords: (common + if java { javaWords } else { if groovy { "def as in new extends implements trait" } else { ktWords } }).split(" "),
+        contextual: (if java { "module opens requires exports provides uses to with var yield permits sealed record" }
+          else { "actual annotation by catch companion const constructor crossinline data delegate dynamic expect external field file final finally get infix init inline inner internal it lateinit noinline open operator out override param private property protected public receiver reified sealed set setparam suspend tailrec value vararg where" }).split(" "),
         types: (types + "Byte Short Long Float Double Number String StringBuilder List Set Map Collection Iterable Iterator Optional Math Thread Runnable Exception Throwable").split(" "),
         calls: calls.split(" ")
     }
@@ -69,10 +72,20 @@ const plan = (action: text, gradle: bool, kotlin: bool) -> Plan -> {
     } else { Plan { engine: engine, task: action, label: engine + " · " + action } }
 }
 
-// Gradle discovers sources from a saved build. Direct compiler jobs and
+const mavenPlan = (action: text) -> Plan -> {
+    let phase = if action == "check" || action == "sync" { "test-compile" } else {
+        if action == "tasks" { "validate" } else {
+            if action == "test" { "test" } else { if action == "build" { "package" } else { "compile" } }
+        }
+    }
+    let label = if action == "debug" || action == "run" || action == "sync" { action } else { phase }
+    return Plan { engine: "maven", task: phase, label: "Maven · " + label }
+}
+
+// Gradle and Maven discover sources from a saved build. Direct compiler jobs and
 // disposable examples depend on a complete editor snapshot.
 const canBuildPartial = (engine: text, saved: bool, readFailed: bool) -> bool ->
-    engine == "gradle" && saved && !readFailed
+    (engine == "gradle" || engine == "maven") && saved && !readFailed
 
 // Once a compiler is available, a missing or unsafe binding must never
 // silently fall back to a text replacement. A browser can offer an explicitly
@@ -83,11 +96,30 @@ const renameMode = (native: bool, synced: bool, resolved: bool, eligible: bool, 
     } else { if ambiguous { "ambiguous" } else { "text" } }
 }
 
-// Kotlin can preserve evaluation order by naming the original arguments.
-// Java requires a proof for every moved expression and its conversion.
-const signatureMode = (kotlin: bool, moved: bool, readsRemoved: bool, dropsEffect: bool, movesEffect: bool) -> text -> {
+// A project-wide search cannot prove what external clients use. Keep
+// automatic deletion inside the private scope audited by the compiler.
+const deletionMode = (eligible: bool, hidden: bool, references: number) -> text -> {
+    return if !eligible { "unsupported" } else { if references > 0 { "used" }
+        else { if hidden { "verify" } else { "visible" } }
+    }
+}
+
+// Moves affect Java static dispatch and Kotlin file facades. Both ends
+// must be free of executable static initialization.
+const moveMode = (regular: bool, independent: bool, hidden: bool, initializer: bool, mixed: bool) -> text -> {
+    return if !regular || !independent { "owner" } else { if hidden { "scope" } else {
+        if mixed { "mixed" } else { if initializer { "initializer" } else { "verify" } }
+    } }
+}
+
+// Named arguments require a Kotlin declaration and a Kotlin caller. Java
+// source on either end requires a proof for every reordered expression.
+const canNameArguments = (kotlinTarget: bool, kotlinCaller: bool) -> bool ->
+    kotlinTarget && kotlinCaller
+
+const signatureMode = (kotlin: bool, moved: bool, readsRemoved: bool, dropsEffect: bool, positionalEffects: bool) -> text -> {
     return if readsRemoved { "used" } else { if dropsEffect { "drop" } else {
-        if kotlin { "named" } else { if moved && movesEffect { "reorder" } else { "positional" } }
+        if moved && positionalEffects { "reorder" } else { if kotlin { "named" } else { "positional" } }
     } }
 }
 
@@ -98,6 +130,20 @@ const parameterTypes = (kotlin: bool) -> text[] -> {
 
 const parameterText = (kotlin: bool, name: text, type: text) -> text ->
     if kotlin { name + ": " + type } else { type + " " + name }
+
+// Both JVM compilers use the same numbered set for Extract Method. Only
+// exact non-null scalar types can cross this new function boundary.
+const extractionType = (kotlin: bool, code: number) -> text -> {
+    let names = if kotlin { ["", "Int", "Long", "Float", "Double", "Boolean", "String", "Byte", "Short", "Char"] }
+        else { ["", "int", "long", "float", "double", "boolean", "java.lang.String", "byte", "short", "char"] }
+    return if code > 0 && code < names.length { names[code] } else { "" }
+}
+
+const extractionPrefix = (kotlin: bool, type: text) -> text ->
+    if kotlin { "private fun " } else { "private static " + type + " " }
+
+const extractionBody = (kotlin: bool, type: text) -> text ->
+    if kotlin { "): " + type + " = " } else { ") { return " }
 
 const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
@@ -117,11 +163,39 @@ const newFile = (language: text, name: text) -> text -> {
     else { "" } }
 }
 
-export { dialect, syntax, snippets, plan, validTask, newFile, Origin, frameSource, canBuildPartial, renameMode,
-    signatureMode, parameterTypes, parameterText }
+export { dialect, syntax, snippets, plan, mavenPlan, validTask, newFile, Origin, frameSource, canBuildPartial, renameMode,
+    canNameArguments, signatureMode, parameterTypes, parameterText, deletionMode, moveMode,
+    extractionType, extractionPrefix, extractionBody }
+
+test "extract typed expressions without guessing unsupported types" {
+    return extractionType(true, 1) == "Int" && extractionType(false, 6) == "java.lang.String" &&
+        extractionType(false, 8) == "short" && extractionType(true, 15) == "" &&
+        extractionPrefix(false, "int") == "private static int " && extractionBody(true, "Long") == "): Long = "
+}
+
+test "only name arguments for Kotlin calls to Kotlin functions" {
+    return canNameArguments(true,true) && !canNameArguments(true,false) &&
+        !canNameArguments(false,true) && !canNameArguments(false,false)
+}
+
+test "keep JVM entry points, published functions and referenced declarations" {
+    return deletionMode(false, true, 0) == "unsupported" &&
+        deletionMode(true, true, 1) == "used" &&
+        deletionMode(true, false, 0) == "visible" &&
+        deletionMode(true, true, 0) == "verify"
+}
+
+test "move only independent JVM declarations with inert owners" {
+    return moveMode(true, true, false, false, false) == "verify" &&
+        moveMode(true, false, false, false, false) == "owner" &&
+        moveMode(true, true, true, false, false) == "scope" &&
+        moveMode(true, true, false, true, true) == "mixed" &&
+        moveMode(true, true, false, true, false) == "initializer"
+}
 
 test "preserve argument evaluation when changing a JVM signature" {
-    return signatureMode(true, true, false, false, true) == "named" &&
+    return signatureMode(true, true, false, false, false) == "named" &&
+        signatureMode(true, true, false, false, true) == "reorder" &&
         signatureMode(false, true, false, false, true) == "reorder" &&
         signatureMode(false, true, false, false, false) == "positional" &&
         signatureMode(false, false, false, false, true) == "positional"
@@ -158,10 +232,15 @@ test "DSL before language" { dialect("service/build.gradle.kts") == "Gradle Kotl
 test "Java and Kotlin" { dialect("Main.java") == "Java" && dialect("core/Main.kt") == "Kotlin" }
 test "Java snippets" { snippets("Java")[0].name == "psvm" && syntax("Java").keywords.includes("record") }
 test "Kotlin vocabulary" { syntax("Kotlin").keywords.includes("suspend") && snippets("Kotlin")[0].body.includes("fun main") }
+test "soft keywords can name ordinary variables" { syntax("Kotlin").contextual.includes("value") && syntax("Java").contextual.includes("module") }
 test "Gradle tasks" { plan("check", true, true).task == "classes" && plan("test", true, false).task == "test" }
 test "JVM debugger follows the configured build system" { plan("debug", true, false).engine == "gradle" && plan("debug", false, true).engine == "kotlinc" }
 test "Gradle sync builds without running the app" { plan("sync", true, false).task == "classes" && plan("debug", true, true).task == "run" }
 test "let Gradle discover omitted disk sources" { canBuildPartial("gradle", true, false) }
+test "Maven only recognizes its own POM" { dialect("pom.xml") == "Maven" && dialect("app/pom.xml") == "Maven" && dialect("app/other.xml") == "" }
+test "Maven imports main and test sources before resolving calls" { mavenPlan("sync").task == "test-compile" && mavenPlan("run").task == "compile" }
+test "Maven runs unit tests and packages applications" { mavenPlan("build").task == "package" && mavenPlan("test").task == "test" }
+test "Maven can discover saved sources" { canBuildPartial("maven", true, false) && !canBuildPartial("maven", true, true) && !canBuildPartial("maven", false, false) }
 test "never compile a partial snapshot" { !canBuildPartial("javac", true, false) && !canBuildPartial("kotlinc", true, false) && !canBuildPartial("gradle", false, false) }
 test "read errors require attention" { !canBuildPartial("gradle", true, true) }
 test "only task names" { validTask(":core:test") && !validTask("--daemon") && !validTask("test build") }

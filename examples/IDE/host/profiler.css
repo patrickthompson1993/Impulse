@@ -16,6 +16,10 @@
 .prArguments>:first-child{grid-column:1/-1;overflow:auto;white-space:pre;background:var(--bg);border-radius:6px;padding:10px}
 .prArguments label{min-width:0;overflow-wrap:anywhere}
 .prArguments input{width:100%}
+.prExternal{display:flex;flex-direction:column;gap:8px;padding-top:13px;border-top:1px solid var(--line)}
+.prExternal strong{font-size:13px}
+.prExternal .row{flex-wrap:wrap;gap:6px}
+.prExternal .row button{font-size:12px}
 .prNote{font-size:11.5px;font-weight:400;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
 .prHint,.prError{padding:10px 13px;background:var(--bg);border:1px solid var(--line);border-radius:7px}
 .prHint{font-size:12px}
@@ -38,12 +42,18 @@
 .prStat small,.prChartLabel{font-size:11.5px;color:var(--muted)}
 .prDelta,.prUp{color:var(--gold)}
 .prDown{color:var(--blue)}
+.prReview,.prChanges{display:flex;align-items:center;flex-wrap:wrap;flex:none;gap:7px;font-size:11.5px;line-height:1.45;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+.prReview:empty{display:none}
+.prReview{padding-inline:16px}
+.prReview>small,.prChanges>small{color:var(--muted);font-size:11px}
+.prReview select,.prChanges select{font-size:11px;padding:3px 6px}
 .prDelta{font:11px var(--mono)}
 .prMetricRow{justify-content:space-between;border-bottom:1px solid var(--line);padding:0 15px;flex-wrap:wrap;row-gap:0}
 .prFilters{padding:4px 0;max-width:100%;flex-wrap:wrap}
 .prFilters:empty{padding:0}
 .prFilters select,.prViewBar select,.prSource select{padding:4px 7px;max-width:170px;font-size:11.5px}
-.prTabs{overflow:auto;max-width:100%;gap:14px}
+.prPicker input{box-sizing:border-box;width:165px;max-width:100%;font-size:11.5px;padding:4px 7px}
+.prTabs{max-width:100%;gap:14px;row-gap:0;flex-wrap:wrap}
 .prTab{flex:none;font-size:12px;font-weight:540;line-height:36px;padding:0 3px;border-radius:0;border-bottom:2px solid transparent}
 .prTab[aria-pressed=true]{border-bottom-color:var(--accent);color:var(--accent)}
 .prPlot{background:linear-gradient(90deg,var(--top),var(--bg));border-bottom:1px solid var(--line);flex:none}
@@ -53,8 +63,10 @@
 .prReadout small{font:10.5px var(--mono)}
 .prChart{min-width:0}
 .prScale,.prLegend,.prLegend small{color:var(--muted);font-size:10.5px;line-height:17px}
+.prScale,.prLegend{flex-wrap:wrap;row-gap:1px}
+.prScale .textBtn{font-size:11px;padding:2px 5px;line-height:18px;min-height:20px}
 .prLegend span{color:var(--violet)}
-.prBars{height:52px;position:relative;cursor:crosshair;touch-action:none;user-select:none;-webkit-user-select:none;
+.prBars{height:52px;position:relative;cursor:crosshair;touch-action:none;user-select:none;-webkit-user-select:none;overflow:hidden;
   background:repeating-linear-gradient(to top,var(--pr-stroke),var(--pr-stroke) 1px,transparent 1px,transparent 25%)}
 .prBars:focus-visible{outline:1px solid var(--accent);outline-offset:3px}
 .prSamples,.prGhost,.prSelection{position:absolute;inset:0;pointer-events:none;display:flex;align-items:flex-end;justify-content:space-between;gap:1px}
@@ -63,6 +75,12 @@
 .prGhost i:not([style]){border-top:0}
 .prSamples i.missing,.prGhost i.missing{height:100%;opacity:.65;background:repeating-linear-gradient(-45deg,transparent 0 4px,var(--line) 4px 5px)}
 .prSelection{background:color-mix(in srgb,var(--blue) 13%,transparent);border-inline:2px solid var(--blue);box-shadow:0 0 0 1px color-mix(in srgb,var(--blue) 15%,transparent)}
+.prMethodScope{display:flex;flex:none;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:5px 15px;background:var(--active);border-bottom:1px solid var(--line)}
+.prMethodScope:empty{display:none}
+.prMethodScope>.clip{flex:1 1 110px;color:var(--accent);font:11.5px var(--mono)}
+.prMethodScope .textBtn{font-size:11.5px;padding:3px}
+.prPathButtons{display:flex;gap:6px;flex-wrap:wrap}
+.prPathButtons .soft{flex:1;gap:5px;padding:6px 5px;font-size:11.5px;white-space:nowrap}
 .prMain{flex:1 0 220px;min-height:0;display:flex;overflow:hidden;background:var(--bg);font-size:12px}
 .prMain>.blank{margin:auto}
 .prCenter,.prMemory,.prResults{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;overflow:hidden}
@@ -83,6 +101,17 @@
 .prItem{height:32px;color:var(--ink);font:11.5px var(--mono);border-radius:0;border-bottom:1px solid var(--pr-stroke)}
 .prItem[aria-pressed=true]{background:var(--active);box-shadow:inset 2px 0 var(--accent)}
 .prItem:hover{background:var(--hover)}
+.prChangeColumns,.prChangeRow{grid-template-columns:minmax(105px,1fr) repeat(2,minmax(82px,14%)) minmax(57px,10%)}
+.prChangeColumns .prSort:first-child{justify-content:flex-start}
+.prItem.prChangeRow{height:43px}
+.prNameAndShift{min-width:0}
+.prNameAndShift .prName{padding:0}
+.prNameAndShift .prName small{font-size:10px;white-space:nowrap}
+.prShiftBar{height:4px;border-radius:2px;position:relative;margin-top:3px;background:var(--pr-stroke)}
+.prShiftBar:after{content:"";background:var(--muted);width:1px;height:8px;position:absolute;top:-2px;left:50%}
+.prShiftMeter{height:100%;background:currentColor;position:absolute;top:0;border-radius:2px}
+.prChangeValue{display:flex;flex-direction:column;gap:3px;align-items:flex-end}
+.prChangeValue small{font-size:10.5px;color:var(--muted)}
 .prName{position:relative;display:flex;align-items:center;gap:7px;text-align:left;border-radius:4px;overflow:hidden;height:23px;padding:0 6px;min-width:0}
 .prName .clip{direction:rtl;text-align:left;unicode-bidi:plaintext}
 .prName small{margin-left:auto;opacity:.9;font-size:10.5px}
@@ -108,6 +137,12 @@
 .prSource .textBtn{font-size:11.5px;padding:2px;min-height:24px}
 .prSource .sourceExcerpt{border:1px solid var(--line);border-radius:6px;background:var(--bg);overflow:auto;padding:6px 0}
 .prSource .sourceExcerpt code{font-size:11px}
+.prSource .prExpression{margin:0;padding:7px 9px;max-height:86px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;font-size:12px;line-height:1.5;background:color-mix(in srgb,var(--accent) 6%,var(--bg));border-left:2px solid var(--accent);user-select:text}
+.prHeatRow{display:grid;grid-template-columns:minmax(0,1fr) repeat(2,minmax(72px,29%));gap:3px;align-items:center;text-align:right;min-height:24px;padding:0 2px;width:100%;font:11px var(--mono)}
+.prHeatRow>small{font:11px var(--title)}
+.prHeatRow>:first-child{text-align:left}
+.prHeatRow .prName{font-size:11px;color:var(--ink);height:21px;padding:0 4px}
+.prHeatRow:hover .prName{color:var(--accent)}
 .prLinks,.prRuntime{border-top:1px solid var(--line);padding-top:9px;display:flex;flex-direction:column;gap:4px}
 .prLinks>small,.prRuntime>small{color:var(--ink);font-weight:550}
 .prLink{width:100%;gap:7px;font:11px var(--mono);text-align:left;padding:4px}
@@ -134,9 +169,28 @@
 .prThread{font:11.5px var(--mono);border-bottom:1px solid var(--pr-stroke);border-radius:0}
 .prThread[aria-pressed=true]{background:var(--active);box-shadow:inset 2px 0 var(--accent)}
 .prThread:hover{background:var(--hover)}
+.prIO{grid-template-columns:minmax(0,1fr) repeat(3,minmax(76px,14%))}
+.prIO>:not(:first-child){text-align:right}
+.prIOSite,.prIOCost{display:flex;flex-direction:column;gap:5px;overflow:hidden}
+.prIOSite small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);direction:rtl;text-align:left;unicode-bidi:plaintext}
+.prIOMeter{height:3px;min-width:1px;border-radius:2px;align-self:flex-end}
 .prThreadLane{height:22px;position:relative;overflow:hidden;border-right:1px solid var(--line);
   background:repeating-linear-gradient(to right,var(--line) 0 1px,var(--pr-stroke) 1px 25%)}
 .prThreadEvent{position:absolute;top:2px;bottom:2px;min-width:2px;border-radius:2px}
+.prActivityLegend{gap:4px;padding:6px 9px}
+.prSignal{font-size:11px;gap:5px;padding:5px 7px;color:var(--muted)}
+.prSignal[aria-pressed=true]{color:var(--ink);background:var(--active)}
+.prStrips{width:100%;min-width:0;display:block;border-inline:1px solid var(--line);
+  background:repeating-linear-gradient(to bottom,transparent 0 10px,var(--pr-stroke) 10px 11px)}
+.prLaneTotal{display:flex;flex-direction:column;gap:3px}
+.prLaneTotal small{font-size:10.5px;color:var(--muted)}
+.prLaneReadout{font-size:11px;color:var(--muted);border-top:1px solid var(--line);padding:7px 10px;background:var(--top)}
+.prActivityActions{display:flex;flex-direction:column;gap:3px}
+.prActivityActions>small{margin-bottom:4px}
+.prActivityTarget{font-size:11.5px;gap:6px;padding:8px 6px;border:1px solid var(--pr-stroke)}
+.prActivityTarget:enabled:hover{border-color:var(--accent)}
+.prActivityTarget .ico{width:13px;height:13px}
+.prActivityTarget span:nth-last-child(2){font:11.5px var(--mono);white-space:nowrap}
 .prWaitEvents,.prWaitStack,.prWaitControls,.prWaitEvent{display:flex;flex-direction:column;gap:6px;align-items:stretch}
 .prWaitEvent{background:var(--bg);border:1px solid var(--line);text-align:left;border-radius:7px;padding:10px;white-space:normal}
 .prWaitHeader{font-size:12px}
@@ -152,6 +206,34 @@
 .prMemoryTable th{position:sticky;top:0;font:500 11.5px var(--sans);color:var(--muted);background:var(--top)}
 .prMemoryTable tr>:first-child{text-align:left;color:var(--muted)}
 .prContext{border-top:1px solid var(--line);padding:7px 15px;justify-content:space-between;flex-wrap:wrap;gap:4px}
+.prHeapComposition{padding:11px 16px 8px}
+.prHeapStrip{display:flex;background:var(--line);height:9px;border-radius:4px;overflow:hidden}
+.prHeapStrip>span{border-right:1px solid var(--panel)}
+.prHeapLegend{display:flex;gap:3px 14px;flex-wrap:wrap;margin-top:6px}
+.prHeapChip{display:flex;gap:6px;padding:2px 0;min-width:0;font:11.5px var(--mono)}
+.prHeapChip:hover{color:var(--accent)}
+.prHeapChip::before{content:'';width:8px;height:8px;border-radius:2px;background:var(--pr-chip);flex:none}
+.prHeapChip .clip{max-width:155px}
+.prHeapChip small{font:11px var(--sans);color:var(--muted)}
+.prHeapFilters{gap:8px}
+.prClasses .prItem>span:not(.prName){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prClasses .prColumns,.prClasses .prItem{grid-template-columns:minmax(113px,1fr) repeat(var(--pr-count),minmax(85px,13%))}
+.prClasses .prColumns{padding-right:26px}
+.prClasses .prItem>span:last-child{padding-right:3px}
+.prDumpBounds{font-size:11.5px;color:var(--muted)}
+.prDumpBounds summary{cursor:pointer;color:var(--accent)}
+.prDumpBounds[open]{flex:1 1 100%;display:block}
+.prDumpBounds[open] .prNote{line-height:1.45;margin-top:4px}
+.prRetainers .prItem{height:34px}
+.prObjectLink{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;padding:6px 7px;border:1px solid var(--pr-stroke);border-radius:5px;background:var(--bg);text-align:left;font:11.5px var(--mono)}
+.prObjectLink:hover,.prObjectLink:focus-visible{background:var(--hover);border-color:var(--accent)}
+.prObjectLink small{grid-column:1/-1;color:var(--muted);font:11px var(--sans)}
+.prObjectLink .clip{direction:rtl;text-align:left;unicode-bidi:plaintext}
+.prObjectLink>span:last-child{color:var(--accent);white-space:nowrap}
+.prRootPath .prObjectLink{border-left:2px solid var(--violet)}
+.prRootPath .prNote{color:var(--violet);overflow-wrap:anywhere}
+.prReturn{justify-content:flex-start;max-width:100%;align-self:flex-start}
+.prRetainer .prIdentity small{font-family:var(--sans)}
 @media(max-width:950px){
   .prToolbar select{max-width:24%}
   .prStats .prStat{padding-inline:10px}
@@ -163,12 +245,13 @@
   .prName small{display:none}
   .prName{padding-inline:2px}
   .prFacts{gap:13px}
+  .prClasses .prColumns,.prClasses .prItem{grid-template-columns:minmax(80px,1fr) repeat(var(--pr-count),minmax(76px,15%));font-size:10.5px}
 }
 @media(max-width:790px){
   .prToolbar,.prNotices,.prMetricRow,.prViewBar,.prMemoryStats{flex-wrap:wrap}
   .prToolbar select{max-width:45%;flex:1}
   .prToolbar .grow{display:none}
-  .prTabs{gap:10px}
+  .prTabs{gap:0 10px}
   .prViewBar .prQuery{width:110px}
   .prStats{grid-template-columns:repeat(3,minmax(0,1fr))}
   .prStat{padding-block:6px}
@@ -183,7 +266,8 @@
   .prToolbar select{max-width:46%}
   .prToolbar{gap:3px}
   .prToolbar .primary{margin-left:auto;padding-inline:6px;font-size:11px}
-  .prTabs{gap:8px}
+  .prTabs{gap:0 8px}
+  .prTab{line-height:26px}
   .prTimeline{display:flex;flex-direction:column;align-items:stretch;gap:1px;padding:7px 10px}
   .prReadout{flex-direction:row;align-items:center;justify-content:space-between;gap:7px}
   .prReadout small{display:none}
@@ -191,11 +275,24 @@
   .prStat strong{font-size:12px}
   .prTab,.prViewButton{font-size:11px;padding-inline:2px}
   .prThreadHead,.prThread{grid-template-columns:76px minmax(0,1fr) 66px;font-size:10px;gap:5px;padding-inline:7px}
+  .prIO{grid-template-columns:minmax(0,1fr) repeat(3,61px)}
+  .prIOSite .row{gap:4px;white-space:normal}
+  .prClasses .prColumns,.prClasses .prItem{grid-template-columns:repeat(var(--pr-count),minmax(0,1fr));height:auto;padding:3px 8px;font-size:10.5px}
+  .prClasses .prColumns>:first-child,.prClasses .prName{grid-column:1/-1}
+  .prClasses .prColumns{padding-top:5px}
+  .prClasses .prName small{display:block}
+  .prClasses .prSort{font-size:10.5px}
+  .prClasses .prItem>span:last-child{padding-right:0}
+  .prHeapLegend{gap:3px 9px}
+  .prHeapChip .clip{max-width:95px}
   .prWaitLegend{font-size:10.5px;gap:5px 9px}
   .prCheck{margin-right:auto}
   .prViewBar .prQuery{flex:1;min-width:100px}
   .prReport .modalTitle{font-size:12px}
   .prColumns,.prItem{grid-template-columns:minmax(75px,1fr) repeat(var(--pr-count),minmax(48px,15%));font-size:10px;gap:2px;padding-inline:5px}
+  .prItem.prChangeRow,.prChangeColumns{grid-template-columns:minmax(64px,1fr) repeat(2,minmax(70px,23%)) 48px}
+  .prNameAndShift .prName small{display:none}
+  .prChanges,.prReview{gap:5px;padding-inline:6px}
   .prSort{font-size:10px}
   .prBreadcrumb{overflow:auto}
   .prSetupDialog .modalFoot{padding-inline:8px}

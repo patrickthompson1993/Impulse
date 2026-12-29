@@ -90,6 +90,14 @@ try{
   await count(1,1)
   assert.equal((await p.evaluate(()=>window.counter)).seen,stats.seen)
   await scope.selectOption('project')
+  const lookup=Date.now()
+  await query.fill('pUSH 1042')
+  await count(1,1)
+  await side.locator('[title="src/Relay1042.txt:2"]').waitFor()
+  const indexed=Date.now()-lookup
+  const warm=(await p.evaluate(()=>counter.seen))-stats.seen
+  assert.ok(warm<20,'Hot lookup reread '+warm+' files')
+  assert.ok(parseInt(await side.locator(':scope>small').getAttribute('title'))>9900)
   await filter.fill('*.txt, !src/, !lib2/')
   await query.fill('packet')
   await count(224,1)
@@ -131,5 +139,5 @@ try{
   await p.waitForFunction(()=>document.querySelector('.pane.focused .ink').value.endsWith('Push 9999'))
   assert.equal(await ink.evaluate(e=>e.value.slice(e.selectionStart,e.selectionEnd)),'Push')
   assert.deepEqual(errors,[])
-  console.log('Project search · 10,000 files / 18 MB in '+cold+' ms including debounce · '+stats.chunks+' mock disk batches · virtual navigation, scoped search, pagination, unreadable files, regex preview, per-file selection, undo and navigation passed')
+  console.log('Project search · 10,000 files / 18 MB in '+cold+' ms including debounce · '+stats.chunks+' mock disk batches · new indexed query in '+indexed+' ms and '+warm+' disk reads · virtual navigation, scoped search, pagination, unreadable files, regex preview, per-file selection, undo and navigation passed')
 }finally{await browser.close()}

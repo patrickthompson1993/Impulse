@@ -35,7 +35,7 @@ starter['Sample Two.cradle']=starter['Sample One.cradle']
 starter['Broken.cradle']='const main = () -> number -> missing(0)'
 starter['BadTest.cradle']='const main = () -> number -> 1\ntest "expected two" { main() == 2 }'
 const worker=read('host/bridge.js')+'\n'+read('host/worker.js')
-const modules=['bridge','dom','runtime','navigation','buffer','completion','editor','documents','values','runner','console','jvm-index','jvm','plugins']
+const modules=['bridge','dom','runtime','navigation','buffer','completion','editor','documents','values','runner','console','jvm-index','jvm','plugin-sdk','plugins']
 const browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
 try{
   const page=await browser.newPage({offline:true,viewport:{width:900,height:202},acceptDownloads:true})

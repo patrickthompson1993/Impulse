@@ -2,11 +2,68 @@
 // The host supplies source spans, draws the view, and owns local I/O.
 record Mapping { annotation: text, verbs: text[], base: text, leaf: text }
 record Endpoint { verbs: text[], path: text }
-record Candidate { id: number, name: text, types: text[], primary: bool }
+record Candidate { id: number, name: text, aliases: text[], qualifiers: text[], types: text[], primary: bool }
 record Injection { type: text, qualifier: text, name: text }
 record Binding { candidates: number[], evidence: text }
-record Filter { column: text, value: text }
+record Filter { column: text, value: text, exact: bool }
 record Order { column: text, descending: bool }
+record Cell { column: text, kind: text, value: text }
+
+// Model and schema use the same vocabulary. A mismatch is a review hint,
+// since runtime naming strategies and custom converters may change a binding.
+record MappedColumn { key: text, kind: text, primary: bool, required: bool, unique: bool, target: text, reference: text }
+record ColumnReport { key: text, issues: text[] }
+
+const mappedIssues = (field: MappedColumn, actual: MappedColumn) -> text[] -> {
+    let checks = [
+        if field.kind != "" && actual.kind != "" && field.kind != actual.kind { "Type differs" } else { "" },
+        if field.primary != actual.primary { "Key differs" } else { "" },
+        if field.required && !actual.primary && !actual.required { "Allows null" } else { "" },
+        if field.unique && !actual.unique { "No unique key" } else { "" },
+        if field.target != "" && actual.target == "" { "No foreign key" }
+            else if field.target != "" && field.target != actual.target { "Target differs" } else { "" },
+        if field.reference != "" && actual.reference != "" && field.reference != actual.reference { "Target column differs" } else { "" }
+    ]
+    return checks.filter(label -> label != "")
+}
+
+const inspectColumn = (field: MappedColumn, columns: MappedColumn[]) -> ColumnReport -> {
+    let found = columns.filter(column -> column.key == field.key)
+    let issues = if found.length == 0 { ["Missing column"] }
+        else if found.length > 1 { ["Ambiguous name"] } else { mappedIssues(field, found[0]) }
+    return ColumnReport { key: field.key, issues: issues }
+}
+
+const compareMapping = (fields: MappedColumn[], columns: MappedColumn[]) -> ColumnReport[] ->
+    fields.map(field -> inspectColumn(field, columns))
+
+// Report only changes SQLite proved in its disposable transaction.
+const migrationStep = (kind: text, table: text, index: text, column: text, skipped: bool) -> text -> {
+    let label = match kind {
+        "TABLE" -> "Create table " + table,
+        "INDEX" -> "Index " + table + " with " + index,
+        "ADD" -> "Add " + table + "." + column,
+        _ -> "Review schema change"
+    }
+    return if skipped { "Already present" } else { label }
+}
+
+// The HTTP client passes bounded, already-redacted scalar observations.
+// Response checks are data. Neither the server nor a project can supply code.
+record HTTPCheck { op: text, found: bool, same: bool, numeric: bool, actual: number, expected: number }
+const responseCheck = (check: HTTPCheck) -> bool -> check.found && match check.op {
+    "exists" -> true,
+    "=" -> check.same,
+    "!=" -> !check.same,
+    "<" -> check.numeric && check.actual < check.expected,
+    "<=" -> check.numeric && check.actual <= check.expected,
+    ">" -> check.numeric && check.actual > check.expected,
+    ">=" -> check.numeric && check.actual >= check.expected,
+    _ -> false
+}
+
+const responseChecks = (observations: HTTPCheck[]) -> bool[] ->
+    observations.map(item -> responseCheck(item))
 
 const verbs = (annotation: text, methods: text[]) -> text[] -> match annotation {
     "GetMapping" -> ["GET"],
@@ -32,10 +89,10 @@ const endpoints = (mapping: Mapping[]) -> Endpoint[] ->
 // Keep ambiguous and missing providers visible.
 const resolve = (available: Candidate[], input: Injection) -> Binding -> {
     let typed = available.filter(bean -> bean.types.some(kind -> kind == input.type))
-    let named = typed.filter(bean -> bean.name == input.qualifier)
+    let named = typed.filter(bean -> bean.name == input.qualifier || bean.aliases.includes(input.qualifier) || bean.qualifiers.includes(input.qualifier))
     let matches = if input.qualifier != "" { named } else { typed }
     let preferred = matches.filter(bean -> bean.primary)
-    let byName = matches.filter(bean -> bean.name == input.name)
+    let byName = matches.filter(bean -> bean.name == input.name || bean.aliases.includes(input.name))
     let usePrimary = matches.length > 1 && preferred.length == 1
     let useName = matches.length > 1 && preferred.length == 0 && byName.length == 1
     let found = if usePrimary { preferred } else if useName { byName } else { matches }
@@ -56,8 +113,19 @@ const bootTask = (module: text) -> text -> {
 
 const sensitive = (key: text) -> bool -> {
     let name = key.lower().split("-").join("").split("_").join("").split(".").join("")
-    let blocked = "password passwd passphrase token secret credential cookie privatekey signingkey apikey accesskey authorization sessionid".split(" ")
+    let blocked = "password passwd passphrase token secret credential cookie privatekey signingkey apikey accesskey authorization sessionid bearer clientkey refreshkey".split(" ")
     return blocked.some(word -> name.includes(word)) || name == "pwd" || name == "auth" || name == "jwt"
+}
+
+// Synthetic examples come from field types, never from application data.
+// An empty string tells the host to inspect a record or skip an unknown type.
+const jsonKind = (type: text) -> text -> {
+    let name = type.lower()
+    return if "int integer long short byte biginteger".split(" ").includes(name) { "integer" }
+        else if "float double bigdecimal number".split(" ").includes(name) { "number" }
+        else if "boolean bool".split(" ").includes(name) { "boolean" }
+        else if "string char character charsequence uuid localdate localdatetime offsetdatetime zoneddatetime instant uri url".split(" ").includes(name) { "string" }
+        else { "" }
 }
 
 const requestBlock = (method: text, path: text, port: number, missing: text[]) -> text -> {
@@ -72,10 +140,11 @@ const requestBlock = (method: text, path: text, port: number, missing: text[]) -
 const identifier = (name: text) -> text -> "\"" + name.split("\"").join("\"\"") + "\""
 const literal = (value: text) -> text -> "'" + value.split("'").join("''") + "'"
 
-// Use literal substring matches. Underscores and percent signs stay literal.
+// Keep wildcard characters literal. Key lookups use SQLite equality.
 // The extra row tells the page controls whether to offer a next page.
 const page = (table: text, filter: Filter, order: Order, offset: number) -> text -> {
     let where = if filter.column == "" || filter.value == "" { "" }
+        else if filter.exact { "\nWHERE " + identifier(filter.column) + " = " + literal(filter.value) }
         else { "\nWHERE instr(lower(CAST(" + identifier(filter.column) + " AS TEXT)), lower(" + literal(filter.value) + ")) > 0" }
     let sort = if order.column == "" { "" }
         else { "\nORDER BY " + identifier(order.column) + if order.descending { " DESC" } else { " ASC" } }
@@ -83,10 +152,74 @@ const page = (table: text, filter: Filter, order: Order, offset: number) -> text
     return "SELECT * FROM " + identifier(table) + where + sort + "\nLIMIT 101" + next + ";"
 }
 
+// Examples shared by SQLite and the restricted PostgreSQL console.
+const inspectQuery = (table: text) -> text -> "SELECT *\nFROM " + identifier(table) + "\nLIMIT 100;"
+
+const summarizeBy = (table: text, column: text) -> text -> {
+    let field = identifier(column)
+    return "SELECT " + field + ", COUNT(*) AS total\nFROM " + identifier(table) +
+        "\nGROUP BY " + field + "\nORDER BY total DESC\nLIMIT 100;"
+}
+
 const query = (sql: text, explain: bool) -> text ->
     if explain { "EXPLAIN QUERY PLAN " + sql.trim() } else { sql.trim() }
 
-export { endpoints, pathJoin, bindings, bootTask, sensitive, requestBlock, identifier, page, query }
+// Keep SQLite row IDs as exact 64-bit decimals, including beyond JS's integer range.
+// WITHOUT ROWID tables fall back to a clearly labeled sample.
+const review = (table: text, key: text, ids: text[]) -> text -> {
+    let source = "SELECT * FROM " + identifier(table)
+    return if ids.length == 0 || key == "" { source + " LIMIT 20;" }
+        else { source + "\nWHERE " + identifier(key) + " IN (" + ids.map(id -> literal(id)).join(", ") +
+        ")\nORDER BY " + identifier(key) + ";" }
+}
+
+// Grid edits stay readable. Values are always quoted, even in numeric casts.
+// Empty keys cannot become table-wide updates or deletes.
+const cellValue = (cell: Cell) -> text -> match cell.kind {
+    "null" -> "NULL",
+    "integer" -> "CAST(" + literal(cell.value) + " AS INTEGER)",
+    "real" -> "CAST(" + literal(cell.value) + " AS REAL)",
+    _ -> literal(cell.value)
+}
+
+const assignments = (cells: Cell[]) -> text[] ->
+    cells.map(cell -> identifier(cell.column) + " = " + cellValue(cell))
+
+const reviewRow = (table: text, keys: Cell[]) -> text ->
+    if keys.length == 0 { "" }
+    else { "SELECT * FROM " + identifier(table) + "\nWHERE " + assignments(keys).join(" AND ") + "\nLIMIT 2;" }
+
+const editRow = (table: text, action: text, keys: Cell[], values: Cell[]) -> text -> {
+    let target = identifier(table)
+    let where = "\nWHERE " + assignments(keys).join(" AND ") + ";"
+    return if table == "" { "" }
+        else if action == "insert" && values.length > 0 {
+            "INSERT INTO " + target + " (" + values.map(cell -> identifier(cell.column)).join(", ") + ")\nVALUES (" +
+            values.map(cell -> cellValue(cell)).join(", ") + ");"
+        }
+        else if keys.length == 0 { "" }
+        else if action == "delete" { "DELETE FROM " + target + where }
+        else if action == "update" && values.length == 1 {
+            "UPDATE " + target + "\nSET " + assignments(values).join(", ") + where
+        }
+        else { "" }
+}
+
+// Actuator and source scans are both partial. Absence alone is never a
+// wiring error. Name-only matches need review across profiles and modules.
+const runtimeEvidence = (reported: bool, candidates: number, sameHandler: bool) -> text -> {
+    return if !reported { "Source only" }
+        else if candidates == 0 { "Runtime only" }
+        else if candidates > 1 { "Multiple sources" }
+        else if sameHandler { "Both" } else { "Check type" }
+}
+const runtimeHint = (status: number) -> text -> {
+    return if status == 401 || status == 403 { "Access denied. Use a JSON snapshot from your authorized client." }
+        else if status == 404 { "Endpoint unavailable. Check the base path, port and local exposure." }
+        else if status >= 300 && status < 400 { "The endpoint redirected. Impulse did not follow it." }
+        else { "No compatible runtime report. Check the local application's logs." }
+}
+export { runtimeEvidence, runtimeHint, endpoints, pathJoin, bindings, bootTask, sensitive, jsonKind, requestBlock, identifier, page, inspectQuery, summarizeBy, query, review, reviewRow, editRow }
 
 test "class and handler mappings compose" {
     let route = endpoints([Mapping { annotation: "GetMapping", verbs: [], base: "/v1/", leaf: "/people/{id}" }])[0]
@@ -99,20 +232,93 @@ test "direct and multi-module Gradle projects" {
     bootTask("") == "bootRun" && bootTask("api/catalog") == ":api:catalog:bootRun"
 }
 test "keep ambiguous wiring visible" {
-    let available = [Candidate { id: 1, name: "disk", types: ["Store"], primary: false }, Candidate { id: 2, name: "memory", types: ["Store"], primary: false }]
+    let available = [Candidate { id: 1, name: "disk", aliases: ["local"], qualifiers: ["fast"], types: ["Store"], primary: false }, Candidate { id: 2, name: "memory", aliases: [], qualifiers: [], types: ["Store"], primary: false }]
     resolve(available, Injection { type: "Store", qualifier: "", name: "store" }).candidates.length == 2 &&
+    resolve(available, Injection { type: "Store", qualifier: "local", name: "store" }).candidates[0] == 1 &&
+    resolve(available, Injection { type: "Store", qualifier: "fast", name: "store" }).candidates[0] == 1 &&
     resolve(available, Injection { type: "Store", qualifier: "memory", name: "store" }).candidates[0] == 2
 }
 test "mark sensitive properties by key" {
     sensitive("db.password") && sensitive("api-key") && !sensitive("spring.application.name")
 }
+test "example values are type-directed" {
+    jsonKind("Long") == "integer" && jsonKind("double") == "number" &&
+    jsonKind("Boolean") == "boolean" && jsonKind("UUID") == "string" && jsonKind("Order") == ""
+}
 test "only render complete paths" {
     requestBlock("GET","/v1/{id}",8080,["id"]) != "" && requestBlock("GET","/v1/1",8080,[]) == ""
 }
 test "quoted SQL identifiers and filter literals" {
-    page("a\"b", Filter { column: "title", value: "O'Neil" }, Order { column: "id", descending: true }, 100) ==
+    page("a\"b", Filter { column: "title", value: "O'Neil", exact: false }, Order { column: "id", descending: true }, 100) ==
     "SELECT * FROM \"a\"\"b\"\nWHERE instr(lower(CAST(\"title\" AS TEXT)), lower('O''Neil')) > 0\nORDER BY \"id\" DESC\nLIMIT 101 OFFSET 100;"
+}
+test "follow a single key by equality" {
+    page("services", Filter { column: "id", value: "1'2", exact: true }, Order { column: "", descending: false }, 0) ==
+    "SELECT * FROM \"services\"\nWHERE \"id\" = '1''2'\nLIMIT 101;"
+}
+test "console examples quote catalog names" {
+    inspectQuery("my table") == "SELECT *\nFROM \"my table\"\nLIMIT 100;" &&
+    summarizeBy("log", "event\"type") == "SELECT \"event\"\"type\", COUNT(*) AS total\nFROM \"log\"\nGROUP BY \"event\"\"type\"\nORDER BY total DESC\nLIMIT 100;"
 }
 test "query plan uses selected SQL" {
     query(" SELECT 1 ", true) == "EXPLAIN QUERY PLAN SELECT 1" && query(" SELECT 1 ", false) == "SELECT 1"
+}
+test "review preserves exact ids and quotes names" {
+    review("a\"b", "_rowid_", ["9223372036854775807", "-1"]) ==
+    "SELECT * FROM \"a\"\"b\"\nWHERE \"_rowid_\" IN ('9223372036854775807', '-1')\nORDER BY \"_rowid_\";" &&
+    review("events", "", []) == "SELECT * FROM \"events\" LIMIT 20;"
+}
+
+test "single row SQL escapes identifiers and values" {
+    editRow("a\"b", "update", [Cell { column: "id", kind: "integer", value: "9" }],
+        [Cell { column: "title", kind: "text", value: "O'Neil" }]) ==
+        "UPDATE \"a\"\"b\"\nSET \"title\" = 'O''Neil'\nWHERE \"id\" = CAST('9' AS INTEGER);"
+}
+test "grid cannot delete or update without keys" {
+    editRow("a", "delete", [], []) == "" &&
+    editRow("a", "update", [], [Cell { column: "title", kind: "null", value: "" }]) == ""
+}
+test "compound keys and nullable inserts" {
+    reviewRow("a", [Cell {column:"x",kind:"text",value:"1"}, Cell {column:"y",kind:"text",value:"2"}]) ==
+    "SELECT * FROM \"a\"\nWHERE \"x\" = '1' AND \"y\" = '2'\nLIMIT 2;" &&
+    editRow("a","insert",[],[Cell {column:"order",kind:"null",value:""}]) ==
+    "INSERT INTO \"a\" (\"order\")\nVALUES (NULL);"
+}
+
+test "required unique text field mapped to loose numeric column" {
+    inspectColumn(MappedColumn { key: "a", kind: "text", primary: false, required: true, unique: true, target: "", reference: "" },
+       [MappedColumn { key: "a", kind: "number", primary: false, required: false, unique: false, target: "", reference: "" }]).issues.length == 3
+}
+test "review both sides of a join" {
+    inspectColumn(MappedColumn { key: "a", kind: "", primary: false, required: false, unique: false, target: "t", reference: "pk" },
+       [MappedColumn { key: "a", kind: "", primary: false, required: false, unique: false, target: "u", reference: "id" }]).issues.length == 2
+}
+test "missing and duplicate mappings remain visible" {
+    let a = MappedColumn { key: "a", kind: "text", primary: false, required: false, unique: false, target: "", reference: "" }
+    let b = MappedColumn { key: "b", kind: "text", primary: false, required: false, unique: false, target: "", reference: "" }
+    let result = compareMapping([a,b], [a,a])
+    return result[0].issues.includes("Ambiguous name") && result[1].issues.includes("Missing column")
+}
+
+test "migration report distinguishes created and unchanged objects" {
+    migrationStep("ADD", "logs", "", "time", false) == "Add logs.time" &&
+    migrationStep("INDEX", "logs", "times", "", false) == "Index logs with times" &&
+    migrationStep("TABLE", "logs", "", "", true) == "Already present"
+}
+
+test "runtime comparisons qualify incomplete source evidence" {
+    runtimeEvidence(true,0,true) == "Runtime only" && runtimeEvidence(false,1,true) == "Source only" &&
+    runtimeEvidence(true,2,true) == "Multiple sources" && runtimeEvidence(true,1,false) == "Check type" &&
+    runtimeEvidence(true,1,true) == "Both"
+}
+test "runtime errors preserve local authentication boundaries" {
+    runtimeHint(403).includes("authorized client") && runtimeHint(302).includes("did not follow")
+}
+
+test "unavailable fields fail even an inequality" {
+    !responseCheck(HTTPCheck {op:"!=", found:false, same:false, numeric:false, actual:0, expected:0})
+}
+test "numeric comparisons require two numbers" {
+    responseCheck(HTTPCheck {op:"<=", found:true, same:true, numeric:true, actual:42, expected:42}) &&
+    !responseCheck(HTTPCheck {op:"<", found:true, same:false, numeric:false, actual:0, expected:1})
 }

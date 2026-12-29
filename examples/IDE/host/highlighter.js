@@ -62,7 +62,7 @@ function lexLine(text) {
 }
 function paintLine(node,text,marks=[],plain=false,doc=null,row=0) {
   if(plain||text.length>16384) {node.textContent=text;return}
-  const tokens=doc&&isJvm(doc.path)?jvmIndex.rowTokens(doc,row,text):lexLine(text)
+  const tokens=doc&&serviceSource(doc.path)?dataTokens(doc.path,text):doc&&isJvm(doc.path)?jvmIndex.rowTokens(doc,row,text):lexLine(text)
   for(const {start,end,color} of tokens) {
     const affected=marks.filter(m=>m.start<end && m.end>start)
     let left=start
@@ -80,7 +80,7 @@ function paintLine(node,text,marks=[],plain=false,doc=null,row=0) {
   }
 }
 function highlighted(text,path='') {
-  const preview=path&&isJvm(path)?{path}:null
+  const preview=path&&(isJvm(path)||serviceSource(path))?{path}:null
   const pre=el('pre','fragment')
   const lines=String(text).split('\n')
   lines.forEach((line,index)=>{

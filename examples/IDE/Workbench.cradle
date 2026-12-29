@@ -51,6 +51,8 @@ const commands: Command[] = [
     Command { id: "rename", title: "Rename symbol", group: "Code", keys: "F2", icon: "edit" },
     Command { id: "extractVariable", title: "Extract variable", group: "Code", keys: "Mod Alt V", icon: "box" },
     Command { id: "extractFunction", title: "Extract function", group: "Code", keys: "Mod Alt M", icon: "function" },
+    Command { id: "jvmSafeDelete", title: "Safe delete JVM declaration…", group: "Code", keys: "", icon: "edit" },
+    Command { id: "jvmMove", title: "Move JVM declaration…", group: "Code", keys: "", icon: "box" },
     Command { id: "inlineConstant", title: "Inline constant", group: "Code", keys: "Mod Alt N", icon: "code" },
     Command { id: "format", title: "Reformat code", group: "Code", keys: "Alt Shift F", icon: "lines" },
     Command { id: "arrows", title: "Convert project to -> arrows", group: "Code", keys: "", icon: "code" },
@@ -84,10 +86,14 @@ const commands: Command[] = [
     Command { id: "jvm", title: "JVM tools and tasks", group: "Run", keys: "Mod Alt J", icon: "box" },
     Command { id: "jvmTrace", title: "Analyze JVM stack trace…", group: "Run", keys: "Mod Shift U", icon: "layers" },
     Command { id: "jvmSync", title: "Sync JVM project", group: "Run", keys: "", icon: "layers" },
-    Command { id: "jvmTasks", title: "Discover Gradle tasks", group: "Run", keys: "", icon: "list" },
-    Command { id: "jvmSetup", title: "JDK, Kotlin and Gradle toolchains", group: "Run", keys: "", icon: "knobs" },
+    Command { id: "jvmAnalyze", title: "Toggle live JVM analysis", group: "Run", keys: "", icon: "check" },
+    Command { id: "jvmImports", title: "Optimize imports", group: "Code", keys: "", icon: "list" },
+    Command { id: "jvmCache", title: "JVM index cache…", group: "Run", keys: "", icon: "box" },
+    Command { id: "jvmTasks", title: "Discover Gradle tasks or Maven goals", group: "Run", keys: "", icon: "list" },
+    Command { id: "jvmSetup", title: "JDK, Kotlin, Gradle and Maven toolchains", group: "Run", keys: "", icon: "knobs" },
     Command { id: "profiler", title: "CPU, memory and allocation profiler", group: "Run", keys: "", icon: "pulse" },
     Command { id: "services", title: "Spring Boot endpoints and beans", group: "Tools", keys: "", icon: "nodes" },
+    Command { id: "httpClient", title: "HTTP client · local requests", group: "Tools", keys: "", icon: "globe" },
     Command { id: "database", title: "Database explorer and SQL console", group: "Tools", keys: "", icon: "database" },
     Command { id: "plugins", title: "Manage Cradle plugins", group: "Tools", keys: "", icon: "plugin" },
     Command { id: "newPlugin", title: "New Cradle plugin…", group: "Tools", keys: "", icon: "plus" },
@@ -219,9 +225,9 @@ test "close others protects pinned and selected tabs" {
     dismiss(["app", "test", "lib"], ["lib"], "") == ["app", "test"]
 }
 
-test "menu groups and commands" { menu("").length == 138 && menu("Run").filter(item -> item.id == "jvmSync").length == 1 && menu("Project")[0].id == "new" }
+test "menu groups and commands" { menu("").length == 144 && menu("Run").filter(item -> item.id == "jvmSync").length == 1 && menu("Project")[0].id == "new" }
 test "tools are searchable from the keyboard" {
-    actions("spring boot")[0].id == "services" && actions("sql")[0].id == "database" &&
+    actions("spring boot")[0].id == "services" && actions("sql")[0].id == "database" && actions("http client")[0].id == "httpClient" &&
     actions("memory")[0].id == "profiler" && actions("manage plugins")[0].id == "plugins"
 }
 test "search does not depend on the order of words" { actions("file new")[0].id == "new" }

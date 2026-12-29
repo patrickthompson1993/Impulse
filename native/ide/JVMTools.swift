@@ -45,8 +45,14 @@ struct JVMTools {
             .compactMap { $0 }.map { $0 + "/bin" }
         let gradleDirs = [environment["GRADLE_HOME"], local + "/gradle", home + "/.sdkman/candidates/gradle/current"]
             .compactMap { $0 }.map { $0 + "/bin" } + gradles.map { local + "/" + $0 + "/bin" }
+        let mavens = ((try? fm.contentsOfDirectory(atPath: local)) ?? []).filter { $0.hasPrefix("apache-maven-") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+        let mavenDirs = [environment["MAVEN_HOME"], environment["M2_HOME"], local + "/maven",
+                         home + "/.sdkman/candidates/maven/current"].compactMap { $0 }.map { $0 + "/bin" }
+                         + mavens.map { local + "/" + $0 + "/bin" }
         found["kotlinc"] = find("kotlinc", kotlinDirs + bins + common)
         found["gradle"] = find("gradle", gradleDirs + bins + common)
+        found["mvn"] = find("mvn", mavenDirs + bins + common)
         var clean = environment.filter { ["LANG","LC_ALL","HOME","TMPDIR","USER","LOGNAME","SHELL","GRADLE_USER_HOME",
                                           "ANDROID_HOME","ANDROID_SDK_ROOT","KONAN_DATA_DIR"].contains($0.key) }
         clean["PATH"] = (found.values.map { ($0 as NSString).deletingLastPathComponent } + common + bins).joined(separator: ":")
@@ -76,12 +82,18 @@ struct JVMTools {
 
 /// Successful syncs supply a private classpath for checked refactor previews.
 /// A preview cannot name arbitrary compiler inputs or trigger Gradle scripts.
-private final class JVMResolutions: @unchecked Sendable {
+struct MavenSourceSet {
+    let name, output, release: String
+    let roots, classpath: [String]
+}
+
+final class JVMResolutions: @unchecked Sendable {
     struct Snapshot {
         let id, root, engine: String
         let paths: Set<String>
         let versions: [String:String]
         let classpath: String?
+        let maven: [MavenSourceSet]
     }
     static let shared = JVMResolutions()
     static func version(_ text: String) -> String {
@@ -136,9 +148,18 @@ final class JVMJob: @unchecked Sendable {
         engine = try args.string("engine")
         recording = try JVMProfile.request(args, action: action, probe: probe)
         guard UUID(uuidString: id) != nil, root.isEmpty || root == activeRoot,
-              ["run","check","test","debug","build","gradle","tasks","sync","verify"].contains(action),
-              ["gradle","javac","kotlinc"].contains(engine) else {
+              ["run","check","test","debug","build","gradle","maven","tasks","sync","verify"].contains(action),
+              ["gradle","maven","javac","kotlinc"].contains(engine),
+              action != "maven" || engine == "maven", action != "gradle" || engine == "gradle" else {
             throw IDEError("This JVM request no longer matches the open project.")
+        }
+        if args["springProfile"] != nil {
+            guard engine == "gradle", ["run","debug"].contains(action), let task = args["task"] as? String,
+                  task == "bootRun" || task.hasSuffix(":bootRun"),
+                  let profile = args["springProfile"] as? String,
+                  profile.range(of:#"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z"#,options:.regularExpression) != nil else {
+                throw IDEError("Choose one Spring profile for a Gradle bootRun launch.")
+            }
         }
         self.args = args
         self.tools = tools
@@ -242,12 +263,14 @@ final class JVMJob: @unchecked Sendable {
         output(String(decoding: row, as: UTF8.self) + "\n")
     }
     private func execute(_ command: String, _ argv: [String], _ cwd: URL,
-                         interactive: Bool = false, debugger: Bool = false, sampling: Bool = false) throws -> Int32 {
+                         interactive: Bool = false, debugger: Bool = false, sampling: Bool = false,
+                         capture: ((String) -> Void)? = nil) throws -> Int32 {
         if cancelled { return 130 }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
         p.arguments = argv
         p.environment = tools.environment
+        if let profile = args["springProfile"] as? String { p.environment?["SPRING_PROFILES_ACTIVE"] = profile }
         p.currentDirectoryURL = cwd
         let pipe = Pipe()
         let stdin = interactive ? Pipe() : nil
@@ -307,11 +330,11 @@ final class JVMJob: @unchecked Sendable {
                     if i+1 < length { end -= i+1 }
                     break
                 }
-                output(String(decoding: pending.prefix(end), as: UTF8.self))
+                (capture ?? output)(String(decoding: pending.prefix(end), as: UTF8.self))
                 pending.removeFirst(end)
             }
         }
-        if !pending.isEmpty { output(String(decoding: pending, as: UTF8.self)) }
+        if !pending.isEmpty { (capture ?? output)(String(decoding: pending, as: UTF8.self)) }
         flush()
         p.waitUntilExit()
         return cancelled ? 130 : p.terminationStatus
@@ -331,16 +354,20 @@ final class JVMJob: @unchecked Sendable {
         try fm.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: base) }
         let cwd = root.isEmpty ? base.appendingPathComponent("source") : URL(fileURLWithPath: root, isDirectory: true)
-        guard let paths = args["paths"] as? [String], (1...10_000).contains(paths.count),
-              Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 10,000 files.") }
+        guard let paths = args["paths"] as? [String], (1...50_000).contains(paths.count),
+              Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 50,000 files.") }
         if action == "verify" { return try verify(paths, base) }
         let partial = args["partialIndex"] as? Bool == true
         if partial {
             let builds = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
-            guard !root.isEmpty, engine == "gradle", paths.allSatisfy({ builds.contains(($0 as NSString).lastPathComponent) }) else {
-                throw IDEError("Only Gradle can build a saved workspace with a partial index.")
+            let maven = engine == "maven"
+            guard !root.isEmpty, maven || engine == "gradle", paths.allSatisfy({
+                let file = ($0 as NSString).lastPathComponent
+                return maven ? file == "pom.xml" : builds.contains(file)
+            }) else {
+                throw IDEError("Use Gradle or Maven to build a saved workspace with a partial index.")
             }
-            output("Partial index. Gradle will use the complete saved build.\n")
+            output("Partial index. \(maven ? "Maven" : "Gradle") will use the complete saved build.\n")
         }
         let files = args["files"] as? [String:String] ?? [:]
         if root.isEmpty {
@@ -353,7 +380,8 @@ final class JVMJob: @unchecked Sendable {
         for path in paths {
             if cancelled { return 130 }
             _ = try Workspace.parts(path)
-            guard ["java","kt","kts","gradle"].contains((path as NSString).pathExtension.lowercased()) else {
+            guard ["java","kt","kts","gradle"].contains((path as NSString).pathExtension.lowercased()) ||
+                  (path as NSString).lastPathComponent == "pom.xml" else {
                 throw IDEError("Unexpected JVM file type.")
             }
             if root.isEmpty {
@@ -377,6 +405,7 @@ final class JVMJob: @unchecked Sendable {
         try workspace.checkRoot()
         let java = try tools.require("java")
         if engine == "gradle" { return try gradle(cwd, base, paths) }
+        if engine == "maven" { return try maven(cwd, base, paths) }
         guard ["check","build","test","debug","run","sync"].contains(action) else { throw IDEError("Select the Gradle build system.") }
         let out = base.appendingPathComponent("classes")
         try fm.createDirectory(at: out, withIntermediateDirectories: false)
@@ -474,6 +503,20 @@ final class JVMJob: @unchecked Sendable {
             throw IDEError("The source set changed. Sync again before renaming.")
         }
         let workspace = root.isEmpty ? nil : try Workspace(selection: URL(fileURLWithPath:root))
+        // The compiler must see the proposed file name (public Java types,
+        // Kotlin facade names). This applies only inside the private copy.
+        var moved = [String:String]()
+        if args["rename"] != nil {
+            guard let pair = args["rename"] as? [String:String], let from = pair["from"], let to = pair["to"],
+                  pair.count == 2, edits[from] != nil, let name = try Workspace.parts(to).last,
+                  try Workspace.parts(from).dropLast() == Workspace.parts(to).dropLast(),
+                  name.range(of:"^[a-zA-Z_][a-zA-Z_0-9]*\\.(java|kt)$", options:.regularExpression) != nil,
+                  from.hasSuffix(".java") == to.hasSuffix(".java"),
+                  !paths.contains(where: { $0.caseInsensitiveCompare(to) == .orderedSame }) else {
+                throw IDEError("Choose an unused type and file name in the same folder.")
+            }
+            moved[from] = to
+        }
         let candidate = base.appendingPathComponent("candidate")
         let classes = base.appendingPathComponent("classes")
         try fm.createDirectory(at: candidate, withIntermediateDirectories:false)
@@ -503,30 +546,62 @@ final class JVMJob: @unchecked Sendable {
             guard size <= 32 * 1024 * 1024, source.utf8.count <= Workspace.maxBytes else {
                 throw IDEError("Open a smaller JVM project to check this refactor.")
             }
-            let destination = candidate.appendingPathComponent(path)
+            let destination = candidate.appendingPathComponent(moved[path] ?? path)
             try fm.createDirectory(at:destination.deletingLastPathComponent(), withIntermediateDirectories:true)
             try Data(source.utf8).write(to:destination, options:.withoutOverwriting)
             sources.append(destination.path)
         }
         // Include test sources. Compile only this private copy, with annotation
         // processing disabled. Do not run tests, wrappers or project tasks here.
-        let kotlin = sources.contains { $0.hasSuffix(".kt") }
-        let javaSources = sources.filter { $0.hasSuffix(".java") }
-        let dependencies = sync.classpath.map { [$0] } ?? (kotlin ? tools.kotlinRuntime : [])
-        let cp = ([classes.path] + dependencies).joined(separator:":")
-        guard cp.utf8.count <= 128 * 1024 else { throw IDEError("The verification classpath is too long.") }
+        func compile(_ files: [String], _ destination: String, _ cp: String,
+                     release: String = "", index: String = "") throws -> Int32 {
+            guard cp.utf8.count <= 128 * 1024 else { throw IDEError("The verification classpath is too long.") }
+            if files.contains(where: { $0.hasSuffix(".kt") }) {
+                let list = try compilerSources(files, candidate, base, "kotlin"+index)
+                let code = try execute(tools.require("kotlinc"), ["-java-parameters","-classpath",cp,"-d",destination]+list, candidate)
+                if code != 0 || cancelled { return cancelled ? 130 : code }
+            }
+            let java = files.filter { $0.hasSuffix(".java") }
+            if !java.isEmpty {
+                let list = try compilerSources(java, candidate, base, "java"+index)
+                var flags = ["-encoding","UTF-8","-proc:none","-cp",cp,"-d",destination]
+                if !release.isEmpty { flags += ["--release",release] }
+                let code = try execute(tools.require("javac"), flags + list, candidate)
+                if code != 0 || cancelled { return cancelled ? 130 : code }
+            }
+            return 0
+        }
         output("Checking the refactor in a temporary copy…\n")
-        if kotlin {
-            let list = try compilerSources(sources, candidate, base, "kotlin")
-            let code = try execute(tools.require("kotlinc"), ["-java-parameters","-classpath",cp,"-d",classes.path]+list, candidate)
-            if code != 0 || cancelled { return cancelled ? 130 : code }
+        let cp: String
+        if !sync.maven.isEmpty {
+            // Build the reactor in dependency order. A downstream test can
+            // depend on its app and main libraries; production cannot depend
+            // on the old bytecode or a test-only dependency.
+            let sets = sync.maven
+            let groups = try mavenGroups(sets, paths.map { moved[$0] ?? $0 })
+            var outputs = [String:String]()
+            for (i,set) in sets.enumerated() {
+                let dir = classes.appendingPathComponent("set-\(i)")
+                try fm.createDirectory(at:dir,withIntermediateDirectories:false)
+                outputs[set.output] = dir.path
+            }
+            for (i,set) in sets.enumerated() where !groups[i].isEmpty {
+                guard let destination = outputs[set.output] else { throw IDEError("Missing Maven output.") }
+                let entries = set.classpath.map { outputs[$0] ?? $0 }
+                let paths = groups[i].map { candidate.appendingPathComponent($0).path }
+                output("Checking \(set.name)…\n")
+                let status = try compile(paths, destination, entries.joined(separator:":"), release:set.release, index:String(i))
+                if status != 0 || cancelled { return cancelled ? 130 : status }
+            }
+            cp = (sync.classpath ?? "").components(separatedBy:":").map { outputs[$0] ?? $0 }.joined(separator:":")
+        } else {
+            let kotlin = sources.contains { $0.hasSuffix(".kt") }
+            let dependencies = sync.classpath.map { [$0] } ?? (kotlin ? tools.kotlinRuntime : [])
+            cp = ([classes.path] + dependencies).joined(separator:":")
+            let status = try compile(sources, classes.path, cp)
+            if status != 0 || cancelled { return cancelled ? 130 : status }
         }
-        if !javaSources.isEmpty {
-            let list = try compilerSources(javaSources, candidate, base, "java")
-            let code = try execute(tools.require("javac"), ["-encoding","UTF-8","-proc:none","-cp",cp,"-d",classes.path]+list, candidate)
-            if code != 0 || cancelled { return cancelled ? 130 : code }
-        }
-        let code = try indexSources(candidate, base, paths, cp)
+        let code = try indexSources(candidate, base, paths.map { moved[$0] ?? $0 }, cp)
         if code == 0 && workspace != nil {
             for path in paths {
                 if cancelled { return 130 }
@@ -535,7 +610,8 @@ final class JVMJob: @unchecked Sendable {
         }
         return code
     }
-    private func indexSources(_ cwd: URL, _ base: URL, _ paths: [String], _ classpath: String) throws -> Int32 {
+    private func indexSources(_ cwd: URL, _ base: URL, _ paths: [String], _ classpath: String,
+                              maven: [MavenSourceSet] = []) throws -> Int32 {
         let mixed = paths.contains { $0.hasSuffix(".kt") } && paths.contains { $0.hasSuffix(".java") }
         for kotlin in [false, true] {
             if cancelled { return 130 }
@@ -550,7 +626,7 @@ final class JVMJob: @unchecked Sendable {
                 (args["files"] as? [String:String] ?? [:]).mapValues(JVMResolutions.version) :
                 (args["versions"] as? [String:String] ?? [:])
             JVMResolutions.shared.remember(.init(id:id, root:root, engine:engine, paths:Set(paths),
-                versions:versions, classpath:engine == "gradle" ? classpath : nil))
+                versions:versions, classpath:engine == "gradle" || engine == "maven" ? classpath : nil, maven:maven))
         }
         return 0
     }
@@ -586,7 +662,15 @@ final class JVMJob: @unchecked Sendable {
             flags += ["-cp",lib.appendingPathComponent("*").path]
         }
         output("Resolving \(name) method calls with \(compiler)…\n")
-        let parameters = [helper.path,input.path,outputFile.path] + (mixed ? ["mixed"] : [])
+        var parameters = [helper.path,input.path,outputFile.path] + (mixed ? ["mixed"] : [])
+        if let selection = args["selection"] as? [String:Any], let path = selection["path"] as? String,
+           let index = files.firstIndex(of:path) {
+            guard let start = selection["start"] as? Int, let end = selection["end"] as? Int,
+                  start >= 0, start < end, end <= 32_000_000, end - start <= 16_384 else {
+                throw IDEError("Select one expression of at most 16,384 characters.")
+            }
+            parameters += ["selection", String(index), String(start), String(end)]
+        }
         let status = try execute(tools.require("java"), flags + parameters, base)
         if kotlin && status != 0 && !cancelled {
             output("K2 resolution unavailable. Check Kotlin errors and SDK compatibility (tested with Kotlin 2.2.21). The editor index is still available.\n")
@@ -596,12 +680,16 @@ final class JVMJob: @unchecked Sendable {
         guard attrs.isRegularFile == true, attrs.isSymbolicLink != true, (attrs.fileSize ?? Int.max) <= 8 * 1024 * 1024,
               let metadata = try JSONSerialization.jsonObject(with:Data(contentsOf:outputFile)) as? [String:Any],
               let methods = metadata["methods"] as? [[Any]],
+              let bodies = metadata["bodies"] as? [[Int]],
               let signatures = metadata["signatures"] as? [[Any]] else {
             throw IDEError("\(name) symbol results are too large or unreadable.")
         }
         output("Resolved \(methods.count) \(name) declarations across \(files.count) sources.\n")
         flush()
         var result: [String:Any] = ["event":"symbols","language":name,"files":files,"methods":methods,"signatures":signatures]
+        result["bodies"] = bodies
+        if let selection = metadata["selection"] as? [[Int]] { result["selection"] = selection }
+        if kotlin { result["movable"] = metadata["movable"] as? [Int] ?? [] }
         if mixed {
             guard let interop = metadata["interop"] as? [String:Any], interop["version"] as? Int == 1,
                   interop["foreign"] is [[Any]], !kotlin || interop["exports"] is [[Any]] else {
@@ -610,6 +698,180 @@ final class JVMJob: @unchecked Sendable {
             result["interop"] = interop
         }
         event(result)
+        return 0
+    }
+    /// Resolve source roots without guessing by folder name. Shared source roots
+    /// would make the same file mean two different things to the compiler.
+    private func mavenGroups(_ sets: [MavenSourceSet], _ paths: [String]) throws -> [[String]] {
+        var owners = [String:Set<Int>]()
+        for (index, set) in sets.enumerated() {
+            for root in set.roots { owners[root,default:[]].insert(index) }
+        }
+        var groups = Array(repeating:[String](), count:sets.count)
+        for path in paths where path.hasSuffix(".java") || path.hasSuffix(".kt") {
+            var directory = "", matches = owners[""] ?? []
+            for part in path.split(separator:"/").dropLast() {
+                directory += (directory.isEmpty ? "" : "/") + part
+                if let indices = owners[directory] { matches.formUnion(indices) }
+            }
+            guard matches.count == 1, let index = matches.first else {
+                throw IDEError("Maven must own each source exactly once. Check the source roots for \(path).")
+            }
+            groups[index].append(path)
+        }
+        return groups
+    }
+    /// Ask the selected wrapper for its own installation. The event listener
+    /// uses that installation's APIs and lives only for this invocation.
+    private func prepareMaven(_ command: String, _ argv: [String], _ cwd: URL, _ base: URL) throws -> Int32 {
+        guard let helper = probe?.deletingLastPathComponent().appendingPathComponent("ImpulseMaven.java"),
+              fm.fileExists(atPath:helper.path) else { throw IDEError("The bundled Maven model reader is missing.") }
+        var version = ""
+        let code = try execute(command,argv + ["--version"],cwd,capture: { line in
+            if version.utf8.count < 64 * 1024 { version += line }
+        })
+        guard code == 0, !cancelled else { output(version); return cancelled ? 130 : code }
+        version = version.replacingOccurrences(of:#"\x1b\[[0-9;]*m"#,with:"",options:.regularExpression)
+        guard let home = version.split(whereSeparator: \.isNewline).first(where:{ $0.hasPrefix("Maven home: /") }),
+              version.contains("Apache Maven 3.") else {
+            output(version)
+            throw IDEError("Use Maven 3.9 or a compatible 3.x wrapper for import, run and debug.")
+        }
+        let lib = String(home.dropFirst("Maven home: ".count)) + "/lib"
+        guard !lib.contains(":"), fm.fileExists(atPath:lib) else { throw IDEError("Check the Maven installation or wrapper.") }
+        let extensionDir = base.appendingPathComponent("extension")
+        let registration = extensionDir.appendingPathComponent("META-INF/plexus")
+        try fm.createDirectory(at:registration,withIntermediateDirectories:true)
+        let xml = """
+        <component-set><components><component>
+        <role>org.apache.maven.eventspy.EventSpy</role><role-hint>impulse</role-hint>
+        <implementation>io.impulse.ide.ImpulseMaven</implementation>
+        </component></components></component-set>
+        """
+        try Data(xml.utf8).write(to:registration.appendingPathComponent("components.xml"),options:.withoutOverwriting)
+        return try execute(tools.require("javac"),["-proc:none","-encoding","UTF-8","--release","11",
+            "-cp",lib + "/*","-d",extensionDir.path,helper.path], base)
+    }
+    private func resolveMaven(_ cwd: URL, _ base: URL, _ paths: [String]) throws -> Int32 {
+        let destination = base.appendingPathComponent("model.json")
+        func validPaths(_ paths: [String]) -> Bool {
+            paths.count <= 16384 && paths.allSatisfy { $0.hasPrefix("/") && !$0.contains(":") && !$0.contains("\0") }
+        }
+        guard let attributes = try? destination.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+              attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              (attributes.fileSize ?? Int.max) <= 16 * 1024 * 1024,
+              let model = try JSONSerialization.jsonObject(with:Data(contentsOf:destination)) as? Payload,
+              let entries = model["classpath"] as? [String], validPaths(entries),
+              let modules = model["modules"] as? [Payload], (1...2048).contains(modules.count) else {
+            throw IDEError("Maven did not return a usable JVM model. Check module packaging, active profiles and the selected wrapper.")
+        }
+        var sets = [MavenSourceSet](), visible = [Payload](), outputs = Set<String>()
+        var launches = [(main: String, runtime:[String], roots:[String])]()
+        for module in modules {
+            guard let name = module["name"] as? String, let links = module["links"] as? [String],
+                  let roots = module["roots"] as? [String], let tests = module["tests"] as? [String],
+                  let main = module["entry"] as? String, let release = module["release"] as? String,
+                  let output = module["output"] as? String, let testOutput = module["testOutput"] as? String,
+                  let compile = module["compile"] as? [String], let test = module["test"] as? [String],
+                  let runtime = module["runtime"] as? [String], validPaths(runtime), validPaths(compile), validPaths(test),
+                  validPaths([output,testOutput]), outputs.insert(output).inserted, outputs.insert(testOutput).inserted,
+                  release.isEmpty || release.range(of:#"^[0-9]{1,2}\z"#,options:.regularExpression) != nil else {
+                throw IDEError("Check Maven module classpaths, release values and distinct main and test output directories.")
+            }
+            sets.append(.init(name:name+" · main", output:output, release:release, roots:roots, classpath:compile))
+            sets.append(.init(name:name+" · tests", output:testOutput, release:release, roots:tests, classpath:test))
+            visible.append(["name":name,"links":links,"roots":roots,"tests":tests])
+            launches.append((main,runtime,roots))
+        }
+        let selected = args["entry"] as? String ?? ""
+        let path = args["entryPath"] as? String ?? ""
+        let configured = launches.filter { valid($0.main) && (selected.isEmpty || selected == $0.main) }
+        var matches = launches.filter { item in
+            !path.isEmpty && item.roots.contains { $0.isEmpty || path.hasPrefix($0 + "/") }
+        }
+        if matches.isEmpty { matches = configured }
+        if matches.isEmpty && launches.count == 1 { matches = launches }
+        let entry = selected.isEmpty && matches.count == 1 ? matches[0].main : selected
+        let jars = entries.filter { $0.hasSuffix(".jar") }.map { ($0 as NSString).lastPathComponent }
+        output("Resolved \(visible.count) Maven modules, \(entries.count) classpath entries and \(jars.count) JARs.\n")
+        flush()
+        event(["event":"model","modules":visible,"jars":jars,"entries":entries.count,"main":entry])
+        if action == "sync" {
+            if args["partialIndex"] as? Bool == true {
+                output("Module sync complete. Open a smaller source root to resolve Java and Kotlin calls.\n")
+                return 0
+            }
+            _ = try mavenGroups(sets, paths)
+            return try indexSources(cwd,base,paths,entries.joined(separator:":"),maven:sets)
+        }
+        guard valid(entry), matches.count == 1, !matches[0].runtime.isEmpty else {
+            throw IDEError("Select a main class in a Maven module or configure one mainClass in the POM.")
+        }
+        let cp = matches[0].runtime.joined(separator:":")
+        guard cp.utf8.count <= 128 * 1024 else { throw IDEError("The Maven runtime classpath is too long.") }
+        return try launch(tools.require("java"),cp,cwd,entry:entry)
+    }
+    private func maven(_ cwd: URL, _ base: URL, _ paths: [String]) throws -> Int32 {
+        guard paths.contains("pom.xml") else {
+            throw IDEError("Open the project folder containing the root pom.xml to run Maven.")
+        }
+        let goals = [("validate","Validate the project model"),("compile","Compile main sources"),
+            ("test-compile","Compile application and test sources"),("test","Run unit tests"),
+            ("package","Build distributable artifacts"),("verify","Check integration tests and packages")]
+        let goal: String
+        switch action {
+        case "sync", "check": goal = "test-compile"
+        case "run","debug": goal = "compile"
+        case "build": goal = "package"
+        case "test": goal = "test"
+        case "tasks": goal = "validate"
+        case "maven": goal = try args.string("task")
+        default: throw IDEError("Choose a Maven lifecycle phase.")
+        }
+        guard goals.contains(where:{ $0.0 == goal }) else { throw IDEError("Choose a listed Maven lifecycle phase.") }
+        let wrapper = cwd.appendingPathComponent("mvnw")
+        var command: String, argv = ["--batch-mode","--no-transfer-progress","-Dstyle.color=never"]
+        if args["wrapper"] as? Bool == true && fm.fileExists(atPath:wrapper.path) {
+            let attrs = try wrapper.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
+            guard attrs.isRegularFile == true && attrs.isSymbolicLink != true else {
+                throw IDEError("Use a regular mvnw wrapper or disable it in the run configuration.")
+            }
+            command = "/bin/sh"
+            argv.insert(wrapper.path,at:0)
+        } else { command = try tools.require("mvn") }
+        if args["offline"] as? Bool == true { argv.append("--offline") }
+        let resolve = ["sync","run","debug"].contains(action)
+        output("Maven · \(goal)\n")
+        if resolve {
+            let status = try prepareMaven(command,argv,cwd,base)
+            if status != 0 || cancelled { return cancelled ? 130 : status }
+            argv += ["-Dmaven.ext.class.path=" + base.appendingPathComponent("extension").path,
+                     "-Dimpulse.model=" + base.appendingPathComponent("model.json").path]
+        }
+        let filter = args["filter"] as? String ?? ""
+        if action == "test" && !filter.isEmpty {
+            guard filter.utf8.count <= 512,
+                  filter.range(of:#"^[\p{L}\p{N}_$*][\p{L}\p{N}_$.*?#,+-]*\z"#,options:.regularExpression) != nil else {
+                throw IDEError("Use a Surefire pattern such as AppTest or AppTest#greet.")
+            }
+            argv += ["-Dtest="+filter,"-Dsurefire.failIfNoSpecifiedTests=false"]
+        }
+        let start = Date()
+        let status = try execute(command,argv + [goal],cwd)
+        if cancelled { return 130 }
+        if ["test","package","verify"].contains(goal) {
+            let results = JVMReports.collect(cwd,since:start,maven:true)
+            for test in results { event(test) }
+            if action == "test" && results.isEmpty {
+                output("No fresh Surefire results. Check the test filter or custom report location.\n")
+                if status == 0 && !filter.isEmpty { return 1 }
+            }
+        }
+        if status != 0 { return status }
+        if resolve { return try resolveMaven(cwd,base,paths) }
+        if action == "tasks" {
+            event(["event":"goals","tasks":goals.map { ["name":$0.0,"detail":$0.1,"section":"Lifecycle"] }])
+        }
         return 0
     }
     /// Resolve the actual Gradle file collection including subproject outputs and
@@ -703,7 +965,7 @@ private final class JVMReports: NSObject, XMLParserDelegate {
     private var inFailure = false
     private var failureBody = ""
     private var remaining = 0
-    static func collect(_ root: URL, since: Date) -> [Payload] {
+    static func collect(_ root: URL, since: Date, maven: Bool = false) -> [Payload] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey,.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey,.contentModificationDateKey]
         let reader = JVMReports()
         guard let iter = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
@@ -714,13 +976,17 @@ private final class JVMReports: NSObject, XMLParserDelegate {
             scanned += 1
             guard let v = try? url.resourceValues(forKeys: keys), v.isSymbolicLink != true else { iter.skipDescendants(); continue }
             if v.isDirectory == true {
-                if ["node_modules","src","target","vendor","out"].contains(url.lastPathComponent) ||
-                    (url.deletingLastPathComponent().lastPathComponent == "build" && url.lastPathComponent != "test-results") {
+                let parent = url.deletingLastPathComponent().lastPathComponent
+                if ["node_modules","src","vendor","out",maven ? "build" : "target"].contains(url.lastPathComponent) ||
+                    (parent == "build" && url.lastPathComponent != "test-results") ||
+                    (parent == "target" && !["surefire-reports","failsafe-reports"].contains(url.lastPathComponent)) {
                     iter.skipDescendants()
                 }
                 continue
             }
-            guard v.isRegularFile == true, url.path.contains("/build/test-results/"), url.pathExtension == "xml",
+            let report = maven ? (url.path.contains("/target/surefire-reports/") || url.path.contains("/target/failsafe-reports/"))
+                               : url.path.contains("/build/test-results/")
+            guard v.isRegularFile == true, report, url.pathExtension == "xml",
                   url.lastPathComponent.hasPrefix("TEST-"), let date = v.contentModificationDate, date >= since,
                   let size = v.fileSize, size <= min(8 * 1024 * 1024,budget) else { continue }
             budget -= size

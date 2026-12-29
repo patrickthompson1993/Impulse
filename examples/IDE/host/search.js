@@ -56,23 +56,37 @@ function palette(opened='everywhere') {
     items.push({kind,glyph,run,shortcut,entry:{id:String(items.length),title,detail,recent:score}})
   }
   const lastByName=new Map(last.map((p,i)=>[p,i]))
-  for(const d of documents()){
-    const path=d.path
-    add('quick',fileName(path),dirname(path)||S.space.name,rank('quick',lastByName.get(path)??-1,path===activePath()),fileGlyph(path),
-      loc=>loc?navigate({path,...loc}):openDoc(path))
-    for(const line of d.bookmarks)if(d.loaded&&line<=d.starts.length){
-      add('bookmarks',d.line(line-1).trim()||'(blank)',path+':'+line,0,'bookmark',()=>navigate({path,line}))
+  // Resolve a glyph only for a mounted result. Requesting 50,000 individual
+  // icons from the Cradle runtime delayed opening the palette before typing.
+  const prepared=new Set()
+  function prepare(kind){
+    if(prepared.has(kind))return
+    prepared.add(kind)
+    if(kind==='quick'){
+      const active=activePath()
+      for(const path of S.space.docs.keys()){
+        const split=path.lastIndexOf('/')+1
+        items.push({kind,path,entry:{title:path.slice(split),detail:split?path.slice(0,split):S.space.name,
+          recent:rank('quick',lastByName.get(path)??-1,path===active)}})
+      }
+    }else if(kind==='bookmarks'){
+      for(const d of S.space.docs.values())if(d.loaded)for(const line of d.bookmarks)if(line<=d.starts.length){
+        const path=d.path
+        add('bookmarks',d.line(line-1).trim()||'(blank)',path+':'+line,0,'bookmark',()=>navigate({path,line}))
+      }
+    }else if(kind==='symbol'){
+      for(const s of S.symbols)add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,s.path===activePath()),symbolGlyph(s),()=>navigate(s))
+    }else if(kind==='actions'){
+      for(const c of commandList)add('actions',c.title,c.group+' · '+c.id,rank('actions',S.commands.indexOf(c.id)),c.icon,()=>dispatch(c.id),keys(commandKey(c)))
     }
   }
-  for(const s of S.symbols)add('symbol',shortName(s.name),s.path+' · '+s.line,rank('symbol',-1,s.path===activePath()),symbolGlyph(s),()=>navigate(s))
-  for(const c of commandList)add('actions',c.title,c.group+' · '+c.id,rank('actions',S.commands.indexOf(c.id)),c.icon,()=>dispatch(c.id),keys(commandKey(c)))
   let live=opened,selected=0,list=[],loc
   const launch=index=>{
     const item=list[index]
     if(!item)return
     closeDialog()
     if(item.kind==='actions')restoreSelection()
-    Promise.resolve(item.run(loc)).catch(fault)
+    Promise.resolve(item.kind==='quick'?(loc?navigate({path:item.path,...loc}):openDoc(item.path)):item.run(loc)).catch(fault)
   }
   let revealRow
   const select=(n,reveal=true)=>{
@@ -102,6 +116,7 @@ function palette(opened='everywhere') {
     loc=line&&{line:Number(line[1]),column:Number(line[2])||1}
     if(line)term=term.slice(0,line.index)
     const eligible=new Set(modes.filter(k=>cr('navigator.include',line?'quick':live,k)))
+    for(const kind of eligible)prepare(kind)
     const key=term.toLowerCase(),words=key.split(/\s+/).filter(Boolean)
     const matches=[]
     for(const item of items){
@@ -129,7 +144,7 @@ function palette(opened='everywhere') {
     results.classList.remove('virtualList')
     results.replaceChildren();results.scrollTop=0
     revealRow=rowsIn(results,list,(it,i)=>{
-      const b=button('',()=>launch(i),'match',it.glyph)
+      const b=button('',()=>launch(i),'match',it.kind==='quick'?fileGlyph(it.path):it.glyph)
       b.setAttribute('role','option');b.id='choice'+i;b.tabIndex=-1
       b.setAttribute('aria-selected',String(i===selected))
       b.setAttribute('aria-setsize',String(list.length))
@@ -167,7 +182,7 @@ function palette(opened='everywhere') {
 function finderWorker() {
   self.onmessage=({data})=>{
     const {files,query,options,replace,limit,mode='editor',offsets,budget:byteBudget}=data
-    const hits=[],updates=Object.create(null),counts=Object.create(null)
+    const hits=[],updates=Object.create(null),counts=Object.create(null),masks=Object.create(null)
     let truncated=false
     try{
       const raw=options.pattern?query:query.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&')
@@ -204,7 +219,10 @@ function finderWorker() {
           segments.push(source.slice(position,start),insert)
           position=end
         }
-        if(mode==='count')counts[path]=count
+        if(mode==='count'){
+          counts[path]=count
+          if(Object.hasOwn(data.sizes||{},path))masks[path]=searchGrams(source,data.sizes[path])
+        }
         if(truncated)break
         if(segments.length){
           const changed=segments.join('')+source.slice(position)
@@ -212,7 +230,7 @@ function finderWorker() {
           if(mode!=='replace'||changed!==source)updates[path]=changed
         }
       }
-      self.postMessage({hits,updates,counts,truncated,budget})
+      self.postMessage({hits,updates,counts,masks,truncated,budget})
     }catch(e){self.postMessage({error:e.message})}
   }
 }
@@ -223,7 +241,7 @@ function finder(){
     if(currentJob)stop()
     if(!query){resolve({hits:[],updates:{}});return}
     if(!worker){
-      const url=URL.createObjectURL(new Blob(['('+finderWorker.toString()+')()'],{type:'text/javascript'}))
+      const url=URL.createObjectURL(new Blob([searchGrams.toString()+'\n;('+finderWorker.toString()+')()'],{type:'text/javascript'}))
       try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
     }
     const instance=worker
@@ -339,6 +357,7 @@ function invalidateFileSearch(space,paths=null){
   if(state?.space!==space)return
   if(!paths){
     state.recent.clear();state.characters=0;state.cache=new WeakMap()
+    state.grams.clear();state.gramBytes=0
   }else{
     const changed=new Set(paths)
     for(const [path,doc] of space.docs){
@@ -349,7 +368,7 @@ function invalidateFileSearch(space,paths=null){
         part=dirname(part).slice(0,-1)
       }
       if(!affected)continue
-      state.cache?.delete(doc)
+      state.cache?.delete(doc);forgetTextIndex(state,doc)
       const item=state.recent.get(path)
       if(item){state.characters-=item.source.length;state.recent.delete(path)}
     }
@@ -369,7 +388,7 @@ function* searchChunks(space,paths){
   }
   if(chunk.length)yield chunk
 }
-async function searchRead(state,paths,countOnly,valid){
+async function searchRead(state,paths,countOnly,valid,request=null){
   const out=[],need=[],space=state.space
   for(const path of paths){
     const doc=space.docs.get(path)
@@ -377,7 +396,13 @@ async function searchRead(state,paths,countOnly,valid){
     const item={doc,path,rev:doc.rev,version:doc.version}
     out.push(item)
     const cached=countOnly&&state.cache.get(doc)
-    if(cached&&cached.rev===doc.rev)Object.assign(item,cached)
+    // Standalone inspection passes share this reader without a search index.
+    const index=request&&state.grams.get(doc)
+    if(index&&(index.rev!==doc.rev||index.loaded!==doc.loaded))forgetTextIndex(state,doc)
+    if(cached&&cached.rev===doc.rev&&cached.loaded===doc.loaded)Object.assign(item,cached)
+    else if(request&&canSkipText(state.grams.get(doc),request.keys,request.options.exact)){
+      item.count=0;request.skippedByIndex++
+    }
     else if(doc.loaded)item.source=doc.source
     else{
       const copy=state.recent.get(path)
@@ -437,7 +462,7 @@ function fileMatcher(input){
 function projectSearch() {
   if(fileSearchState?.space!==S.space){
     resetFileSearch()
-    fileSearchState={space:S.space,options:{},query:'',replace:'',filter:'',scope:'project',engine:finder(),ticket:0,characters:0,recent:new Map(),page:0}
+    fileSearchState={space:S.space,options:{},query:'',replace:'',filter:'',scope:'project',engine:finder(),ticket:0,grams:new Map(),gramBytes:0,characters:0,recent:new Map(),page:0}
   }
   const state=fileSearchState,replaceMode=S.replaceMode,pageSize=100
   const query=field('Find in files',state.query,'Search for text')
@@ -492,28 +517,35 @@ function projectSearch() {
         paths.push(path)
       }
       const key=JSON.stringify([r.needle,r.options])
-      if(force){state.recent.clear();state.characters=0}
+      if(force){state.recent.clear();state.characters=0;state.grams.clear();state.gramBytes=0}
+      r.keys=r.options.pattern?null:searchGrams(r.needle)
+      r.skippedByIndex=0
       if(force||key!==state.key){state.key=key;state.cache=new WeakMap()}
       let done=0,lastYield=performance.now()
       for(const chunk of searchChunks(space,paths)){
         if(obsolete(r))return
-        const loaded=await searchRead(state,chunk,true,()=>!stale(r))
+        const loaded=await searchRead(state,chunk,true,()=>!stale(r),r)
         if(obsolete(r))return
         if(!loaded||stale(r))return schedule()
-        const files=Object.create(null)
+        const files=Object.create(null),sizes=Object.create(null)
         for(const item of loaded){
           if(item.error)r.skipped.push(item.path+' · '+item.error)
-          else if(item.count===undefined)files[item.path]=item.source
+          else if(item.count===undefined){
+            files[item.path]=item.source
+            if(!state.grams.has(item.doc)&&item.source.length<=512*1024)
+              sizes[item.path]=searchMask(space.docs.size,item.source.length)
+          }
         }
         if(Object.keys(files).length){
-          const data=await state.engine.run(files,r.needle,r.options,'',0,{mode:'count',reuse:true})
+          const data=await state.engine.run(files,r.needle,r.options,'',0,{mode:'count',reuse:true,sizes})
           if(obsolete(r)||!data)return
           if(data.error)throw Error(data.error)
           if(stale(r))return schedule()
           for(const item of loaded)if(Object.hasOwn(data.counts,item.path)){
             const {doc,path,rev,version,source}=item
             item.count=data.counts[path];item.length=source.length
-            state.cache.set(doc,{rev,version,count:item.count,length:item.length})
+            if(Object.hasOwn(data.masks,path))indexText(state,doc,rev,data.masks[path])
+            state.cache.set(doc,{rev,version,loaded:doc.loaded,count:item.count,length:item.length})
           }
         }
         for(const {doc,path,version,rev,count:found,length} of loaded){
@@ -530,6 +562,7 @@ function projectSearch() {
       if(obsolete(r))return
       if(stale(r))return schedule()
       count.textContent=r.total+' results in '+r.files.length+' files'
+      count.title=r.skippedByIndex+' files ruled out by the text index · '+state.gramBytes.toLocaleString()+' bytes in memory'
       if(r.skipped.length){
         const more=el('details','',el('summary','',r.skipped.length+' files skipped · review disabled'))
         for(const reason of r.skipped.slice(0,8))more.append(small(reason))

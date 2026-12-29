@@ -20,22 +20,53 @@ const unindent = (line: text, width: number) -> text -> {
     return line.slice(count, line.length)
 }
 
-const transform = (selection: text, action: text, width: number) -> text -> {
+const xmlComment = (selection: text) -> text -> {
+    let body = selection.trim()
+    let start = prefix(selection)
+    return if body.startsWith("<!-- ") && body.endsWith(" -->") {
+        start + body.slice(5, body.length - 4)
+    } else {
+        if body.includes("--") { selection } else { start + "<!-- " + selection.slice(start.length, selection.length) + " -->" }
+    }
+}
+
+const lineTransform = (selection: text, action: text, width: number, ext: text) -> text -> {
+    let marker = match ext {
+        "sql" -> "--",
+        "http" -> "#",
+        "rest" -> "#",
+        "properties" -> "#",
+        "yaml" -> "#",
+        "yml" -> "#",
+        "toml" -> "#",
+        "py" -> "#",
+        "rb" -> "#",
+        "sh" -> "#",
+        "ps1" -> "#",
+        _ -> "//"
+    }
     let lines = selection.split("\n")
-    let remove = lines.every(line -> line.trim() == "" || line.trim().startsWith("//"))
+    let remove = lines.every(line -> line.trim() == "" || line.trim().startsWith(marker))
     let space = spaces(width)
     return lines.map(line -> {
         let indent = prefix(line)
         let tail = line.slice(indent.length, line.length)
-        let skip = if tail.startsWith("// ") { 3 } else { 2 }
+        let skip = if tail.startsWith(marker + " ") { marker.length + 1 } else { marker.length }
         return if action == "indent" { space + line } else {
             if action == "outdent" { unindent(line, width) } else {
                 if action == "comment" && tail != "" {
-                    if remove { indent + tail.slice(skip, tail.length) } else { indent + "// " + tail }
+                    if remove { indent + tail.slice(skip, tail.length) } else { indent + marker + " " + tail }
                 } else { line }
             }
         }
     }).join("\n")
+}
+
+const transform = (selection: text, action: text, width: number, path: text) -> text -> {
+    let ext = path.lower().split(".").last("")
+    return if action == "comment" && ext == "xml" { xmlComment(selection) } else {
+        lineTransform(selection, action, width, ext)
+    }
 }
 
 // Only the local line context crosses the host boundary for a Return.
@@ -52,13 +83,79 @@ const newline = (before: text, after: text, width: number) -> Patch -> {
 }
 const surround = (key: text, selected: text) -> text -> key + selected + pair(key)
 
-export { pair, transform, newline, surround }
+const sqlWords = () -> text[] ->
+    ("select distinct from where as with recursive join inner left right full outer cross natural on using " +
+     "group by order asc desc having limit offset fetch first rows only returning values insert into " +
+     "update set delete cascade drop create if exists table view temp unique index alter add rename column " +
+     "constraint references primary key foreign default check union all intersect except and or not null " +
+     "is between like in case when then else end begin transaction commit rollback savepoint explain analyze " +
+     "count sum min max avg coalesce cast over partition rank row_number true false integer real numeric text boolean").split(" ")
+
+const methods = () -> text[] -> ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+// Completion follows the current Maven element. Plugin configuration
+// has its own schema, so never suggest arbitrary project settings there.
+const pomChildren = (parent: text) -> text[] -> {
+    let tags = match parent {
+        "" -> "project",
+        "project" -> "modelVersion parent groupId artifactId version packaging name description url licenses developers modules properties dependencyManagement dependencies repositories pluginRepositories build profiles",
+        "parent" -> "groupId artifactId version relativePath",
+        "properties" -> "project.build.sourceEncoding java.version maven.compiler.release maven.compiler.source maven.compiler.target kotlin.version",
+        "modules" -> "module",
+        "dependencyManagement" -> "dependencies",
+        "dependencies" -> "dependency",
+        "dependency" -> "groupId artifactId version type scope classifier optional exclusions",
+        "exclusions" -> "exclusion",
+        "exclusion" -> "groupId artifactId",
+        "build" -> "plugins pluginManagement sourceDirectory testSourceDirectory resources testResources directory finalName",
+        "pluginManagement" -> "plugins",
+        "plugins" -> "plugin",
+        "plugin" -> "groupId artifactId version configuration executions dependencies extensions inherited",
+        "executions" -> "execution",
+        "execution" -> "id phase goals configuration",
+        "goals" -> "goal",
+        "profiles" -> "profile",
+        "profile" -> "id activation properties modules dependencies dependencyManagement repositories build",
+        "activation" -> "activeByDefault jdk os property file",
+        "repositories" -> "repository",
+        "pluginRepositories" -> "pluginRepository",
+        "repository" -> "id url name releases snapshots",
+        "pluginRepository" -> "id url name releases snapshots",
+        "resources" -> "resource",
+        "testResources" -> "testResource",
+        "resource" -> "directory filtering includes excludes targetPath",
+        "testResource" -> "directory filtering includes excludes targetPath",
+        "includes" -> "include",
+        "excludes" -> "exclude",
+        "licenses" -> "license",
+        "developers" -> "developer",
+        _ -> ""
+    }
+    return tags.split(" ").filter(item -> item != "")
+}
+export { pair, transform, newline, surround, sqlWords, methods, pomChildren }
+
+test "POM dependencies have coordinates and scope" {
+    pomChildren("dependency").includes("scope") && !pomChildren("build").includes("scope") && pomChildren("configuration").length == 0
+}
+test "XML comments round trip" {
+    let original = "  <module>app</module>"
+    let result = transform(original, "comment", 2, "pom.xml")
+    result == "  <!-- <module>app</module> -->" && transform(result, "comment", 2, "pom.xml") == original
+}
+
+test "comments follow service file syntax" {
+    transform("  SELECT 1", "comment", 4, "q.sql") == "  -- SELECT 1" &&
+    transform("  -- SELECT 1", "comment", 4, "q.SQL") == "  SELECT 1" &&
+    transform("GET /", "comment", 4, "pay.http") == "# GET /" &&
+    transform("  # port: 80", "comment", 2, "app.yml") == "  port: 80" &&
+    methods().includes("PATCH") && sqlWords().includes("join")
+}
 test "pairs" { pair("{") == "}" && pair("a") == "" && surround("(", "x") == "(x)" }
 test "split a function body" { newline("    => {", "}", 2).insert == "\n      \n    " }
 test "preserve indentation" { newline("  let a = 1", "", 4).left == 3 }
 test "comment and uncomment" {
     let lines = "    let gain = 1\n\n  return gain"
-    let done = transform(lines, "comment", 4)
-    done == "    // let gain = 1\n\n  // return gain" && transform(done, "comment", 4) == lines
+    let done = transform(lines, "comment", 4, "sample.cradle")
+    done == "    // let gain = 1\n\n  // return gain" && transform(done, "comment", 4, "sample.cradle") == lines
 }
-test "remove one mixed indent" { transform("  x\n\ty\nz", "outdent", 4) == "x\ny\nz" }
+test "remove one mixed indent" { transform("  x\n\ty\nz", "outdent", 4, "sample.cradle") == "x\ny\nz" }

@@ -69,3 +69,21 @@
 .plEmpty{justify-content:center;padding:18px}
 .plRows progress{width:18%;accent-color:var(--accent);height:7px}
 .plOld{color:var(--gold)}
+
+.plPack>.plReview{flex:1;min-width:0;height:auto}
+.plPack .plHero>.plName>.row{flex-wrap:wrap}
+.plPackRow{display:flex;flex-shrink:0;align-items:center;gap:5px;margin-left:5px}
+.plPackRow input{accent-color:var(--accent);cursor:pointer}
+.plPackRow input:disabled{cursor:default}
+.plPackRow .plLink{flex:1;min-width:0;padding-block:9px}
+.plChanges>.diffView{height:max(230px,39dvh)}
+.plFingerprint{display:flex;flex-direction:column;gap:6px;padding-top:12px;border-top:1px solid var(--line)}
+.plFingerprint code{word-break:break-all;align-self:flex-start}
+.plCallout small{display:block;margin-top:2px}
+@media(max-width:650px){
+  .plPack>.plList{max-height:116px}
+  .plPack .plReview>.plHero{margin:10px 14px 0}
+  .plPack .plMark{display:none}
+  .plDialog .plNav{gap:10px;flex-wrap:wrap}
+  .plDialog .plTab{font-size:12px}
+}

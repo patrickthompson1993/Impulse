@@ -29,19 +29,59 @@ fn go(ws: &mut Workspace, action: &str, mut args: Value) -> Reply {
 }
 
 #[test]
+fn jvm_index_same_length_replacement() {
+    let t = Temp::new();
+    let mut ws = t.project();
+    fs::write(t.root.join("A.kt"), "class A { val n = 7 }").unwrap();
+    let entry = ws.tree().unwrap()["files"][0].clone();
+    let first = go(&mut ws, "read", json!({"path":"A.kt"})).unwrap();
+    assert!(first["diskStamp"].is_string());
+    assert_eq!(first["diskStamp"], entry["diskStamp"]);
+    let saved = go(
+        &mut ws,
+        "save",
+        json!({"path":"A.kt","version":first["version"],"text":"class A { val n = 9 }"}),
+    )
+    .unwrap();
+    let second = go(&mut ws, "read", json!({"path":"A.kt"})).unwrap();
+    assert_eq!(second["size"], first["size"]);
+    assert_ne!(second["diskStamp"], first["diskStamp"]);
+    assert_eq!(saved["diskStamp"], second["diskStamp"]);
+    assert_eq!(
+        saved["diskStamp"],
+        ws.tree().unwrap()["files"][0]["diskStamp"]
+    );
+    assert!(go(
+        &mut ws,
+        "save",
+        json!({"path":"A.kt","version":second["diskStamp"],"text":"unsafe"}),
+    )
+    .is_err());
+}
+
+#[test]
 fn scoped_batch_with_a_byte_budget() {
     let t = Temp::new();
     let mut ws = t.project();
     fs::write(t.root.join("A.java"), "class A {}").unwrap();
     fs::write(t.root.join("large.txt"), "é".repeat(550_000)).unwrap();
     let read = go(&mut ws, "read", json!({"path":"A.java"})).unwrap();
-    let items = go(&mut ws, "readBatch",
-                   json!({"paths":["A.java","../A.java","missing.java","large.txt"]})).unwrap();
+    let items = go(
+        &mut ws,
+        "readBatch",
+        json!({"paths":["A.java","../A.java","missing.java","large.txt"]}),
+    )
+    .unwrap();
     let rows = items["files"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0], read);
     assert!(rows[1]["error"].is_string() && rows[2]["error"].is_string());
-    let large = go(&mut ws, "readBatch", json!({"paths":["large.txt","A.java"]})).unwrap();
+    let large = go(
+        &mut ws,
+        "readBatch",
+        json!({"paths":["large.txt","A.java"]}),
+    )
+    .unwrap();
     assert_eq!(large["files"].as_array().unwrap().len(), 1);
     assert!(go(&mut ws, "readBatch", json!({"paths":[]})).is_err());
     assert!(go(&mut ws, "readBatch", json!({"paths":vec!["A.java";65]})).is_err());

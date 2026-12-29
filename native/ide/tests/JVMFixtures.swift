@@ -6,6 +6,7 @@ struct JVMRun {
     var output = ""
     var stops = [Payload]()
     var results = [Payload]()
+    var goals = [Payload]()
     var model = Payload()
     var symbols = Payload()
     var bindings = [String:Payload]()
@@ -20,7 +21,7 @@ enum JVMFixtures {
         let dir = cwd.appendingPathComponent("examples/IDE/JVM/" + name)
         var source = [String:String]()
         for path in try fm.subpathsOfDirectory(atPath:dir.path) where
-          ["java","kt","gradle","kts"].contains((path as NSString).pathExtension) && !path.hasPrefix(".") && !path.hasPrefix("build/") {
+          (["java","kt","gradle","kts"].contains((path as NSString).pathExtension) || (path as NSString).lastPathComponent == "pom.xml") && !path.hasPrefix(".") && !path.hasPrefix("build/") {
             source[path] = try String(contentsOf: dir.appendingPathComponent(path), encoding:.utf8)
         }
         return source
@@ -43,6 +44,7 @@ enum JVMFixtures {
                 result.bindings[info["language"] as? String ?? "Java"] = info
             }
             if kind == "model" { result.model = info }
+            if kind == "goals" { result.goals = info["tasks"] as? [Payload] ?? [] }
             if kind == "test" { result.results.append(info) }
             if kind == "end" {
                 result.code = info["code"] as? Int ?? -98
@@ -104,6 +106,103 @@ enum JVMFixtures {
         try expect(session,true,(kotlin ? "Kotlin":"Java") + " Run to Cursor, rejected blank \(rejected), stops \(locations)",
                    rejected && session.stops.count == (kotlin ? 4 : 2) &&
                    second?["reason"] as? String == "Run to Cursor" && whereStopped?["line"] as? Int == line+1)
+    }
+    /// Run explicitly with --maven-only. The first run resolves normal project
+    /// dependencies. A private Maven repository keeps the user's cache intact.
+    static func linkedMaven() throws {
+        let files = try sample("Maven")
+        let core = "core/src/main/java/dev/example/Core.java"
+        let app = "app/src/main/java/dev/example/App.java"
+        let test = "app/src/test/java/dev/example/AppTest.java"
+        let root = fm.temporaryDirectory.appendingPathComponent("Impulse Maven \(UUID().uuidString)")
+        try fm.createDirectory(at:root,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:root) }
+        for (path,text) in files {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try text.write(to:url,atomically:true,encoding:.utf8)
+        }
+        let repo = ProcessInfo.processInfo.environment["IMPULSE_MAVEN_TEST_REPO"] ?? root.appendingPathComponent("private-repo").path
+        let maven = try JVMTools().require("mvn")
+        func quoted(_ text:String) -> String { "'" + text.replacingOccurrences(of:"'",with:"'\\''") + "'" }
+        let wrapper = "#!/bin/sh\nexec " + quoted(maven) + " " + quoted("-Dmaven.repo.local="+repo) + " \"$@\"\n"
+        try wrapper.write(to:root.appendingPathComponent("mvnw"),atomically:true,encoding:.utf8)
+        let workspace = try Workspace(selection:root)
+        let versions = try Dictionary(uniqueKeysWithValues: files.keys.map { key in
+            (key,try workspace.read(key).string("version"))
+        })
+        let id = UUID().uuidString
+        func spec(_ action:String,_ details:Payload = [:]) -> Payload {
+            var args:Payload = ["engine":"maven","action":action,"wrapper":true,"versions":versions,
+                "entry":"dev.example.App","entryPath":app,"args":["Impulse"]]
+            args.merge(details) { _,next in next }
+            return args
+        }
+        let invalid = try run(files,spec("maven",["task":"--file"]),root:root.path)
+        try expect(invalid,false,"Maven accepts only listed lifecycle phases",invalid.output.contains("listed Maven"))
+        let invalidFilter = try run(files,spec("test",["filter":"@other"]),root:root.path)
+        try expect(invalidFilter,false,"Reject invalid Surefire filters",invalidFilter.output.contains("Surefire pattern"))
+        let stale = try run(files,spec("sync",["versions":versions.merging(["app/pom.xml":"old"]){ _,new in new }]),root:root.path)
+        try expect(stale,false,"Stop a stale POM before invoking Maven",stale.output.contains("Source changed"))
+        let built = try run(files,spec("build",["offline":false]),root:root.path)
+        try expect(built,true,"Package the Maven reactor, run JUnit 5 and read Surefire reports",
+             built.results.count == 1 && built.results.first?["passed"] as? Bool == true &&
+             fm.fileExists(atPath:root.appendingPathComponent("app/target/app-1.0.jar").path))
+        let goals = try run(files,spec("tasks"),root:root.path)
+        try expect(goals,true,"List Maven lifecycle phases",goals.goals.compactMap{$0["name"] as? String}.contains("verify"))
+        let sync = try run(files,spec("sync",["id":id]),root:root.path)
+        let modules = sync.model["modules"] as? [Payload] ?? []
+        let links = modules.last?["links"] as? [String] ?? []
+        let libraries = sync.model["jars"] as? [String] ?? []
+        let main = sync.model["main"] as? String
+        try expect(sync,true,"Resolve the app → core reactor graph and external classpath",
+             modules.count == 2 && links == ["dev.example:core"] && main == "dev.example.App" &&
+             libraries.contains("commons-lang3-3.18.0.jar") && !String(describing:sync.model).contains(repo))
+        let methods = sync.symbols["methods"] as? [[Any]] ?? []
+        let names = sync.symbols["files"] as? [String] ?? []
+        let binding = methods.contains { row in
+            guard row.count == 4, row[0] as? Int == 1, let declaration = row[1] as? [Int] else { return false }
+            let refs = row.dropFirst(2).compactMap { ($0 as? [Int]).map { names[$0[0]] } }
+            return names[declaration[0]] == core && Set(refs) == [app,test]
+        }
+        try expect(sync,true,"javac resolves callers across main and test modules",binding)
+        let edits = Dictionary(uniqueKeysWithValues:[core,app,test].map { path in
+            (path,files[path]!.replacingOccurrences(of:"greet(",with:"salute("))
+        })
+        let checked = try run(files,spec("verify",["baseId":id,"edits":edits]),root:root.path)
+        try expect(checked,true,"Check a reactor rename against the real compiler classpath",
+            !checked.symbols.isEmpty && !checked.output.contains("Scanning for projects"))
+        let broken = try run(files,spec("verify",["baseId":id,"edits":[core:edits[core]!]]),root:root.path)
+        try expect(broken,false,"Reject a missing downstream edit even when old classes remain",
+                   broken.symbols.isEmpty && broken.output.contains("greet"))
+        let leak = files[app]!.replacingOccurrences(of:"System.out.println(",with:"org.junit.jupiter.api.Assertions.assertNotNull(")
+        let denied = try run(files,spec("verify",["baseId":id,"edits":[app:leak]]),root:root.path)
+        try expect(denied,false,"Keep test dependencies out of production during verification",
+                   denied.symbols.isEmpty && denied.output.contains("junit"))
+        for (key,value) in versions { precondition((try? workspace.read(key).string("version")) == value) }
+        let exec = try run(files,spec("run",["entry":"","entryPath":""]),root:root.path)
+        try expect(exec,true,"Run the POM main with reactor and third-party libraries",exec.output.contains("Welcome, IMPULSE"))
+        let debug = try run(files,spec("debug",["points":[["path":core,"line":6]]]),root:root.path) { job, event, _ in
+            if event["event"] as? String == "paused" { try job.command(["command":"resume"]) }
+        }
+        let frames = debug.stops.first?["frames"] as? [Payload] ?? []
+        try expect(debug,true,"Step into a dependency using the Maven runtime classpath",
+            debug.stops.count == 1 && frames.first?["line"] as? Int == 6 &&
+            (frames.first?["method"] as? String ?? "").contains("Core.greet") && debug.output.contains("Welcome, IMPULSE"))
+        let filtered = try run(files,spec("test",["filter":"AppTest#greets"]),root:root.path)
+        try expect(filtered,true,"Filter Surefire across multiple modules",
+                   filtered.results.count == 1 && filtered.results.first?["passed"] as? Bool == true)
+        let empty = try run(files,spec("test",["filter":"AppTest#absent"]),root:root.path)
+        try expect(empty,false,"A missing Surefire test cannot reuse stale passing reports",empty.results.isEmpty)
+        let partial = try run(files,spec("sync",["partialIndex":true,"paths":["pom.xml"]]),root:root.path)
+        try expect(partial,true,"Partial Maven sync keeps modules and withholds call bindings",
+                   !partial.model.isEmpty && partial.symbols.isEmpty)
+        let badTest = files[test]!.replacingOccurrences(of:"Welcome, IMPULSE",with:"Wrong")
+        try badTest.write(to:root.appendingPathComponent(test),atomically:true,encoding:.utf8)
+        let fail = try run(files,spec("test"),root:root.path)
+        try expect(fail,false,"Expose the actual JUnit failure and stack frame",
+                   fail.results.count == 1 && fail.results.first?["passed"] as? Bool == false &&
+                   (fail.results.first?["message"] as? String ?? "").contains("Wrong"))
     }
     static func linkedGradle() throws {
         let core = "core/src/main/java/relay/Core.java"
@@ -188,7 +287,7 @@ enum JVMFixtures {
         let invalid = try run(files,["engine":"gradle","action":"debug","task":":app:build"],root:root.path)
         try expect(invalid,false,"Reject a non-JavaExec Gradle task",invalid.output.contains("Choose a JavaExec task"))
     }
-    // Explicit stress run: creates 10,000 real sources outside the checkout.
+    // Explicit stress run: creates 50,000 real sources outside the checkout.
     // A main in the first file calls a type in the last one. This cannot
     // succeed by compiling a prefix of the file list.
     static func large() throws {
@@ -198,10 +297,10 @@ enum JVMFixtures {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         var files = [String:String]()
-        for i in 0..<10_000 {
+        for i in 0..<50_000 {
             let file = String(format: "Entry%04d.java", i)
             let source = i == 0 ?
-                "class Entry0000 { public static void main(String[] args){ System.out.println(Entry9999.answer()); } }" :
+                "class Entry0000 { public static void main(String[] args){ System.out.println(Entry49999.answer()); } }" :
                 "class \(file.dropLast(5)) { static int answer() { return \(i); } }"
             try Data(source.utf8).write(to: folder.appendingPathComponent(file), options: .withoutOverwriting)
             files[dir + "/" + file] = source
@@ -209,17 +308,18 @@ enum JVMFixtures {
         let start = Date()
         let java = try run(files, ["entry":"Entry0000"], root:root.path)
         let elapsed = String(format:"%.2f",Date().timeIntervalSince(start))
-        try expect(java,true,"10,000 saved Java files · direct run in \(elapsed)s",
-                   java.output.contains("9999") && !fm.fileExists(atPath:folder.appendingPathComponent("Entry0000.class").path))
+        try expect(java,true,"50,000 saved Java files · direct run in \(elapsed)s",
+                   java.output.contains("49999") && !fm.fileExists(atPath:folder.appendingPathComponent("Entry0000.class").path))
         files["Over.java"] = "class Over {}"
-        try expect(run(files, ["action":"check"], root:root.path),false,"Reject a too-large direct build")
+        let oversized = try run(files, ["action":"check"], root:root.path)
+        try expect(oversized,false,"Reject a too-large direct build",oversized.output.contains("50,000 files"))
         if !CommandLine.arguments.contains("--java-only") {
             let sample = files.keys.sorted().prefix(640)
             var mixed = files.filter { sample.contains($0.key) }
-            mixed[dir + "/Entry9999.java"] = files[dir + "/Entry9999.java"]
-            mixed[dir + "/Main.kt"] = "fun main() { println(Entry9999.answer()) }"
+            mixed[dir + "/Entry49999.java"] = files[dir + "/Entry49999.java"]
+            mixed[dir + "/Main.kt"] = "fun main() { println(Entry49999.answer()) }"
             let kt = try run(mixed,["entry":"MainKt","engine":"kotlinc"])
-            try expect(kt,true,"Kotlin and Java response files with quoted paths",kt.output.contains("9999"))
+            try expect(kt,true,"Kotlin and Java response files with quoted paths",kt.output.contains("49999"))
         }
     }
     static func javaSemantics() throws {
@@ -361,10 +461,96 @@ enum JVMFixtures {
         try expect(mixed,true,"Mixed JVM sync publishes separate Java and Kotlin symbol sets",
                    Set(mixed.bindings.keys) == ["Java","Kotlin"])
     }
+    static func liveAnalysis() throws {
+        let workspace = fm.temporaryDirectory.appendingPathComponent("jvm-analysis-fixture-" + UUID().uuidString)
+        try fm.createDirectory(at:workspace,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:workspace) }
+        let base = UUID().uuidString, root = workspace.path
+        let path = "Feature.java", imported = "Library.java"
+        let bodies = [path:"class Feature { String title(){ return Library.title().strip(); } }",
+                      imported:"class Library { static String title(){ return \" ok \"; } }"]
+        for (name, source) in bodies {
+            try source.write(to:workspace.appendingPathComponent(name), atomically:true, encoding:.utf8)
+        }
+        let saved = try Workspace(selection:workspace)
+        let versions = try Dictionary(uniqueKeysWithValues:bodies.keys.map { path in
+            (path, try saved.read(path).string("version"))
+        })
+        let sync = try run(bodies, ["id":base,"action":"sync","versions":versions], root:root)
+        try expect(sync, true, "Sync the disposable project for live compiler tests")
+        let service = JVMAnalysis(helper:cwd.appendingPathComponent("native/ide/ImpulseAnalysis.java"))
+        defer { service.reset() }
+        let initial:Payload = ["root":root,"baseId":base,"action":"analyze","path":path,
+                               "changes":bodies,"cursor":0,"sequence":0]
+        func inspect(_ fields:Payload, shouldFail:Bool = false) throws -> Payload {
+            let done = DispatchSemaphore(value:0)
+            var answer:Payload?, failure:String?
+            do {
+                try service.inspect(initial.merging(fields) { _, new in new }, activeRoot:root) { value, error in
+                    answer = value
+                    failure = error
+                    done.signal()
+                }
+            } catch {
+                if shouldFail { return [:] }
+                throw error
+            }
+            if done.wait(timeout:.now()+20) != .success { throw IDEError("Live compiler did not return.") }
+            if shouldFail, failure != nil { return [:] }
+            guard !shouldFail, let answer else { throw IDEError(failure ?? "Invalid live request accepted.") }
+            return answer
+        }
+        for fields:Payload in [
+            ["root":""], ["root":root+"/other"], ["baseId":UUID().uuidString], ["action":"run"], ["cursor":-1],
+            ["path":"../outside.java"], ["changes":["../outside.java":""]], ["changes":[path:""]],
+            ["changes":[path:"",imported:String(repeating:" ", count:2_097_153)]],
+            ["action":"preview"], ["changes":"bad packet"]
+        ] {
+            _ = try inspect(fields,shouldFail:true)
+        }
+        print("✓ Reject missing or stale roots, foreign and partial sources, oversized text and invalid actions")
+        let first = try inspect([:])
+        guard first["sequence"] as? Int == 1, first["checked"] as? Int == 2 else { throw IDEError("Initial compiler seed failed.") }
+        let stale = try inspect(["sequence":2,"changes":[String:String]()])
+        guard stale["seed"] as? Bool == true else { throw IDEError("Late update was not rejected.") }
+        let invalid = try inspect(["sequence":1,"changes":[String:String](),"action":"preview","candidate":"class Feature { invalid }"])
+        guard invalid["accepted"] as? Bool == false else { throw IDEError("Invalid preview accepted.") }
+        let edit = try inspect(["sequence":2,"changes":[path:bodies[path]!.replacingOccurrences(of:"strip",with:"trim")]])
+        guard edit["checked"] as? Int == 1, (edit["diagnostics"] as? [Payload])?.isEmpty == true else {
+            throw IDEError("A rejected preview affected the next valid dependency check.")
+        }
+        let changed = try inspect(["sequence":3,"changes":[imported:"class Library { static int title(){ return 5; } }"]])
+        guard changed["checked"] as? Int == 2,
+              (changed["diagnostics"] as? [Payload])?.contains(where:{ $0["path"] as? String == path }) == true else {
+            throw IDEError("An edited return type did not mark its consumer.")
+        }
+        print("✓ Reject stale deltas, isolate invalid previews and recheck transitive unsaved errors")
+        _ = try inspect(["action":"close"])
+        let late = try inspect(["sequence":4,"changes":[String:String]()])
+        guard late["seed"] as? Bool == true else { throw IDEError("A stopped live compiler accepted a late edit.") }
+        let signal = DispatchSemaphore(value:0)
+        var discarded = false
+        try service.inspect(initial, activeRoot:root) { value,error in
+            discarded = value == nil && error != nil
+            signal.signal()
+        }
+        service.reset()
+        guard signal.wait(timeout:.now()+10) == .success && discarded else { throw IDEError("Compiler cancellation did not discard pending work.") }
+        let next = try run(bodies, ["action":"sync","versions":versions], root:root)
+        try expect(next, true, "Renew a live compiler snapshot")
+        _ = try inspect([:],shouldFail:true)
+        for (name, source) in bodies where try String(contentsOf:workspace.appendingPathComponent(name),encoding:.utf8) != source {
+            throw IDEError("Live analysis changed the original \(name).")
+        }
+        guard try Set(fm.contentsOfDirectory(atPath:root)) == Set(bodies.keys) else { throw IDEError("Compiler outputs leaked into the project.") }
+        print("✓ Cancel live work, expire old sync IDs, preserve source and leave no generated files in the project")
+    }
     static func main() throws {
+        if CommandLine.arguments.contains("--analysis-only") { try liveAnalysis(); return }
         if CommandLine.arguments.contains("--java-semantic-only") { try javaSemantics(); return }
         if CommandLine.arguments.contains("--semantic-only") { try semantics(); return }
         if CommandLine.arguments.contains("--large-only") { try large(); return }
+        if CommandLine.arguments.contains("--maven-only") { try linkedMaven(); return }
         if CommandLine.arguments.contains("--linked-only") { try linkedGradle(); return }
         let java = try sample("Java")
         let direct = try run(java)

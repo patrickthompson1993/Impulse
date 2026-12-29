@@ -8,7 +8,7 @@ const url=pathToFileURL(resolve(process.env.CRADLE_IDE||join(dirname(binary),'ID
 const browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
 try{
   const errors=[]
-  for(const lang of ['java','kotlin','gradle']){
+  for(const lang of ['java','kotlin','gradle','maven']){
     const p=await browser.newPage({offline:true,viewport:{width:1470,height:920}})
     p.on('pageerror',e=>errors.push(e.message))
     p.setDefaultTimeout(7000)
@@ -28,13 +28,41 @@ try{
     await p.waitForFunction(()=>window.cradleWorkbench?.ready)
     for(const place of ['.treeEntry.selected','.tab.active .tabLabel','.crumbPart']){
       const icon=loc(place+' .fileMark')
-      assert.equal(await icon.getAttribute('data-file-icon'),lang,place+' should match '+lang)
+      assert.equal(await icon.getAttribute('data-file-icon'),lang==='maven'?'java':lang,place+' should match the entry point')
       assert.equal(await icon.getAttribute('aria-hidden'),'true')
       assert.ok((await icon.boundingBox()).width>=14)
     }
     await call('jvm')
     assert.match(await loc('#dock').innerText(),/Browser · local source index/)
     assert.ok(await p.locator('.sourceLine .tok-kw').count()>0)
+    if(lang==='maven'){
+      assert.match(await ink.inputValue(),/class App\b/)
+      assert.match(await loc('#dock').innerText(),/Maven phases/)
+      assert.match(await loc('#dock').innerText(),/6 files/)
+      await call('configure')
+      assert.equal(await dialog.getByLabel('Build system',{exact:true}).inputValue(),'maven')
+      assert.equal(await dialog.getByLabel('Run task',{exact:true}).isVisible(),false)
+      await dialog.getByLabel('Offline',{exact:true}).check()
+      const filter=dialog.getByLabel('Test filter',{exact:true})
+      const apply=dialog.getByRole('button',{name:'Apply'})
+      await filter.fill('AppTest --settings')
+      await apply.click()
+      assert.match(await text(),/Surefire pattern/)
+      await filter.fill('AppTest#greets')
+      await apply.click()
+      for(const [id,pattern] of [['jvmSync',/mvn --offline test-compile/],['build',/mvn --offline package/],
+        ['jvmTasks',/mvn --offline validate/],['run',/mvn --offline compile[\s\S]+dev\.example\.App/],
+        ['test',/mvn --offline test '-Dtest=AppTest#greets' -Dsurefire.failIfNoSpecifiedTests=false/]]){
+        await call(id)
+        assert.match(await text(),pattern)
+        await dismiss()
+      }
+      await point('greet')
+      await call('definition')
+      assert.match(await ink.inputValue(),/class Core\b/)
+      await p.close({runBeforeUnload:false})
+      continue
+    }
     await call('jvmTrace')
     const trace=dialog.getByLabel('JVM stack trace',{exact:true})
     const file=lang==='kotlin'?'Main.kt':'Main.java',line=lang==='kotlin'?4:5
@@ -100,5 +128,5 @@ try{
     await p.close({runBeforeUnload:false})
   }
   assert.deepEqual(errors,[])
-  console.log('JVM • offline highlighting, completion, indexing, navigation, rename, syntax diagnostics and Java/Kotlin/Gradle launch plans passed.')
+  console.log('JVM • offline highlighting, completion, indexing, navigation, rename, syntax diagnostics and Java/Kotlin/Gradle/Maven launch plans passed.')
 }finally{await browser.close()}

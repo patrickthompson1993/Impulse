@@ -60,7 +60,7 @@ class Pane {
     input.onpointerdown=e=>{this.multi=[];this.fields=[];clearAssist();this.pointer=e.metaKey||e.ctrlKey}
     input.onclick=e=>{this.selectionChanged();if(this.pointer)dispatch('definition')}
     input.onmousemove=e=>this.hover(e)
-    input.onmouseleave=()=>{clearTimeout(this.hoverDelay);hideTip()}
+    input.onmouseleave=()=>{clearTimeout(this.hoverDelay);this.hoverAt=-1;hideTip()}
     input.oncontextmenu=e=>{e.preventDefault();this.focus();menu(e,['definition','peek','references','hierarchy','affectedTests','documentation','contextGuide',null,'liveTemplates','surround','changeSignature','rename','extractVariable','extractFunction','inlineConstant','quickFix','format','arrows',null,'comment','fold','bookmark','breakpoint','runToCursor',null,'eval','run','liveValues','debug'])}
     input.onkeydown=e=>{if(!e.isComposing)this.key(e)}
     input.onkeyup=()=>this.selectionChanged()
@@ -213,7 +213,7 @@ class Pane {
     this.caret()
     if(assist)scheduleComplete(this,text)
   }
-  rewind(redo=false) {
+  rewind(redo=false,skipStructural=false) {
     const doc=this.doc, key=redo?'redo':'undo'
     if(!doc)return
     const record=doc[key].at(-1)
@@ -222,6 +222,7 @@ class Pane {
     if(batch.some(d=>d[key].at(-1)?.group!==record.group)){
       notify('Undo the newer edits in related files first.');return
     }
+    if(!skipStructural&&record.group?.rewind)return record.group.rewind(this,redo).catch(e=>notify(errorText(e),'bad'))
     for(const d of batch){
       const pos=d.rewind(redo)
       for(const pane of S.panes)if(pane.doc===d)pane.sync(pos,true)
@@ -293,7 +294,7 @@ class Pane {
       const next=doc.line(last+1),delta=next.length+1
       this.edit(a,doc.end(last+1),next+'\n'+text,spanAt(start+delta,end+delta))
     } else if(['indent','outdent','comment'].includes(operation)){
-      const insert=cr('editing.transform',text,operation,S.prefs.indent)
+      const insert=cr('editing.transform',text,operation,S.prefs.indent,doc.path)
       const before=Math.max(0,insert.split('\n',1)[0].length-doc.line(first).length+start-a)
       const caret=start===end?spanAt(a+before):spanAt(a+before,end+(insert.length-text.length))
       this.edit(a,b,insert,caret)
@@ -353,14 +354,14 @@ class Pane {
     clearTimeout(this.hoverDelay)
     if(e.buttons||this!==S.active||!this.doc||!$('#suggest').hidden)return
     const row=Math.floor((this.ink.scrollTop+e.offsetY-10)/themeMetrics().height)
-    if(row<0||row>=this.proj.starts.length)return
+    if(row<0||row>=this.proj.starts.length){this.hoverAt=-1;hideTip();return}
     const offset=Math.floor((this.ink.scrollLeft+e.offsetX)/this.cell())
     const start=this.proj.real(this.proj.starts[row]),src=this.doc.line(this.doc.row(start))
     let i=0,col=0
     while(col<=offset&&i<src.length){col+=src[i++]==='\t'?S.prefs.indent-col%S.prefs.indent:1}
     const pos=start+i-1
     if(offset>=col||this.hoverAt!==pos)hideTip()
-    if(offset>=col)return
+    if(offset>=col){this.hoverAt=-1;return}
     this.hoverAt=pos
     this.hoverDelay=setTimeout(()=>showHover(this,pos),430)
   }
@@ -417,7 +418,7 @@ class Pane {
       const cache=[annotations,text,JSON.stringify(rangeMarks),folded,inline,S.prefs.highlight,doc.path,isJvm(doc.path)?doc.rev+':'+jvm.indexVersion:0]
       if(!item.cache||cache.some((v,i)=>v!==item.cache[i])){
         line.replaceChildren()
-        paintLine(line,text,rangeMarks,!S.prefs.highlight||!hasLanguage(doc.path)&&!/\.[jt]s$/.test(doc.path),doc,row)
+        paintLine(line,text,rangeMarks,!S.prefs.highlight||!canHighlight(doc.path),doc,row)
         if(folded)line.append(span('collapsed',' … '+(this.folds.get(row)-row)+' lines'))
         if(annotations)paintSamples(line,annotations)
         if(inline)line.append(span('inlineError',inline))

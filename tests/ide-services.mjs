@@ -1,7 +1,8 @@
 // Black-box browser tests against the actual no-server IDE artifact. All work
 // uses ephemeral workspaces. Native bridge behavior has its own Swift fixtures.
 import assert from 'node:assert/strict'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {execFileSync,spawn} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import {dirname,join,resolve} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
@@ -22,7 +23,8 @@ async function harness() {
   const d=p.locator('#dialog[open]')
   const start=async(hash='')=>{
     await p.goto(url+hash)
-    await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+    try {await p.waitForFunction(()=>window.cradleWorkbench?.ready)}
+    catch(e) {throw Error((errors.join('\n')||await p.locator('body').innerText()).slice(0,800),{cause:e})}
   }
   const call=id=>p.evaluate(x=>window.cradleWorkbench.dispatch(x),id)
   const at=(selector,label)=>d.locator(selector).filter({hasText:label}).first()
@@ -55,8 +57,8 @@ function makeDatabase() {
   const db=new DatabaseSync(file)
   try {
     db.exec('CREATE TABLE accounts(id INTEGER PRIMARY KEY, display TEXT NOT NULL, access_token TEXT, note TEXT);'+
-            'CREATE INDEX display_names ON accounts(display);'+
-            'CREATE TABLE jobs(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES accounts(id));'+
+            'CREATE INDEX display_names ON accounts(display DESC, lower(display)) WHERE id>0;'+
+            'CREATE TABLE jobs(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES accounts ON DELETE CASCADE);'+
             'CREATE VIEW queue AS SELECT jobs.id, accounts.display FROM jobs JOIN accounts ON owner=accounts.id;'+
             'CREATE TABLE "quote""table" ("order" TEXT);'+
             'INSERT INTO "quote""table" VALUES (\'ready\');')
@@ -72,12 +74,40 @@ async function browserLab() {
   const {p,d,start,call,at,click,button,label,text,tab,item,mode,show,grid,query,execute,open}=await harness()
   try {
     await start('#java')
+    await call('httpClient')
+    await label('Request method').selectOption('PATCH')
+    await label('Local path').fill('/example')
+    await label('JSON request body').fill('{"name":"Echo"}')
+    assert.match(await d.locator('.svc-preview').innerText(),/PATCH http:\/\/127.0.0.1:8080\/example/)
+    assert(await button('Send once').isDisabled())
+    await p.keyboard.press('Escape')
     await call('services')
     await button('Open Relay Lab').click()
     await d.locator('.svc-http').waitFor()
     assert.equal(await d.locator('.svc-item').count(),3)
     assert.equal(await label('Local port').inputValue(),'8080')
     assert(await button('Send once').isDisabled())
+    await tab('Requests')
+    await item('Inspect one')
+    assert.equal(await label('Local path').inputValue(),'/api/relays/2')
+    assert.match(await text(),/RelayController\.one/)
+    assert.match(await text(),/response checks · 3/i)
+    await label('HTTP environment').selectOption('dev')
+    assert.equal(await label('Local port').inputValue(),'8181')
+    await button('Review collection').click()
+    assert(await button('Run collection').isDisabled())
+    assert.match(await text(),/2 selected · 0 may write/)
+    await button('Back to request').click()
+    await label('HTTP environment').selectOption('')
+    await click('.svc-detail .svc-link','/{id}')
+    await label('Path · id').waitFor()
+    await button('Back to previous item').click()
+    await item('Simulate a delay')
+    assert.deepEqual(JSON.parse(await label('JSON request body').inputValue()),{id:2,name:'Echo',latency:42})
+    await show('http')
+    assert(await button('Copy HTTP').isEnabled())
+    assert(await button('Send once').isDisabled())
+    await tab('Endpoints')
     await label('Query · slow').fill('a+b & c')
     assert.match(await d.locator('.svc-preview').innerText(),/slow=a%2Bb\+%26\+c/)
     await item('/{id}')
@@ -87,6 +117,11 @@ async function browserLab() {
     await label('Preview profile').selectOption('dev')
     assert.equal(await label('Local port').inputValue(),'8181')
     await item('simulate')
+    await button('Insert example').click()
+    assert.deepEqual(JSON.parse(await label('JSON request body').inputValue()),{id:1,name:'Example',latency:41.2})
+    assert(await button('Insert example').isDisabled())
+    assert(await button('Open Relay').isEnabled())
+    assert(await button('Copy HTTP').isEnabled())
     await label('JSON request body').fill('{')
     assert.match(await text(),/valid JSON/)
     await label('JSON request body').fill('{"name":"Test","latency":41.2}')
@@ -108,7 +143,25 @@ async function browserLab() {
     assert.match(await text(),/Declared columns/i)
     await button('Try sample').click()
     await grid.waitFor()
+    await click('.svc-grid-order','status')
+    await d.locator('th[aria-sort=ascending]').waitFor()
+    await grid.locator('td').first().focus()
+    await p.keyboard.press('ArrowRight')
+    await p.keyboard.press('Enter')
+    await button('View related services').waitFor()
+    await show('reference')
+    await button('View related services').click()
+    await at('.svc-result','1 row ·').waitFor()
+    assert.equal(await label('Filter comparison').inputValue(),'exact')
+    assert.equal(await label('Filter value').inputValue(),'1')
+    assert.match(await grid.innerText(),/Gateway/)
+    await button('Back to requests').click()
+    await d.locator('th[aria-sort=ascending]').waitFor()
+    assert.equal(await grid.locator('tbody tr').count(),6)
     await mode('Structure')
+    await at('.svc-schema','service_id, status').waitFor()
+    await at('.svc-schema','On update · NO ACTION').waitFor()
+    await show('keys')
     await click('button','services.id')
     await at('.svc-object','services').waitFor()
     await mode('SQL console')
@@ -118,6 +171,41 @@ async function browserLab() {
     await d.locator('.svc-plan-step').first().waitFor()
     assert.match(await text(),/INTEGER PRIMARY KEY/)
     await show('plan')
+    const migration=async()=>button('Review migration').click()
+    await migration()
+    await at('.svc-rehearsal','Unsupported statement').waitFor()
+    assert(await button('Dry run').isDisabled())
+    await button('Example migration').click()
+    await query.fill(await query.inputValue()+"\n/*a ; b*/ CREATE TABLE IF NOT EXISTS alerts(n TEXT DEFAULT 'a;b') ; -- END\n")
+    await migration()
+    await button('Dry run').click()
+    try {await at('.svc-rehearsal','3 changes · 1 skipped').waitFor()}
+    catch(error){throw Error((await text()).slice(-1600),{cause:error})}
+    await at('.svc-rehearsal','Add requests.priority').waitFor()
+    await at('.svc-rehearsal','Index requests with by_priority').waitFor()
+    await at('.svc-rehearsal','Create table alerts').waitFor()
+    await at('.svc-rehearsal','Rolled back').waitFor()
+    await show('migration')
+    await button('Back to SQL').click()
+    await query.fill('CREATE TABLE ok(id INT); CREATE UNIQUE INDEX by_status ON requests(status);')
+    await migration()
+    await button('Dry run').click()
+    await at('.svc-rehearsal','Statement 2').waitFor()
+    await at('.svc-ddl.flagged','Failed').waitFor()
+    await button('Back to SQL').click()
+    for(const [script,blocked] of [['CREATE TABLE a AS SELECT * FROM requests',false],
+      ['ALTER TABLE requests RENAME TO another',true],['INSERT INTO requests(id) VALUES (1);',true],
+      ['CREATE TABLE a(id INT); UPDATE requests SET status=201',true],['CREATE VIRTUAL TABLE a USING fts5(text)',true],
+      ['CREATE TABLE a(id TEXT DEFAULT (random()))',false],['CREATE TABLE a(id TEXT DEFAULT \'bad)',true]]) {
+      await query.fill(script)
+      await migration()
+      if(blocked)assert(await button('Dry run').isDisabled())
+      else {await button('Dry run').click();await at('.svc-rehearsal','Preview discarded').waitFor()}
+      await button('Back to SQL').click()
+    }
+    await query.fill('SELECT priority FROM requests')
+    await query.press('Control+Enter')
+    await at('.svc-note',/no such column/i).waitFor()
     const draft='SELECT r.du FROM requests r'
     await query.fill(draft)
     await query.evaluate(n=>{n.focus();n.setSelectionRange(11,11)})
@@ -128,6 +216,11 @@ async function browserLab() {
     await query.press('Control+Enter')
     await label('Query history').locator('option').nth(2).waitFor({state:'attached'})
     assert.equal(await label('Query history').locator('option').count(),3)
+    await grid.locator('td').first().click()
+    await button('SQL · schema.sql').waitFor()
+    await button('Structure · requests.duration_ms').click()
+    await at('.svc-schema-row:focus','duration_ms').waitFor()
+    await mode('SQL console')
     await label('Query history').selectOption('1')
     assert.match(await query.inputValue(),/JOIN services/)
     await button('Clear query history').click()
@@ -150,8 +243,130 @@ async function browserLab() {
       assert.match(await text(),/Previous results/)
       await execute('SELECT 1 AS marker_'+sql.split(' ')[0],'marker_'+sql.split(' ')[0])
     }
+    // This is the real SQLite WASM engine and the same transaction UI as macOS.
+    await button('New working copy').click()
+    assert(await button('Export copy').isDisabled())
+    assert(await button('Open SQLite').isDisabled())
+    await click('.svc-db-item','requests')
+    await at('.svc-grid','503').waitFor()
+    await at('.svc-grid td','503').click()
+    await button('Edit cell').click()
+    const typed=label('New value for status')
+    await typed.fill('abc')
+    assert(await button('Stage edit').isDisabled())
+    await typed.fill('9223372036854775808')
+    assert(await button('Stage edit').isDisabled())
+    await typed.fill('204')
+    await at('.svc-edit-form','UPDATE "requests"').waitFor()
+    await show('edit')
+    await button('Stage edit').click()
+    await at('.svc-transaction','UPDATE · requests · 1 row').waitFor()
+    assert.deepEqual(await d.locator('.svc-diff .svc-changed').allTextContents(),['503','204'])
+    await button('Roll back').click()
+    await at('.svc-grid','503').waitFor()
+    await button('Add row').click()
+    await label('Value type for service_id').selectOption('integer')
+    await label('New value for service_id').fill('2')
+    for(const [name,value] of [['method','GET'],['route',"/O'Neil"],['status','201'],['duration_ms','12.5']]) {
+      await label('Value type for '+name).selectOption('text')
+      await label('New value for '+name).fill(value)
+    }
+    await at('.svc-edit-form',"/O''Neil").waitFor()
+    await show('insert')
+    await button('Stage insert').click()
+    await at('.svc-transaction','INSERT · requests · 1 row').waitFor()
+    await at('.svc-diff',"/O'Neil").waitFor()
+    await button('Commit to copy').click()
+    await at('.svc-grid td',"/O'Neil").click()
+    await button('Delete row').click()
+    await button('Stage deletion').click()
+    await at('.svc-transaction','DELETE · requests · 1 row').waitFor()
+    await button('Commit to copy').click()
+    await at('.svc-result','6 rows').waitFor()
+    await mode('SQL console')
+    const update='UPDATE requests SET status = 200 WHERE status = 503;'
+    await query.fill(update)
+    await p.keyboard.press('Escape')
+    await button('Keep working').click()
+    await button('Close dialog').click()
+    await button('Discard and close').waitFor()
+    await p.keyboard.press('Escape')
+    await button('Keep working').waitFor({state:'hidden'})
+    assert.equal(await query.inputValue(),update)
+    await button('Run query').click()
+    await at('.svc-note',/Read-only/).waitFor()
+    await button('Stage write').click()
+    await at('.svc-transaction','UPDATE · requests · 1 row').waitFor()
+    assert.deepEqual(await d.locator('.svc-diff .svc-changed').allTextContents(),['503','200'])
+    await show('staged')
+    await execute('SELECT count(*) AS errors FROM requests WHERE status >= 500','errors')
+    assert.deepEqual(await d.locator('.svc-diff td').allTextContents(),['1','0'])
+    await button('Roll back').click()
+    await at('.svc-transaction','Rolled back').waitFor()
+    assert.equal(await query.inputValue(),update)
+    await execute('SELECT status FROM requests WHERE id=4','503')
+    for(const [sql,message] of [
+      ['DELETE FROM services WHERE id=1',/FOREIGN KEY/i],
+      ['DROP TABLE requests',/Stage one/],
+      ['UPDATE requests SET status=201; DELETE FROM requests',/only one SQL/],
+      ['UPDATE requests SET status=201 RETURNING id',/Stage one/]
+    ]) {
+      await query.fill(sql)
+      await button('Stage write').click()
+      await at('.svc-console .svc-note',message).waitFor()
+      assert.equal(await button('Commit to copy').count(),0)
+      await execute('SELECT status FROM requests WHERE id=4','503')
+    }
+    await query.fill(update)
+    await button('Stage write').click()
+    await button('Commit to copy').click()
+    await at('.svc-transaction','Committed in memory').waitFor()
+    assert(await button('Export copy').isEnabled())
+    await execute('SELECT status FROM requests WHERE id=4','200')
+    await query.fill("INSERT INTO requests VALUES(9223372036854775807,1,'GET','/check',201,7.5);")
+    await button('Stage write').click()
+    await at('.svc-diff','9223372036854775807').waitFor()
+    await button('Commit to copy').click()
+    await at('.svc-db-head','4 commits').waitFor()
+    await query.fill('DELETE FROM requests WHERE id=4')
+    await button('Stage write').click()
+    await at('.svc-transaction','DELETE · requests · 1 row').waitFor()
+    assert.equal(await d.locator('.svc-diff .svc-query-result:last-child tr').count(),1)
+    await button('Roll back').click()
+    await button('Export copy').click()
+    await at('.svc-transaction','all original sensitive values').waitFor()
+    await button('Cancel').click()
+    await button('Export copy').click()
+    const saving=p.waitForEvent('download')
+    await button('Export new file').click()
+    const download=await saving
+    assert.match(download.suggestedFilename(),/^Impulse-.*\.sqlite3$/)
+    const copy=new DatabaseSync(await download.path(),{readOnly:true})
+    try {
+      assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check,'ok')
+      assert.equal(copy.prepare('SELECT status FROM requests WHERE id=4').get().status,200)
+      assert.equal(copy.prepare('SELECT status FROM requests WHERE id=9223372036854775807').get().status,201)
+    } finally {copy.close()}
+    await button('Discard copy').click()
+    await button('Discard changes').click()
+    await at('.svc-db-head','Read only').waitFor()
+    await execute('SELECT status FROM requests WHERE id=4','503')
+    assert.equal(await button('Stage write').count(),0)
+    await grid.locator('td').first().click()
+    await button('SQL · schema.sql').click()
+    await d.waitFor({state:'hidden'})
+    const ink=p.locator('.ink').first()
+    assert.equal(await ink.evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)),'status')
+    await call('database')
+    await at('.svc-db-item.selected','requests').waitFor()
+    await button('Try sample').click()
+    await grid.waitFor()
+    await mode('SQL console')
+    await button('Use selection').click()
+    assert.equal(await query.inputValue(),'status')
+    assert.equal(await grid.count(),0)
     await button('Disconnect snapshot').click()
-    assert.doesNotMatch(await text(),/History|marker_SELECT/)
+    assert.doesNotMatch(await text(),/History|marker_SELECT|Forget schema hints/)
     const bytes=makeDatabase()
     const wal=Buffer.from(bytes);wal[18]=wal[19]=2
     const sqlite=(name,buffer)=>({name,buffer,mimeType:'application/vnd.sqlite3'})
@@ -165,6 +380,20 @@ async function browserLab() {
     assert.match(await text(),/Sensitive values masked/)
     assert.match(await text(),/Long cells shortened/)
     assert.doesNotMatch(await text(),/synthetic-secret-/)
+    await mode('Structure')
+    await at('.svc-schema','display DESC, (expression)').waitFor()
+    await at('.svc-schema','Partial').waitFor()
+    await click('.svc-db-item','jobs')
+    await mode('Structure')
+    await at('.svc-schema','On delete · CASCADE').waitFor()
+    await mode('Data')
+    await grid.locator('td').nth(1).click()
+    await button('View related accounts').click()
+    await at('.svc-grid','Person 251').waitFor()
+    assert.equal(await label('Filter value').inputValue(),'251')
+    await button('Clear table filter').click()
+    await at('.svc-result','100 rows').waitFor()
+    await label('Filter comparison').selectOption('contains')
     await button('Next').click()
     await at('.svc-rows','Page 2').waitFor()
     assert.equal(await grid.locator('td').first().innerText(),'101')
@@ -206,8 +435,19 @@ async function browserLab() {
     await p.keyboard.press('Escape')
     await call('database')
     assert.doesNotMatch(await text(),/History|synthetic-secret|profile.sqlite3/)
+    await button('Connections').click()
+    await button('Forget schema hints').click()
+    assert.equal(await button('Forget schema hints').count(),0)
     assert.doesNotMatch(await p.evaluate(()=>JSON.stringify(localStorage)),/marker_SELECT|synthetic-secret-|O'Hara_100%/)
     assert.deepEqual(readFileSync(file),bytes)
+    await tab('Requests')
+    await item('Simulate a delay')
+    await button('Open source').click()
+    await d.waitFor({state:'hidden'})
+    await call('httpClient')
+    await label('JSON request body').waitFor()
+    assert.match(await d.locator('.svc-item.selected').innerText(),/Simulate a delay/)
+    assert.equal(JSON.parse(await label('JSON request body').inputValue()).name,'Echo')
   }finally {await p.close()}
 }
 
@@ -234,8 +474,54 @@ async function desktopFixture({stress=0}={}) {
       '    fun check(@RequestHeader("Authorization") auth: String) = auth.isNotEmpty()',
       '}',
       '@Entity @Table(name = "requests")',
-      'data class Event(val id: Long)',
+      'data class Event(@field:Id @GeneratedValue val id: Long,',
+      '    @Column(nullable=false) val status: String,',
+      '    @Column(name="cost", unique=true) val totalCost: BigDecimal,',
+      '    @ManyToOne @JoinColumn(name="account_id") val account: Account,',
+      '    val reporterName: String, @Transient val hidden: String) {',
+      '    @OneToMany val related: List<Event>',
+      '}',
       'interface Events : JpaRepository<Event, Long>'
+    ].join('\n'),
+    'catalog/src/main/kotlin/demo/Input.kt':[
+      'package demo',
+      'data class Input(@field:NotBlank val name: String, @JsonProperty("rack_id") val rackId: Long?,',
+      '    val details: List<Detail>, @JsonIgnore val debug: String = "never-show-this",',
+      '    val token: String? = null, @JsonProperty(access=JsonProperty.Access.READ_ONLY) val ignored: String? = null)',
+      'data class Detail(val value: Float, val ok: Boolean)'
+    ].join('\n'),
+    'catalog/src/main/java/demo/Account.java':[
+      'package demo;',
+      '@Entity @Table(name="accounts") class Account {',
+      '  private int backingKey; private String backingName;',
+      '  @Id public int getId() {return backingKey;}',
+      '  @Column(name="alias",nullable=false,unique=true) public String getName() {return backingName;}',
+      '  @Transient public String getHidden() {return "";}',
+      '  public void setName(String name) { this.backingName = name; }',
+      '}',
+      '@Entity class JobSite {',
+      ' @Id long id; private String bankName; private transient int skipped;',
+      ' @ManyToOne @JoinColumn(name="owner_id", referencedColumnName="id") private Account owner;',
+      ' @Column(name="region") private String regionCode = "never-show-this";',
+      ' private static final int ignored = 0;',
+      ' String getOther(){ return "hidden"; }',
+      '}'
+    ].join('\n'),
+    'catalog/src/main/java/demo/Chains.java':[
+      'package demo;',
+      '@Component class Alpha { Alpha(Beta beta) {} }',
+      '@Component class Beta { Beta(Alpha alpha) {} }',
+      '@Component class Delayed { Delayed(@Lazy Late late) {} }',
+      '@Component class Late { Late(Delayed delayed) {} }',
+      '@Configuration class Factories {',
+      '  @Bean(name={"waiting","alias"}) @Qualifier("fast") public Inbox inbox() { return new Inbox(); }',
+      '  @Bean @Profile("dev & !test") public Inbox alternate() { return new Inbox(); }',
+      '}',
+      '@Component class Queue {',
+      '  @Inject @Named("alias") Inbox first;',
+      '  @Autowired @Qualifier("fast") private Inbox second;',
+      '  @Autowired(required=false) private Gateway maybe;',
+      '}'
     ].join('\n'),
     'catalog/src/main/java/demo/Main.java':'package demo;\n@SpringBootApplication class Main { public static void main(String[] args) {} }',
     'catalog/src/main/java/demo/Storage.java':[
@@ -260,9 +546,31 @@ async function desktopFixture({stress=0}={}) {
       'database:','  password: never-show-this', '---', 'spring:', '  config:', '    activate:',
       '      on-profile: dev', 'server:', '  port: 9191'
     ].join('\n'),
+    'catalog/http-client.env.json':JSON.stringify({local:{row:7,host:'http://127.0.0.1:9423',api_token:'never-show-this'}}),
+    'catalog/http-client.private.env.json':JSON.stringify({local:{row:99,api_token:'never-show-this'}}),
+    'catalog/requests.rest':[
+      '@host = http://localhost:9191', '@row = 5', '@api_token = never-show-this',
+      '### One row','# @expect status = 200','# @expect elapsed < 10','# @expect $.items.length = 2','# @expect $.items[0].id = 7', 'GET {{host}}/gateway/v1/items/{{row}}?q=hello HTTP/1.1','Accept: application/json',
+      '### Create row', '# @expect status = 200','# @expect $.test exists','# @expect $.absent != 1', 'POST /gateway/v2/items', 'Content-Type: application/json; charset=utf-8','',
+      '{"name":"Echo","rack_id":{{row}},"details":[{"value":10,"ok":true}]}',
+      '### Account', 'GET /list', 'Authorization: Bearer never-show-this',
+      '### Foreign','GET https://example.invalid/never-show-this',
+      '### With query','GET /list?api_key=never-show-this',
+      '### With body','POST /create','','{"password":"never-show-this"}',
+      '### With variable','GET /{{api_token}}',
+      '### With dynamic','GET /{{$uuid}}',
+      '### With script','< {% throw Error("never-show-this") %}', 'GET /list',
+      '### File upload','POST /list','','< never-show-this',
+      '### With response','GET /list','> {% throw Error("never-show-this") %}',
+      '### Hidden check','# @expect $.token = "never-show-this"','GET /list',
+      '### Invalid check','# @expect $.constructor = true','GET /list',
+      '### Script check','# @expect x()','GET /list'
+    ].join('\r\n'),
     'catalog/src/main/resources/db/migration/V1__setup.sql':[
       "-- CREATE TABLE ignore(line BAD);",
-      "CREATE TABLE requests(id INTEGER PRIMARY KEY, status INT, cost DECIMAL(10, 2), audit TEXT);",
+      "CREATE TABLE requests(id INTEGER PRIMARY KEY, status INT, cost DECIMAL(10, 2), audit TEXT, account_id INT REFERENCES accounts(id));",
+      "CREATE TABLE accounts(id INTEGER, alias TEXT NOT NULL, CONSTRAINT ident PRIMARY KEY(id), UNIQUE(alias));",
+      "CREATE TABLE job_site (id INTEGER PRIMARY KEY, bank_name TEXT, region TEXT, owner_id INT, FOREIGN KEY(owner_id) REFERENCES accounts(alias));",
       "INSERT INTO requests VALUES(1, 200, 20.20, 'never-show-this');"
     ].join('\n'),
     'settings.gradle.kts':'include("catalog")\n',
@@ -281,9 +589,26 @@ async function desktopFixture({stress=0}={}) {
         if(op==='services') {
           window.mock.push(args)
           if(args.action==='request')return {status:200,ms:4.1,bytes:33,body:'{"test":"trusted approval stub"}'}
+          if(args.action==='suite')return {results:[{status:200,ms:5.2,bytes:64,body:'{"items":[{"id":7},{"id":8}]}'},
+            {status:201,ms:5.9,bytes:15,body:'{"test":true}'}].slice(0,args.requests.length)}
           if(args.action==='sample')return {id:'fixture',name:'Native snapshot',tables:[{name:'requests',type:'table'}],version:'fixture'}
           if(args.action==='inspect')return {columns:[{name:'id',type:'INTEGER',primary:1},{name:'status',type:'INTEGER'}],foreignKeys:[],indexes:[]}
           if(args.action==='sql')return {columns:['id','status'],rows:[[471,200]],ms:0.32}
+          if(args.action==='pgOpen'||args.action==='pgRefresh')return {
+            id:'pg-fixture',engine:'postgres',name:'Local PostgreSQL',version:'15.18',
+            tables:[{name:'accounts',type:'table'},{name:'requests',type:'table'}]}
+          if(args.action==='pgInspect')return {
+            columns:[{name:'id',type:'int8',primary:true},{name:'status',type:'int4'},
+              {name:'access_token',type:'text',sensitive:true,canSort:false,canFilter:false}],
+            foreignKeys:args.table==='requests'?[{column:'id',table:'accounts',target:'id',single:true}]:[],
+            indexes:[{name:'index_key',origin:'primary',unique:true}]}
+          if(args.action==='pgPage')return {
+            columns:['id','status','access_token'],rows:[[args.value||'9223372036854775807',201,'••••']],ms:0.51,masked:true}
+          if(args.action==='pgSQL') {
+            if(!args.sql.startsWith('SELECT'))throw Error('Start with SELECT. PostgreSQL connections are read-only.')
+            return {columns:['status','total'],origins:[{table:'requests',column:'status'},{}],rows:[['201','48'],['503','14']],ms:0.22}
+          }
+          if(args.action==='pgExplain'||args.action==='pgSQLPlan')return {plan:[{type:'Limit',rows:1,cost:1.02,depth:0},{type:'Seq Scan',rows:2,cost:2.02,depth:1}]}
           if(args.action==='attach')return {cancelled:true}
           if(args.action==='close'||args.action==='cancel')return {}
           throw Error('Unexpected service bridge operation')
@@ -347,14 +672,98 @@ async function desktopFixture({stress=0}={}) {
     assert(await button('Send once').isDisabled())
     await item('create')
     assert.match(await text(),/overlapping paths/i)
+    await button('Insert example').click()
+    assert.deepEqual(JSON.parse(await label('JSON request body').inputValue()),{name:'Example',rack_id:1,details:[{value:41.2,ok:true}]})
+    await d.locator('.svc-shape summary').click()
+    assert.match(await text(),/details\[\]\.value/)
+    assert.doesNotMatch(await text(),/never-show-this/)
+    await show('shape')
+    for(const unsafe of ['{"nested":{"password":"never-show-this"}}','{"access_\\u0074oken":"example"}','[{"x":"Bearer example"}]']) {
+      await label('JSON request body').fill(unsafe)
+      assert(await button('Send once').isDisabled())
+      assert(await button('Copy HTTP').isDisabled())
+      assert.doesNotMatch(await d.locator('.svc-preview').first().innerText(),/never-show-this|Bearer/)
+    }
     await label('JSON request body').fill('{"test":2}')
+    assert.match(await text(),/Check the declared shape/)
     assert(await button('Send once').isEnabled())
+    await tab('Requests')
+    await item('One row')
+    assert.equal(await label('Local port').inputValue(),'9191')
+    assert.equal(await label('Local path').inputValue(),'/gateway/v1/items/5?q=hello')
+    assert.match(await text(),/Api\.fetch/)
+    assert.equal((await calls()).filter(x=>x.action==='request').length,1)
+    await item('Create row')
+    assert.equal(await label('Local port').inputValue(),'9191')
+    assert.equal(await label('Local path').inputValue(),'/gateway/v2/items')
+    await button('Send once').click()
+    await at('.svc-response','trusted approval stub').waitFor()
+    const http=(await calls()).filter(x=>x.action==='request')
+    assert.equal(http.length,2)
+    assert.equal(http[1].method,'POST')
+    assert.equal(http[1].path,'/gateway/v2/items')
+    assert.deepEqual(JSON.parse(http[1].body),{name:'Echo',rack_id:5,details:[{value:10,ok:true}]})
+    assert.match(await text(),/Checks · 2 \/ 3/i)
+    await label('HTTP environment').selectOption('local')
+    assert.equal(JSON.parse(await label('JSON request body').inputValue()).rack_id,7)
+    await button('Review collection').click()
+    assert.match(await text(),/1 selected · 0 may write/)
+    await button('Clear selection').click()
+    assert(await button('Run collection').isDisabled())
+    await button('Read only').click()
+    assert(await label('Include One row').isChecked())
+    assert(await label('Include Account').isDisabled())
+    await label('Include Create row').check()
+    await button('Run collection').click()
+    await at('.svc-detail','5 of 7 checks passed').waitFor()
+    assert.doesNotMatch(await d.innerHTML(),/never-show-this/)
+    const suite=(await calls()).find(x=>x.action==='suite')
+    assert.equal(suite.requests.length,2)
+    assert.equal(suite.requests[0].port,9423)
+    assert.equal(suite.requests[0].path,'/gateway/v1/items/7?q=hello')
+    assert.equal(JSON.parse(suite.requests[1].body).rack_id,7)
+    assert.doesNotMatch(JSON.stringify(suite),/never-show-this/)
+    await show('suite')
+    await button('Clear results').click()
+    await button('Back to request').click()
+    await label('HTTP environment').selectOption('')
+    for(const title of ['Account','Foreign','With query','With body','With variable','With dynamic','With script','File upload','With response','Hidden check','Invalid check','Script check']) {
+      await item(title)
+      assert.match(await text(),/No request was sent/)
+      assert.doesNotMatch(await d.innerHTML(),/never-show-this/)
+      assert.equal(await button('Send once').count(),0)
+    }
+    assert.equal((await calls()).filter(x=>x.action==='request').length,2)
     await tab('Beans')
     await item('api')
     assert.match(await text(),/Multiple matching declarations/)
     assert.match(await text(),/External or unresolved/)
     assert.match(await text(),/@Qualifier/)
     await show('wiring')
+    await item('queue')
+    assert.equal(await d.locator('.svc-binding .svc-link').filter({hasText:'waiting'}).count(),2)
+    assert.doesNotMatch(await text(),/Multiple matching declarations/)
+    await click('.svc-binding .svc-link','waiting')
+    assert.match(await text(),/Alias · alias/)
+    assert.match(await text(),/@Qualifier · fast/)
+    await button('Check wiring').click()
+    await button('Show all beans').waitFor()
+    const flagged=await d.locator('.svc-list').innerText()
+    assert.match(flagged,/alpha/)
+    assert.match(flagged,/beta/)
+    assert.match(flagged,/api/)
+    assert.doesNotMatch(flagged,/late|delayed|queue/)
+    await item('alpha')
+    assert.match(await text(),/Dependency cycle/i)
+    assert.match(await text(),/Returns here/)
+    await show('cycle')
+    await click('.svc-link','beta')
+    assert.match(await d.locator('.svc-heading').innerText(),/beta/)
+    await button('Show all beans').click()
+    await item('alternate')
+    await label('Preview profile').selectOption('test')
+    assert.match(await text(),/outside the selected profile/)
+    await item('api')
     await label('Preview profile').selectOption('')
     assert.doesNotMatch(await text(),/Multiple matching declarations/)
     await item('login')
@@ -363,6 +772,27 @@ async function desktopFixture({stress=0}={}) {
     assert.match(await text(),/@Qualifier/)
     await item('events')
     assert.match(await text(),/Spring Data/)
+    await button('@Entity · Event').click()
+    await at('.svc-detail','Persistent fields · 5').waitFor()
+    assert.match(await text(),/Type differs/)
+    assert.match(await text(),/Allows null/)
+    assert.match(await text(),/No unique key/)
+    assert.match(await text(),/Missing column/)
+    assert.match(await text(),/Only in this table · 1/i)
+    assert.doesNotMatch(await text(),/No foreign key|hidden|never-show-this/)
+    await show('mapping')
+    await button('Show issues only').click()
+    assert.equal(await d.locator('.svc-mapping').count(),3)
+    await button('All fields').click()
+    await button('To Account').click()
+    await at('.svc-detail','Property access').waitFor()
+    assert.match(await text(),/No differences found/)
+    assert.doesNotMatch(await text(),/backingName|backingKey|getHidden/)
+    await click('.svc-list button','JobSite')
+    await at('.svc-detail','Field access').waitFor()
+    assert.match(await text(),/Target column differs/)
+    assert.match(await text(),/bank_name/)
+    assert.doesNotMatch(await text(),/skipped|ignored|getOther|never-show-this/)
     await tab('Configuration')
     await item('database.password')
     assert.match(await text(),/Masked/)
@@ -373,8 +803,19 @@ async function desktopFixture({stress=0}={}) {
     await button('Try sample').click()
     await at('.svc-grid','471').waitFor()
     await mode('Structure')
-    await click('.svc-list button','V1__setup.sql')
+    await button('Event.status').waitFor()
+    await button('@Entity · Event').click()
+    assert.equal(await label('Compare mapping with').inputValue(),'0')
+    assert.equal(await d.locator('.svc-mapping.flagged').count(),4)
+    await label('Compare mapping with').selectOption('1')
+    assert.equal(await d.locator('.svc-mapping.flagged').count(),3)
+    await button('Open migration').click()
     assert.match(await text(),/Missing in snapshot/)
+    assert.match(await text(),/3 possible mismatches/)
+    await button('Review migration').click()
+    await at('.svc-rehearsal','Unsupported statement on line 5').waitFor()
+    assert(await button('Dry run').isDisabled())
+    await button('Back to declaration').click()
     assert.doesNotMatch(await text(),/never-show-this/)
     await button('Inspect snapshot').click()
     await at('.svc-schema-row','INTEGER').waitFor()
@@ -387,6 +828,83 @@ async function desktopFixture({stress=0}={}) {
     const sql=(await calls()).filter(x=>x.action==='sql')
     assert.equal(sql.at(-1).sql,'SELECT 471')
     assert(sql.every(x=>x.id==='fixture'))
+    await button('Connect PostgreSQL').click()
+    await at('.svc-center','Choose a local table').waitFor()
+    assert.equal((await calls()).filter(x=>x.action==='pgPage').length,0)
+    assert.equal(await button('New working copy').count(),0)
+    await d.locator('.svc-db-item').filter({hasText:'accounts'}).filter({hasText:'V1__setup.sql'}).first().click()
+    await button('Compare schema').click()
+    await at('.svc-detail','Missing in schema').waitFor()
+    await at('.svc-detail','Additional database columns').waitFor()
+    assert.equal(await button('Review migration').count(),0)
+    assert.equal((await calls()).filter(x=>x.action==='pgPage').length,0)
+    await mode('SQL console')
+    const pgQuery=label('PostgreSQL query')
+    assert.equal(await pgQuery.inputValue(),'SELECT *\nFROM "accounts"\nLIMIT 100;')
+    assert.equal(await button('Stage write').count(),0)
+    await pgQuery.fill('SELECT a.st FROM accounts a')
+    await pgQuery.evaluate(editor=>editor.setSelectionRange(11,11))
+    await pgQuery.press('Control+Space')
+    await at('.svc-suggest','status').waitFor()
+    await pgQuery.press('Enter')
+    assert.equal(await pgQuery.inputValue(),'SELECT a.status FROM accounts a')
+    await pgQuery.fill('UPDATE accounts SET id = 9')
+    await pgQuery.press('Control+Enter')
+    await at('.svc-note','read-only').waitFor()
+    await click('.svc-db-item','accounts')
+    await at('.svc-grid','9223372036854775807').waitFor()
+    assert.equal(await button('access_token').count(),0)
+    assert.equal(await label('Filter column').locator('option').count(),2)
+    assert.equal(await button('Edit SQL').count(),0)
+    await label('Filter value').fill("an'_example%")
+    await button('Filter').click()
+    await at('.svc-grid',"an'_example%").waitFor()
+    await button('Explain page').click()
+    await at('.svc-plan-step','Seq Scan').waitFor()
+    await show('postgres')
+    await click('.svc-list button','Event')
+    await button('Compare live schema').click()
+    await label('Compare mapping with').waitFor()
+    assert.equal(await label('Compare mapping with').inputValue(),'0')
+    await button('Inspect table').click()
+    await button('accounts.id').click()
+    await at('.svc-object','accounts').waitFor()
+    await click('.svc-db-item','requests')
+    await d.locator('td.svc-key').first().click()
+    await button('View related accounts').click()
+    await button('Back to requests').waitFor()
+    const parent=(await calls()).filter(x=>x.action==='pgPage').at(-1)
+    assert.equal(parent.table,'accounts')
+    assert.equal(parent.exact,true)
+    assert.equal(parent.value,'9223372036854775807')
+    await button('Back to requests').click()
+    await mode('SQL console')
+    await label('Count rows by field').selectOption('status')
+    assert.equal(await label('Count rows by field').locator('option').count(),3)
+    const report='SELECT "status", COUNT(*) AS total\nFROM "requests"\nGROUP BY "status"\nORDER BY total DESC\nLIMIT 100;'
+    assert.equal(await pgQuery.inputValue(),report)
+    await pgQuery.press('Control+Enter')
+    await at('.svc-grid','503').waitFor()
+    await button('Explain').click()
+    await at('.svc-output.svc-compared','Seq Scan').waitFor()
+    await at('.svc-grid td','503').click()
+    await button('Event.status').waitFor()
+    await button('SQL · V1__setup.sql').waitFor()
+    await show('pg-console')
+    await button('Refresh schema').click()
+    await at('.svc-center','Choose a local table').waitFor()
+    await mode('SQL console')
+    assert.equal(await pgQuery.inputValue(),report)
+    assert.equal(await label('Query history').locator('option').count(),2)
+    assert.equal(await d.locator('.svc-grid').count(),0)
+    const pg=(await calls()).filter(x=>x.action.startsWith('pg'))
+    assert.deepEqual(Object.keys(pg[0]).sort(),['action','root','session'])
+    assert(pg.slice(1).every(data=>data.id==='pg-fixture'&&!data.host&&!data.password))
+    assert(pg.filter(data=>data.sql).every(data=>['pgSQL','pgSQLPlan'].includes(data.action)))
+    assert.equal(pg.find(data=>data.action==='pgSQLPlan').sql,report)
+    assert.equal(pg.find(data=>data.action==='pgExplain').value,"an'_example%")
+    await button('Disconnect PostgreSQL').click()
+    await button('Choose database').waitFor()
     await tab('Endpoints')
     await item('fetch')
     await button('Open source').click()
@@ -401,17 +919,100 @@ async function desktopFixture({stress=0}={}) {
     await call('services')
     await at('.svc-item','renamed').waitFor()
     assert.doesNotMatch(await text(),/\.fetch\(/)
+    assert.match(await d.locator('.svc-item.selected').innerText(),/renamed/)
+    await label('Launch profile').selectOption('dev')
     for(const action of ['Run','Debug']) {
+      assert.equal(await label('Launch profile').inputValue(),'dev')
       await button(action).click()
       await at('code,pre',':catalog:bootRun').waitFor()
       assert.equal((await text()).includes('--debug-jvm'),action==='Debug')
+      assert.match(await text(),/SPRING_PROFILES_ACTIVE=.*dev/)
       await p.keyboard.press('Escape')
       await call('services')
     }
   } finally {await p.close()}
 }
 
+// Optional native integration. Compile the exact IDE starter in a disposable
+// folder. Keep the browser offline. Only the fixture talks to the test port.
+async function relayBoot(fixture) {
+  const source=readFileSync(new URL('../examples/IDE/host/services.js',import.meta.url),'utf8')
+  const sample=source.slice(source.indexOf('  const starter=()=>('),source.indexOf('  async function openLab'))
+  const files={},root=join(dir,'relay-lab')
+  for(const [,path,content] of sample.matchAll(/^    "([\w.-][\w./-]*)":\x60([^\x60]*)\x60,?$/gm)) {
+    assert(!path.includes('..'))
+    const pathInLab=join(root,path)
+    mkdirSync(dirname(pathInLab),{recursive:true})
+    files[path]=content.replaceAll('\\$','$')
+    writeFileSync(pathInLab,files[path])
+  }
+  assert.equal(Object.keys(files).length,10)
+  execFileSync('gradle',['--offline','--no-daemon','--console=plain','--max-workers','2','bootJar'],{cwd:root,timeout:120_000})
+  const app=spawn('java',['-jar','build/libs/relay-lab.jar','--server.port=0','--server.address=127.0.0.1'],
+    {cwd:root,env:{...process.env,SPRING_PROFILES_ACTIVE:'dev'},stdio:['ignore','pipe','inherit']})
+  const exited=new Promise(resolve=>app.once('close',resolve))
+  let p
+  try {
+    const port=await new Promise((resolve,reject)=>{
+      let stdout='',port
+      const timer=setTimeout(()=>reject(Error('Timed out starting Spring Boot')),40_000)
+      app.once('error',reject)
+      app.stdout.on('data',chunk=>{
+        stdout=(stdout+chunk).slice(-32768)
+        port=port||Number(/Tomcat started on port (\d+)/.exec(stdout)?.[1])
+        if(port&&stdout.includes('Started Main')){clearTimeout(timer);resolve(port)}
+      })
+      exited.then(()=>{clearTimeout(timer);reject(Error('Relay Lab exited before startup'))})
+    })
+    files['http-client.env.json']=JSON.stringify({live:{base:'http://127.0.0.1:'+port}})
+    const h=await harness()
+    p=h.p
+    let calls=0
+    await p.exposeFunction('nativeSuite',requests=>{
+      assert.equal(++calls,1)
+      assert(requests.every(r=>r.port===port))
+      const reply=JSON.parse(execFileSync(resolve(fixture),[],{
+        input:JSON.stringify({requests}),timeout:35_000,env:{...process.env,IMPULSE_RELAY_PORT:String(port)}
+      }))
+      assert.deepEqual(reply.results.map(r=>r.status),[200,200,200])
+      assert.equal(JSON.parse(reply.results[0].body).length,2,'The dev profile was loaded')
+      return reply
+    })
+    await p.addInitScript(({files,root})=>{
+      const read=path=>({path,text:files[path],version:'1:'+files[path].length})
+      window.cradleIDE={platform:'mac',capabilities:['services'],async request(op,args={}){
+        if(op==='workspace')return {root,name:'Relay Lab',path:'Relay.http',files:Object.entries(files).map(([path,text])=>({path,size:text.length}))}
+        if(op==='read')return read(args.path)
+        if(op==='readBatch')return {files:args.paths.map(read)}
+        if(op==='services'&&args.action==='suite')return window.nativeSuite(args.requests)
+        if(op==='services'&&!['close','cancel'].includes(args.action))throw Error('Unexpected service action')
+        if(/^(?:save|rename|delete|write|jvmStart)/i.test(op))throw Error('Unexpected write or launch')
+        return true
+      }}
+    },{files,root})
+    await h.start()
+    await h.call('httpClient')
+    await h.item('Slow relays')
+    await h.label('HTTP environment').selectOption('live')
+    assert.equal(await h.label('Local port').inputValue(),String(port))
+    await h.button('Review collection').click()
+    await h.label('Include Simulate a delay').check()
+    await h.button('Run collection').click()
+    await h.at('.svc-detail','9 of 9 checks passed').waitFor({timeout:35_000})
+    assert.equal(calls,1)
+    await h.show('live')
+    console.log('Relay Lab • live Spring Boot dev profile, native loopback HTTP and 9 collection checks passed.')
+  }finally {
+    app.kill('SIGTERM')
+    const timer=setTimeout(()=>app.kill('SIGKILL'),7500)
+    await exited
+    clearTimeout(timer)
+    await p?.close()
+  }
+}
+
 try {
+  if(process.env.IMPULSE_RELAY_FIXTURE)await relayBoot(process.env.IMPULSE_RELAY_FIXTURE)
   if(process.env.IMPULSE_SERVICE_STRESS)await desktopFixture({stress:10000})
   await desktopFixture()
   await browserLab()

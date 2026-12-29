@@ -67,7 +67,7 @@ final class JVMProfile: @unchecked Sendable {
     // preset also snapshots properties, environment variables and other processes.
     fileprivate static let settings = """
     <?xml version="1.0" encoding="UTF-8"?>
-    <configuration version="2.0" label="Impulse" description="CPU and memory samples" provider="Impulse">
+    <configuration version="2.0" label="Impulse" description="CPU, memory, thread waits and slow I/O" provider="Impulse">
       <event name="jdk.ExecutionSample">
         <setting name="enabled">true</setting>
         <setting name="period">5 ms</setting>
@@ -97,6 +97,26 @@ final class JVMProfile: @unchecked Sendable {
         <setting name="threshold">1 ms</setting>
       </event>
       <event name="jdk.ThreadSleep">
+        <setting name="enabled">true</setting>
+        <setting name="stackTrace">true</setting>
+        <setting name="threshold">1 ms</setting>
+      </event>
+      <event name="jdk.FileRead">
+        <setting name="enabled">true</setting>
+        <setting name="stackTrace">true</setting>
+        <setting name="threshold">1 ms</setting>
+      </event>
+      <event name="jdk.FileWrite">
+        <setting name="enabled">true</setting>
+        <setting name="stackTrace">true</setting>
+        <setting name="threshold">1 ms</setting>
+      </event>
+      <event name="jdk.SocketRead">
+        <setting name="enabled">true</setting>
+        <setting name="stackTrace">true</setting>
+        <setting name="threshold">1 ms</setting>
+      </event>
+      <event name="jdk.SocketWrite">
         <setting name="enabled">true</setting>
         <setting name="stackTrace">true</setting>
         <setting name="threshold">1 ms</setting>
@@ -255,12 +275,18 @@ final class ExternalProfile: @unchecked Sendable {
 
     private func run(_ name: String, _ args: [String], folder: URL, timeout: Int, limit: Int = 128 * 1024,
                      interruptible: Bool = true) throws -> (Int32, Data) {
+        try execute(tool(name), name: name, args: args, folder: folder, timeout: timeout, limit: limit,
+                    environment: tools.environment, interruptible: interruptible)
+    }
+
+    private func execute(_ executable: URL, name: String, args: [String], folder: URL, timeout: Int,
+                         limit: Int, environment: [String: String], interruptible: Bool = true) throws -> (Int32, Data) {
         if interruptible { try check() }
         let process = Process()
-        process.executableURL = try tool(name)
+        process.executableURL = executable
         process.arguments = args
         process.currentDirectoryURL = folder
-        process.environment = tools.environment
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         let pipe = Pipe()
@@ -268,7 +294,7 @@ final class ExternalProfile: @unchecked Sendable {
         let reader = pipe.fileHandleForReading
         defer { try? reader.close() }
         do { try process.run() }
-        catch { throw IDEError("The \(name) tool couldn’t start. Check JVM toolchains.") }
+        catch { throw IDEError("The \(name) tool couldn’t start. Check the installation and toolchain.") }
         let started = DispatchTime.now()
         let deadline = started + .seconds(timeout)
         let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -285,7 +311,7 @@ final class ExternalProfile: @unchecked Sendable {
         var data = Data()
         do {
             while let block = try reader.read(upToCount: 65536), !block.isEmpty {
-                if data.count + block.count > limit { throw IDEError("The JVM tool output is too large to display safely.") }
+                if data.count + block.count > limit { throw IDEError("The \(name) tool output is too large to display safely.") }
                 data.append(block)
             }
         } catch {
@@ -377,34 +403,67 @@ final class ExternalProfile: @unchecked Sendable {
         }
     }
 
-    func openRecording(_ file: URL) throws -> Payload {
+    private func privateCopy(_ file: URL, ext: String, megabytes: Int,
+                             analyze: (URL, URL) throws -> Payload) throws -> Payload {
         try check()
-        let sizeLimit = 96 * 1024 * 1024
-        guard file.isFileURL, file.pathExtension.lowercased() == "jfr" else { throw IDEError("Choose a .jfr file.") }
+        let sizeLimit = megabytes * 1024 * 1024
+        guard file.isFileURL, file.pathExtension.lowercased() == ext else { throw IDEError("Choose a .\(ext) file.") }
         let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
-        guard fd >= 0 else { throw IDEError("The chosen JFR file isn’t readable. Select a local file.") }
+        guard fd >= 0 else { throw IDEError("The chosen file isn’t readable. Select a local file.") }
         let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? source.close() }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_size <= sizeLimit else {
-            throw IDEError("Choose a local Flight Recorder file up to 96 MiB.")
+            throw IDEError("Choose a local .\(ext) file up to \(megabytes) MiB.")
         }
         return try scratch { folder in
-            let recording = folder.appendingPathComponent("import.jfr")
+            let recording = folder.appendingPathComponent("import." + ext)
             let output = Darwin.open(recording.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-            guard output >= 0 else { throw IDEError("Couldn’t prepare a private copy of this recording.") }
+            guard output >= 0 else { throw IDEError("Couldn’t prepare a private copy of this file.") }
             let writer = FileHandle(fileDescriptor: output, closeOnDealloc: true)
             defer { try? writer.close() }
             var copied: Int64 = 0
             while let data = try source.read(upToCount: 128 * 1024), !data.isEmpty {
                 try check()
                 copied += Int64(data.count)
-                guard copied <= info.st_size else { throw IDEError("Wait for the recording to finish, then try again.") }
+                guard copied <= info.st_size else { throw IDEError("Wait for the file to finish writing, then try again.") }
                 try writer.write(contentsOf: data)
             }
-            guard copied == info.st_size else { throw IDEError("The JFR file changed during import.") }
+            var after = stat()
+            guard copied == info.st_size, fstat(fd, &after) == 0, after.st_size == info.st_size,
+                  after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+                  after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else {
+                throw IDEError("The file changed during import. Wait for it to finish writing.")
+            }
             try writer.close()
-            return try analyze(recording, folder: folder, entry: "Imported JFR", seconds: 0)
+            return try analyze(recording, folder)
+        }
+    }
+
+    func openRecording(_ file: URL) throws -> Payload {
+        try privateCopy(file, ext: "jfr", megabytes: 96) { recording, folder in
+            try analyze(recording, folder: folder, entry: "Imported JFR", seconds: 0)
+        }
+    }
+
+    func openHeap(_ file: URL) throws -> Payload {
+        guard let heap = analyzer?.deletingLastPathComponent().appendingPathComponent("ImpulseHeap.java"),
+              fm.fileExists(atPath: heap.path) else { throw IDEError("This build is missing the heap dump reader.") }
+        return try privateCopy(file, ext: "hprof", megabytes: 256) { recording, folder in
+            let json = folder.appendingPathComponent("heap.json")
+            let args = ["-Xmx640m", "-cp", folder.path, heap.path, recording.path, json.path]
+            let (code, _) = try run("java", args, folder: folder, timeout: 60)
+            if code == 3 {
+                throw IDEError("This heap exceeds the analysis budget. Try a smaller dump with up to 1.5 million objects and 8 million references.")
+            }
+            var file = stat()
+            guard code == 0, lstat(json.path, &file) == 0, file.st_mode & S_IFMT == S_IFREG, file.st_nlink == 1,
+                  file.st_size <= 4 * 1024 * 1024, let data = try? Data(contentsOf: json),
+                  let report = try? JSONSerialization.jsonObject(with: data) as? Payload,
+                  report["format"] as? String == "impulse.hprof.1" else {
+                throw IDEError("Couldn’t read this heap dump. Use JDK 21 or newer and a complete, uncompressed HPROF 1.0.1 or 1.0.2 file.")
+            }
+            return report
         }
     }
 
@@ -489,6 +548,332 @@ final class ExternalProfile: @unchecked Sendable {
     }
 }
 
+/// The only caller-controlled data is an in-memory checked project snapshot,
+/// a scalar export name and typed values. There is no compiler, path, option
+/// or command parameter in the bridge protocol.
+struct NativeProfileRequest {
+    let entry: String
+    let files: [String: String]
+    let arguments: [NSNumber]
+
+    private static func identifier(_ part: String, project: Bool = false) -> Bool {
+        func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) }
+        guard !part.isEmpty, part.utf8.count <= (project ? 48 : 160),
+              let first = part.utf8.first, letter(first) || !project && first == 95 else { return false }
+        return part.utf8.allSatisfy { letter($0) || (48...57).contains($0) || $0 == 95 }
+    }
+
+    static func cName(_ name: String, exported: Bool) -> String? {
+        let parts = name.components(separatedBy: ".")
+        guard let last = parts.last, identifier(last) else { return nil }
+        let prefix = exported ? "cradle_" : "cr_private_"
+        if parts.count == 1 { return prefix + last }
+        guard parts.count == 2, identifier(parts[0], project: true) else { return nil }
+        return prefix + "q\(parts[0].utf8.count)_\(parts[0])_\(last)"
+    }
+
+    init(_ args: Payload) throws {
+        guard let name = args["entry"] as? String, name.utf8.count <= 209,
+              Self.cName(name, exported: true) != nil,
+              let sources = args["files"] as? [String: String], (1...64).contains(sources.count),
+              sources.count == 1 && sources[""] != nil || sources.keys.allSatisfy({ Self.identifier($0, project: true) }),
+              sources.values.reduce(0, { $0 + $1.utf8.count }) <= 1_048_576 else {
+            throw IDEError("Choose a scalar export from a checked workspace up to 1 MiB.")
+        }
+        guard let numbers = args["arguments"] as? [NSNumber], numbers.count <= 64,
+              numbers.allSatisfy({ $0.doubleValue.isFinite }) else {
+            throw IDEError("Native profiling accepts up to 64 finite numbers or booleans.")
+        }
+        files = sources
+        entry = name
+        arguments = numbers
+    }
+
+    fileprivate func writeSources(_ folder: URL) throws -> String {
+        var manifest: [String: String] = [:]
+        for (index, file) in files.sorted(by: { $0.key < $1.key }).enumerated() {
+            let path = "unit\(index).cradle"
+            try Data(file.value.utf8).write(to: folder.appendingPathComponent(path))
+            manifest[file.key] = path
+        }
+        if let single = manifest[""] { return single }
+        try JSONSerialization.data(withJSONObject: ["projects": manifest])
+            .write(to: folder.appendingPathComponent("cradle.json"))
+        return "cradle.json"
+    }
+
+    fileprivate func writeAdapter(_ folder: URL, definitions: [Payload], source: String) throws {
+        let scalar = ["bool": "bool", "f64": "double"]
+        guard let def = definitions.first(where: { $0["name"] as? String == entry }),
+              let kind = def["kind"] as? String, ["pub", "tool"].contains(kind),
+              let params = def["inputs"] as? [[String]], params.count == arguments.count,
+              let type = def["type"] as? String, let result = scalar[type],
+              let effects = def["effects"] as? [String],
+              effects.allSatisfy({ $0 == "simulation" || $0.hasPrefix("host math ") }),
+              def["parallel"] as? Bool != true,
+              let symbol = Self.cName(entry, exported: true) else {
+            throw IDEError("Use an exported numeric or boolean function with matching inputs and no shared state or parallel effects.")
+        }
+        var types: [String] = []
+        for (index, param) in params.enumerated() {
+            guard param.count == 2, let c = scalar[param[1]],
+                  (CFGetTypeID(arguments[index]) == CFBooleanGetTypeID()) == (c == "bool") else {
+                throw IDEError("Native argument \(index + 1) must match its declared numeric or boolean type.")
+            }
+            types.append(c)
+        }
+        let signature = types.isEmpty ? "void" : types.enumerated().map { "\($0.element) a\($0.offset)" }.joined(separator: ", ")
+        let declaration = "\(result) \(symbol)(\(signature));"
+        guard source.split(separator: "\n").contains(Substring(declaration)) else {
+            throw IDEError("The compiler could not confirm this function’s native calling convention.")
+        }
+        // Interpolations are limited to compiler-verified ASCII identifiers,
+        // fixed C types and indices generated above. Inputs stay in a separate
+        // binary file, never on the command line or in the recording.
+        let values = types.indices.map { "p[\($0)]" }.joined(separator: ", ")
+        let adapter = """
+        enum { arity = \(types.count) };
+        extern \(declaration)
+        static inline double invoke(const double* p) { return \(symbol)(\(values)); }
+        """
+        try Data(adapter.utf8).write(to: folder.appendingPathComponent("profile-entry.h"))
+        let bytes = arguments.map(\.doubleValue).withUnsafeBytes { Data($0) }
+        try bytes.write(to: folder.appendingPathComponent("inputs.bin"))
+    }
+}
+
+/// Match only compiler-issued symbols. A missing or optimized-away line
+/// becomes a declaration-level sample. Unknown PCs remain in the denominator.
+private struct NativeProfileMap {
+    private var names: [String: String] = [:]
+    private var lines: [Int: (String, Int)] = [:]
+
+    init(definitions: [Payload], source: String) {
+        for def in definitions {
+            guard let name = def["name"] as? String, let kind = def["kind"] as? String,
+                  let symbol = NativeProfileRequest.cName(name, exported: kind == "tool" || kind == "pub") else { continue }
+            names[symbol] = name
+        }
+        var owner: String?
+        for (offset, line) in source.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            if line == "}" { owner = nil; continue }
+            if !line.hasPrefix(" "), line.hasSuffix(") {"), let left = line.firstIndex(of: "("),
+               let last = line[..<left].split(separator: " ").last {
+                owner = names[String(last)]
+                continue
+            }
+            guard let owner, line.hasPrefix(" ") else { continue }
+            let words = line.split(separator: " ", maxSplits: 3)
+            guard words.count == 4, words[0] == "double" || words[0] == "bool", words[1].first == "r",
+                  let slot = Int(words[1].dropFirst()), slot >= 0, words[2] == "=" else { continue }
+            lines[offset + 1] = (owner, slot)
+        }
+    }
+
+    private struct Site: Hashable {
+        var path: [String] = []
+        var slots: [Int] = []
+    }
+
+    func aggregate(stacks: [[UInt64]], addresses: [UInt64], symbols: String) -> Payload {
+        var locations: [UInt64: Site] = [:]
+        var harness = Set<UInt64>()
+        let groups = symbols.components(separatedBy: "|\n")
+        // atos -i prints innermost frames first. Only accept complete,
+        // delimiter-separated groups to avoid shifting attribution on error.
+        if groups.count == addresses.count + 1, groups.last == "" {
+            for (index, address) in addresses.enumerated() {
+                var site = Site()
+                for line in groups[index].split(separator: "\n").reversed() {
+                    guard let first = line.split(separator: " ", maxSplits: 1).first else { continue }
+                    if ["main", "run", "measure", "sample", "invoke", "now", "cpu"].contains(String(first)) {
+                        harness.insert(address)
+                    }
+                    guard let name = names[String(first)] else { continue }
+                    var slot = -1
+                    if let start = line.range(of: "(methods.c:"), line.last == ")",
+                       let number = Int(line[start.upperBound...].dropLast()), let source = lines[number],
+                       source.0 == name { slot = source.1 }
+                    site.path.append(name)
+                    site.slots.append(slot)
+                }
+                if !site.path.isEmpty { locations[address] = site }
+            }
+        }
+        var counts: [Site: Int] = [:]
+        var runner = 0, unknown = 0, system = 0
+        var stacked = 0, inlined = 0, partial = 0, frameBudget = 10_000
+        // Each physical stack starts with the interrupted instruction. Never
+        // connect callers across an unresolved gap. Retain the leaf even
+        // when a bounded path must omit its callers.
+        let groupsByStack = Dictionary(grouping: stacks, by: { $0 }).mapValues(\.count)
+        let ordered = groupsByStack.sorted {
+            $0.value == $1.value ? $0.key.lexicographicallyPrecedes($1.key) : $0.value > $1.value
+        }
+        for (stack, frequency) in ordered {
+            guard let leaf = stack.first, leaf != 0 else { system += frequency; continue }
+            guard let first = locations[leaf] else {
+                if harness.contains(leaf) { runner += frequency } else { unknown += frequency }
+                continue
+            }
+            var chain = [first]
+            var complete = false
+            for address in stack.dropFirst() {
+                guard let caller = locations[address] else {
+                    complete = harness.contains(address)
+                    break
+                }
+                chain.append(caller)
+            }
+            var site = Site()
+            for frame in chain.reversed() {
+                site.path.append(contentsOf: frame.path)
+                site.slots.append(contentsOf: frame.slots)
+            }
+            if site.path.count > 128 || site.path.count > frameBudget && counts[site] == nil {
+                site.path = Array(site.path.suffix(1))
+                site.slots = Array(site.slots.suffix(1))
+                complete = false
+            } else {
+                if chain.count > 1 { stacked += frequency }
+                if chain.contains(where: { $0.path.count > 1 }) { inlined += frequency }
+                if counts[site] == nil { frameBudget -= site.path.count }
+            }
+            counts[site, default: 0] += frequency
+            if !complete { partial += frequency }
+        }
+        let work: [Payload] = counts.sorted {
+            if $0.value != $1.value { return $0.value > $1.value }
+            if $0.key.path != $1.key.path { return $0.key.path.lexicographicallyPrecedes($1.key.path) }
+            return $0.key.slots.lexicographicallyPrecedes($1.key.slots)
+        }.map { ["path": $0.key.path, "slots": $0.key.slots, "count": $0.value] }
+        return ["samples": stacks.count, "systemSamples": system, "runnerSamples": runner,
+                "unknownSamples": unknown, "stackSamples": stacked, "inlineSamples": inlined,
+                "partialStacks": partial, "work": work]
+    }
+}
+
+extension ExternalProfile {
+    func recordNative(_ request: NativeProfileRequest, compiler: URL) throws -> Payload {
+        try check()
+        let clang = URL(fileURLWithPath: "/usr/bin/clang")
+        let atos = URL(fileURLWithPath: "/usr/bin/atos")
+        guard let harness = analyzer?.deletingLastPathComponent().appendingPathComponent("ImpulseNative.c"),
+              let info = try? harness.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true, fm.isExecutableFile(atPath: compiler.path) else {
+            throw IDEError("This build needs the bundled Cradle compiler and native profiler.")
+        }
+        return try scratch { folder in
+            let sourceFile = try request.writeSources(folder)
+            try fm.copyItem(at: harness, to: folder.appendingPathComponent("ImpulseNative.c"))
+            let environment = ["HOME": folder.path, "TMPDIR": folder.path + "/", "PATH": "/usr/bin:/bin", "LC_ALL": "C"]
+            func url(_ name: String) -> URL { folder.appendingPathComponent(name) }
+            @discardableResult func invoke(_ tool: URL, _ stage: String, _ args: [String],
+                                           timeout: Int = 30, limit: Int = 128 * 1024) throws -> Data {
+                let (code, output) = try execute(tool, name: stage, args: args, folder: folder,
+                                                 timeout: timeout, limit: limit, environment: environment)
+                guard code == 0 else {
+                    if tool == url("benchmark") && code == 3 {
+                        throw IDEError("The native function returned a non-finite value. Check its inputs before profiling.")
+                    }
+                    if tool == url("trial") && code == 4 {
+                        throw IDEError("The native and diagnostic results differ. No samples were attributed.")
+                    }
+                    if tool == compiler && stage == "Cradle check" {
+                        throw IDEError("The bundled compiler could not check this snapshot. Fix any errors and try again.")
+                    }
+                    if stage == "Cradle C export" {
+                        throw IDEError("This workspace cannot emit a native scalar library. Try the compiler worker for structured data.")
+                    }
+                    throw IDEError("\(stage) failed. Check the Apple Command Line Tools and the current Cradle program.")
+                }
+                return output
+            }
+            func json(_ data: Data) throws -> Payload {
+                guard let object = (try? JSONSerialization.jsonObject(with: data)) as? Payload else {
+                    throw IDEError("The native profiler returned an incomplete result.")
+                }
+                return object
+            }
+            let map = try json(invoke(compiler, "Cradle check", ["map", sourceFile, "--json"], limit: 16 * 1024 * 1024))
+            guard let definitions = map["definitions"] as? [Payload], let revision = map["revision"] as? String else {
+                throw IDEError("This compiler cannot provide a checked source map.")
+            }
+            let common = ["build", sourceFile, "--lanes", "1", "--json"]
+            let generated = try json(invoke(compiler, "Cradle C export", common + ["--emit", "c", "-o", "methods.c"]))
+            guard generated["revision"] as? String == revision,
+                  let size = try url("methods.c").resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= 32 * 1024 * 1024 else {
+                throw IDEError("The native source is too large or differs from the checked snapshot.")
+            }
+            let source = try String(contentsOf: url("methods.c"), encoding: .utf8)
+            try request.writeAdapter(folder, definitions: definitions, source: source)
+            let flags = ["-std=c11", "-O3", "-ffp-contract=off"]
+            try invoke(clang, "Clang profiling harness", flags + ["-c", "ImpulseNative.c", "-o", "meter.o"])
+            let begin = DispatchTime.now().uptimeNanoseconds
+            let release = try json(invoke(compiler, "Cradle object build",
+                                          common + ["--emit", "object", "--cc", clang.path, "-o", "release.o"]))
+            guard release["revision"] as? String == revision else {
+                throw IDEError("The native binary does not match the checked snapshot.")
+            }
+            try invoke(clang, "Clang release link", ["meter.o", "release.o", "-o", "benchmark"])
+            let compileMs = Double(DispatchTime.now().uptimeNanoseconds - begin) / 1e6
+            let result = try json(invoke(url("benchmark"), "Native measurement", [], timeout: 15))
+            guard let iterations = result["iterations"] as? Int, (1...8_388_608).contains(iterations),
+                  let rss = result["peakRSS"] as? Int, rss >= 0,
+                  let bytes = try url("benchmark").resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  let batches = result["batches"] as? [[UInt64]], (1...160).contains(batches.count),
+                  batches.allSatisfy({ $0.count == 2 && $0[0] > 0 }) else {
+                throw IDEError("The native run did not produce a complete timing series.")
+            }
+            // Rerun only for sampling. This keeps debug info and signal
+            // overhead out of the measured release executable entirely.
+            let diagnostic = flags + ["-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer", "-g"]
+            try invoke(clang, "Clang diagnostic harness", diagnostic + ["-DIMPULSE_RECORD", "-c", "ImpulseNative.c", "-o", "trace.o"])
+            try invoke(clang, "Clang symbols", diagnostic + ["-fno-math-errno", "-fno-trapping-math", "-fPIC",
+                                                             "-c", "methods.c", "-o", "methods.o"])
+            try invoke(clang, "Clang diagnostic link", ["trace.o", "methods.o", "-o", "trial"])
+            let sampled = try json(invoke(url("trial"), "Native sampling", ["sample"], timeout: 15, limit: 2 * 1024 * 1024))
+            guard let stacks = sampled["stacks"] as? [[UInt64]], stacks.count <= 2048,
+                  stacks.allSatisfy({ (1...32).contains($0.count) }) else {
+                throw IDEError("The native profiler returned an invalid sample series.")
+            }
+            var symbols = ""
+            // Resolve every interrupted instruction first, then its callers.
+            var unique = Set(stacks.compactMap(\.first)).subtracting([0])
+            for stack in stacks where unique.count < 8192 {
+                for address in stack where address != 0 && unique.count < 8192 { unique.insert(address) }
+            }
+            let addresses = unique.sorted()
+            if !addresses.isEmpty {
+                let file = addresses.map { "0x" + String($0, radix: 16) + "\n" }.joined()
+                try Data(file.utf8).write(to: url("offsets"))
+                let output = try invoke(atos, "Apple symbol lookup",
+                                        ["-o", "trial", "-i", "-d", "|", "--offset", "-f", "offsets"], limit: 8 * 1024 * 1024)
+                symbols = String(decoding: output, as: UTF8.self)
+            }
+            try check()
+            var report = NativeProfileMap(definitions: definitions, source: source)
+                .aggregate(stacks: stacks, addresses: addresses, symbols: symbols)
+            let denominator = Double(iterations) * 1e6
+            report["format"] = "impulse.cradle.1"
+            report["route"] = "native"
+            report["entry"] = request.entry
+            report["revision"] = revision
+            report["series"] = batches.map { Double($0[0]) / denominator }
+            report["cpuSeries"] = batches.map { Double($0[1]) / denominator }
+            report["compileMs"] = compileMs
+            report["iterations"] = iterations
+            report["peakRSS"] = rss
+            report["moduleBytes"] = bytes
+            guard try JSONSerialization.data(withJSONObject: report).count <= 2 * 1024 * 1024 else {
+                throw IDEError("This recording has too many distinct native sites. Profile a smaller export.")
+            }
+            return report
+        }
+    }
+}
+
 /// External profiling is independent of a project's Run configuration.
 /// Consent, PID selection and the file picker live outside the web document.
 @MainActor final class ImpulseProfiler: NSObject {
@@ -524,15 +909,17 @@ final class ExternalProfile: @unchecked Sendable {
         }
     }
 
-    private func openRecording(_ job: ExternalProfile, window: NSWindow, reply: @escaping Reply) {
+    private func openRecording(_ job: ExternalProfile, heap: Bool, window: NSWindow, reply: @escaping Reply) {
         let panel = NSOpenPanel()
-        panel.title = "Open a Java Flight Recording"
-        panel.message = "Choose a local .jfr file up to 96 MiB and one hour. Impulse reads a private copy using your JDK."
-        panel.prompt = "Read recording"
+        panel.title = heap ? "Analyze a Java heap dump" : "Open a Java Flight Recording"
+        panel.message = heap
+            ? "Choose a local, uncompressed .hprof file up to 256 MiB. Heap dumps may contain secrets. Impulse analyzes a private copy with your JDK and keeps only class names, graph links and measurements in its report."
+            : "Choose a local .jfr file up to 96 MiB and one hour. Impulse reads a private copy using your JDK."
+        panel.prompt = heap ? "Analyze heap" : "Read recording"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
-        if let type = UTType(filenameExtension: "jfr") { panel.allowedContentTypes = [type] }
+        if let type = UTType(filenameExtension: heap ? "hprof" : "jfr") { panel.allowedContentTypes = [type] }
         sheet = panel
         panel.beginSheetModal(for: window) { response in
             guard self.operation === job else { reply(NSNull(), nil); return }
@@ -542,7 +929,7 @@ final class ExternalProfile: @unchecked Sendable {
                 reply(NSNull(), nil)
                 return
             }
-            self.run(job, reply) { try job.openRecording(file) }
+            self.run(job, reply) { try heap ? job.openHeap(file) : job.openRecording(file) }
         }
     }
 
@@ -563,7 +950,7 @@ final class ExternalProfile: @unchecked Sendable {
         alert.messageText = heap ? "Inspect a running JVM’s heap?" : "Record a running JVM for \(seconds) seconds?"
         alert.informativeText = heap
             ? "Counting all objects can pause the selected application. The report includes unreachable objects, class names, counts and shallow bytes. Object contents stay in the JVM."
-            : "Flight Recorder adds overhead to the selected application. Impulse reads execution, allocation, thread and memory events, then deletes its temporary file. The application keeps running."
+            : "Recording adds overhead. File and socket events may include paths and addresses in raw JFR data, including concurrent recordings. Impulse excludes those fields from its report and deletes its temporary file. The application keeps running."
         let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 28), pullsDown: false)
         menu.addItem(withTitle: "Choose a local Java process…")
         for target in candidates { menu.addItem(withTitle: "\(target.pid)    \(target.name)") }
@@ -594,10 +981,35 @@ final class ExternalProfile: @unchecked Sendable {
         }
     }
 
+    private func native(_ job: ExternalProfile, request: NativeProfileRequest, window: NSWindow, reply: @escaping Reply) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Build and profile \(request.entry) locally?"
+        let count = request.files.count
+        alert.informativeText = "The bundled Cradle compiler and Apple Clang will build a temporary copy of \(count) source file\(count == 1 ? "" : "s"), including unsaved edits. Two executables run with your account’s permissions. Run only trusted code."
+        alert.addButton(withTitle: "Build and profile")
+        alert.addButton(withTitle: "Cancel")
+        sheet = alert.window
+        alert.beginSheetModal(for: window) { response in
+            guard self.operation === job else { reply(NSNull(), nil); return }
+            self.sheet = nil
+            guard response == .alertFirstButtonReturn else {
+                self.operation = nil
+                reply(NSNull(), nil)
+                return
+            }
+            let compiler = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cradle")
+            self.run(job, reply) { try job.recordNative(request, compiler: compiler) }
+        }
+    }
+
     func handle(_ args: Payload, window: NSWindow?, testing: Bool, reply: @escaping Reply) {
-        guard let action = args["action"] as? String, ["open", "attach", "histogram", "cancel"].contains(action),
+        let action = args["action"] as? String ?? ""
+        let keys: Set<String> = action == "native" ? ["action", "session", "entry", "files", "arguments"]
+            : action == "attach" ? ["action", "session", "seconds"] : ["action", "session"]
+        guard ["open", "heap", "attach", "histogram", "native", "cancel"].contains(action),
               let session = args["session"] as? String, !session.isEmpty, session.utf8.count <= 128,
-              Set(args.keys).isSubset(of: action == "attach" ? ["action", "session", "seconds"] : ["action", "session"]) else {
+              Set(args.keys).isSubset(of: keys) else {
             reply(nil, "Use the Profiler's local process or recording picker."); return
         }
         if action == "cancel" {
@@ -615,8 +1027,13 @@ final class ExternalProfile: @unchecked Sendable {
         }
         let job = ExternalProfile(session: session)
         operation = job
-        if action == "open" {
-            openRecording(job, window: window, reply: reply)
+        if action == "native" {
+            do { native(job, request: try NativeProfileRequest(args), window: window, reply: reply) }
+            catch { complete(job, reply, .failure(error)) }
+            return
+        }
+        if action == "open" || action == "heap" {
+            openRecording(job, heap: action == "heap", window: window, reply: reply)
             return
         }
         worker.async {

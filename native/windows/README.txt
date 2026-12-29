@@ -21,9 +21,22 @@ The Windows command-line compiler is beside the app. In PowerShell, run
 From the extracted folder, open a project from PowerShell with
 .\Impulse.exe .\Welcome or open .\Impulse.exe .\Welcome\Hello.cradle.
 
-This build includes Java, Kotlin and Gradle editing and command previews.
-Native JVM execution, terminal sessions, Git and Relay integration are
-available in the Mac edition. Use your terminal for these tools on Windows.
+For Java and Kotlin, set JAVA_HOME to a JDK 21 installation. For Kotlin
+set KOTLIN_HOME to the compiler distribution with bin and lib folders.
+Set GRADLE_HOME or MAVEN_HOME for your build tool or use an existing
+project wrapper JAR. Reopen Impulse after changing environment variables.
+From a Java or Kotlin file, choose Sync project, then Run, Test or Debug.
+The native host asks for permission before it runs code. Build scripts,
+plugins, project wrappers and tests can execute arbitrary project code.
+Only grant access for projects you trust. Changing folders drops the grant.
+
+For JVM profiling, use a full JDK with jcmd, jfr and java. Choose the
+Profiler to record a run, select a local JVM you own or open a saved
+.jfr or .hprof file. Check the process details before attaching. Heap
+collection may briefly pause the application and include private data.
+Stopping an attachment leaves the target process running.
+
+For Git, Relay and terminal sessions on Windows, use your terminal.
 
 Before changing the sample, run .\SmokeTest.ps1 from PowerShell if the local
 script policy allows it. This checks the extracted files, runs the Cradle

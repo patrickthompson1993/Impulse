@@ -23,25 +23,32 @@
     node.dispatchEvent(new Event('input',{bubbles:true}))
     node.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
   }
+  const {count,padding}=window.searchFixture
+  const lastId=count-1
   try{
     await until(()=>window.fixtureWorkbench?.ready,'editor')
     await window.fixtureWorkbench.dispatch('search')
     await until(()=>find('.searchProject input[aria-label="Find in files"]'),'query field')
     const start=performance.now()
     set(find('.searchProject input[aria-label="Find in files"]'),'Push')
-    await until(()=>find('.searchProject>small').textContent==='10000 results in 10000 files'&&
-      document.querySelectorAll('.hitFile .hit').length===100,'all 10,000 matches')
+    await until(()=>find('.searchProject>small').textContent===count+' results in '+count+' files'&&
+      document.querySelectorAll('.hitFile .hit').length===100,'all '+count+' matches')
     const cold=Math.round(performance.now()-start)
     const page=performance.now()
-    set(find('.searchProject input[aria-label="Search results page"]'),'100')
-    const end=()=>find('.hitFile .hit[title="Relay9999.txt:2"]')
+    set(find('.searchProject input[aria-label="Search results page"]'),String(count/100))
+    const end=()=>find('.hitFile .hit[title="Relay'+lastId+'.txt:2"]')
     await until(end,'last page')
     const last=Math.round(performance.now()-page)
     end().click()
-    await until(()=>find('.pane.focused .ink').value.endsWith('Push 9999\n'),'last file')
+    await until(()=>find('.pane.focused .ink').value.endsWith('Push '+lastId+'\n'),'last file')
     const ink=find('.pane.focused .ink')
     await until(()=>ink.value.slice(ink.selectionStart,ink.selectionEnd)==='Push','selection')
-    document.title='SEARCH PASS · 10,000 × 1,812 bytes · first search '+cold+' ms · last page '+last+' ms'
+    const lookup=performance.now()
+    set(find('.searchProject input[aria-label="Find in files"]'),'Push '+lastId)
+    await until(()=>find('.searchProject>small').textContent==='1 results in 1 files'&&end(),'indexed lookup')
+    const warm=Math.round(performance.now()-lookup),skipped=parseInt(find('.searchProject>small').title)
+    if(!(skipped>count*0.98))throw Error('Indexer skipped only '+skipped)
+    document.title='SEARCH PASS · '+count+' × '+padding+' padding bytes · first search '+cold+' ms · last page '+last+' ms · indexed lookup '+warm+' ms · excluded '+skipped
   }catch(error){
     document.title='SEARCH FAIL '+error.message+' '+(find('#notice')?.textContent||'')
   }finally{

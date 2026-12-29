@@ -1,9 +1,17 @@
 
-let helpID=0,helpTimer,completion=null,assistView=null
+let helpID=0,helpTimer,completion=null,assistView=null,assistJobs=null
+function languageHelp(doc,op,args){
+  if(serviceSource(doc.path)||!hasLanguage(doc.path)||typeof plugins==='undefined'||!plugins.assist)return null
+  const jobs=assistJobs||new AbortController()
+  const work=plugins.assist(doc,op,args,jobs.signal)
+  if(!work)return null
+  assistJobs=jobs
+  return work.finally(()=>{if(jobs===assistJobs)assistJobs=null})
+}
 const showType=t=>t==='f64'?'number':t||'unknown'
 function hideTip(){$('#tip').hidden=true}
 function clearAssist(){
-  clearTimeout(helpTimer);helpID++
+  clearTimeout(helpTimer);helpID++;assistJobs?.abort();assistJobs=null
   completion=null;assistView=null;$('#suggest').hidden=true;hideTip()
 }
 function anchorAssist({ink}){
@@ -16,7 +24,7 @@ function scrollAssist({ink}){
   clearAssist()
 }
 function wantsCompletion(pane,inserted,at){
-  if(pane.fields.length||pane.composing||!S.prefs.complete||!hasLanguage(pane.doc.path)||!/[\w.,(]$/.test(inserted))return false
+  if(pane.fields.length||pane.composing||!S.prefs.complete||!canSuggest(pane.doc.path)||!/[\w.,(]$/.test(inserted))return false
   // Cradle ignores prefixes that start with a digit or exceed 96 bytes.
   // Keep suggestions for names such as gain2, and never scan a whole line.
   if(isSource(pane.doc.path)&&/\d$/.test(inserted)){
@@ -38,7 +46,7 @@ async function languageAt(pane,offset){
   const doc=pane.doc,source=doc.source
   const project=S.context?.byPath[doc.path]||''
   const t=performance.now()
-  const answer=isJvm(doc.path)?jvm.complete(doc,offset):await ask({method:'complete',source,project,offset:byteOffset(source,offset)})
+  const answer=serviceSource(doc.path)?serviceCompletions(doc,offset):isJvm(doc.path)?await jvm.complete(doc,offset):await ask({method:'complete',source,project,offset:byteOffset(source,offset)})
   measure('completion',performance.now()-t)
   return answer
 }
@@ -49,7 +57,7 @@ function hintFor(pane,position,content) {
   positionPopup(tip,x,y,top)
 }
 async function offer(pane=S.active,mode='explicit') {
-  if(!pane?.doc||!hasLanguage(pane.doc.path))return
+  if(!pane?.doc||!canSuggest(pane.doc.path))return
   pane.ink.focus({preventScroll:true})
   // Flush a selection still pending from a keyboard jump. Its delayed
   // DOM event must not invalidate this request at the same position.
@@ -69,35 +77,65 @@ async function offer(pane=S.active,mode='explicit') {
     }
     return
   }
-  const range=where?charRange(source,where):getWord(source,start)
+  const range=answer.range||(where?charRange(source,where):getWord(source,start))
   const list=[...(answer.items||[])]
-  const candidates=source.slice(doc.starts[doc.row(range.start)],range.start).trim()?[]:
+  const candidates=!templateLang(doc.path)||source.slice(doc.starts[doc.row(range.start)],range.start).trim()?[]:
     templateCatalog(templateLang(doc.path)).filter(t=>t.label.startsWith(prefix)&&!t.body.includes('$SELECTION'))
   for(const tpl of candidates){
     const entry={label:tpl.label,insert:compileTemplate(tpl.body).text,kind:'snippet',detail:tpl.detail,documentation:'Live template · Tab to edit fields',template:tpl}
     if(prefix===tpl.label)list.unshift(entry);else list.push(entry)
   }
-  if(mode==='auto'&&list.length===1&&list[0].insert===prefix)return
+  const exact=mode==='auto'&&list.length===1&&list[0].insert===prefix
+  const pending=list.length<120&&languageHelp(doc,'complete',[prefix,source.slice(Math.max(doc.starts[doc.row(range.start)],range.start-512),range.start),expected?showType(expected):''])
+  const stillHere=()=>token===helpID&&pane===S.active&&source===doc.source&&doc===pane.doc&&start===pane.range().start
+  function appendTemplates(items){
+    const used=new Set(list.map(item=>item.label))
+    for(const tpl of items){
+      if(list.length>=120)break
+      if(used.has(tpl.label))continue
+      used.add(tpl.label)
+      list.push({label:tpl.label,insert:compileTemplate(tpl.body).text,kind:'snippet',detail:tpl.detail,
+        documentation:tpl.provider+' · Tab to edit fields',template:tpl})
+    }
+  }
+  // Never hold up compiler suggestions. Late plugins can only append choices.
+  const deferred=pending&&list.length>0&&!exact
+  if(exact)list.length=0
+  if(!list.length&&pending){
+    const items=await pending
+    if(!stillHere())return
+    appendTemplates(items)
+  }
   if(!list.length){if(mode==='explicit')notify('No completions at the cursor.');return}
   const popup=$('#suggest')
   popup.setAttribute('role','listbox')
   const options=box('options'),description=box('detail')
   const model=completion={pane,range,list,index:0,doc,rev:doc.rev,options,description}
-  for(const [index,item] of list.slice(0,120).entries()){
-    const glyph={function:'function',keyword:'code',snippet:'braces',type:'type',module:'box',record:'type',method:'function'}[item.kind]||'dot'
-    const option=button(item.label,()=>acceptSuggestion(index),'opt',glyph)
-    option.setAttribute('role','option')
-    option.append(item.example?span('tag success','Tested'):null||'',grow(),small(item.type||item.kind||''))
-    option.onpointerdown=e=>e.preventDefault()
-    option.onmouseenter=()=>selectSuggestion(index,false)
-    options.append(option)
+  function appendOptions(){
+    for(let index=options.children.length;index<Math.min(120,list.length);index++){
+      const item=list[index]
+      const glyph={function:'function',keyword:'code',snippet:'braces',type:'type',module:'box',record:'type',method:'function'}[item.kind]||'dot'
+      const option=button(item.label,()=>acceptSuggestion(index),'opt',glyph)
+      option.setAttribute('role','option')
+      option.append(item.example?span('tag success','Tested'):null||'',grow(),small(item.type||item.kind||''))
+      option.onpointerdown=e=>e.preventDefault()
+      option.onmouseenter=()=>selectSuggestion(index,false)
+      options.append(option)
+    }
   }
+  appendOptions()
   popup.onmousedown=e=>e.preventDefault()
   popup.replaceChildren(expected?box('expected',small('Expected '),code(showType(expected))):'',options,description)
   popup.hidden=false
   selectSuggestion(0)
   const {x,y,top}=pane.xy(model.range.start)
   positionPopup(popup,x,y,top)
+  if(deferred){
+    const items=await pending
+    if(!items.length||!stillHere()||completion!==model)return
+    appendTemplates(items);appendOptions()
+    positionPopup(popup,x,y,top)
+  }
 }
 function selectSuggestion(index,reveal=true) {
   if(!completion)return
@@ -129,7 +167,7 @@ function acceptSuggestion(index){
   if(fields.length)pane.select(fields[0].start,fields[0].end)
 }
 function handleAssistKey(e) {
-  if(e.key==='Escape'&&(completion||!$('#tip').hidden)){e.preventDefault();clearAssist();return true}
+  if(e.key==='Escape'&&(completion||assistJobs||!$('#tip').hidden)){e.preventDefault();clearAssist();return true}
   if(!completion)return false
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();selectSuggestion(completion.index+(e.key==='ArrowDown'?1:-1));return true}
   if((e.key==='Enter'||e.key==='Tab')&&!e.shiftKey&&!e.metaKey&&!e.altKey&&!e.ctrlKey){e.preventDefault();acceptSuggestion();return true}
@@ -137,16 +175,28 @@ function handleAssistKey(e) {
 }
 async function showHover(pane,position) {
   const doc=pane.doc
-  if(!doc||!hasLanguage(doc.path)||pane.hoverAt!==position)return
+  if(!doc||!canSuggest(doc.path)||pane.hoverAt!==position)return
   const issue=S.problems.find(p=>p.path===doc.path&&p.start<=position&&p.end>=position)
   if(issue)return hintFor(pane,position,box('stack',span('danger',issue.message),issue.hint&&small(issue.hint)))
-  const word=getWord(doc.source,position)
+  const word=serviceSource(doc.path)?serviceWord(doc,position):getWord(doc.source,position)
   if(!word.word)return
-  const ticket=helpID
+  const ticket=helpID,version=doc.rev
   try{
     const answer=await languageAt(pane,word.end)
     if(ticket!==helpID||pane.hoverAt!==position||pane.doc!==doc||completion)return
     const hover=answer.hover
-    if(hover)hintFor(pane,word.start,box('stack',highlighted(hover.label+' '+(hover.detail||hover.type||'')),hover.documentation&&small(hover.documentation),hover.example&&small('Test · '+hover.example.test)))
+    const contents=box('stack')
+    if(hover){
+      contents.append(highlighted(hover.label+' '+(hover.detail||hover.type||'')))
+      if(hover.documentation)contents.append(small(hover.documentation))
+      if(hover.example)contents.append(small('Test · '+hover.example.test))
+      hintFor(pane,word.start,contents)
+    }
+    const pending=languageHelp(doc,'hover',[word.word])
+    if(!pending)return
+    const items=await pending
+    if(!items.length||ticket!==helpID||pane.hoverAt!==position||pane.doc!==doc||version!==doc.rev||completion)return
+    for(const item of items.slice(0,4))contents.append(small(item.provider+' · '+item.value))
+    hintFor(pane,word.start,contents)
   }catch{}
 }

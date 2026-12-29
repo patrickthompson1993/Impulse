@@ -1,15 +1,44 @@
-# Java, Kotlin and Gradle in Impulse
+# Java, Kotlin, Gradle and Maven in Impulse
 
 Open a folder containing your application, then open a Java or Kotlin source file. Choose **Run → JVM tools and tasks** (⌘⌥J on Mac) to see index progress, compiler output and build actions.
 
+The desktop workflows below have been exercised on macOS. Windows is a preview with portable JVM tooling. A real Windows session has yet to be verified. The browser edition provides source indexing and editing. Compiler, build and debugger operations need a desktop host and local toolchains.
+
 ## Get compiler resolution on Mac
 
-1. Open **Run → JDK, Kotlin and Gradle toolchains** and check the detected paths. Use a full JDK. For Kotlin, install the command-line SDK with its `lib` folder. For a Gradle build, use the configured Gradle installation or your project's wrapper.
-2. Open **Run → Edit run configurations**. Use the direct compiler for a simple source folder. Select Gradle when your project needs its dependencies or source sets.
-3. Save changes and choose **Run → Sync JVM project**. Trust only projects you intend to run. Gradle sync evaluates build scripts and compiles project classes. A successful sync lists compiler-linked declarations in the JVM panel.
+1. Open **Run → JDK, Kotlin, Gradle and Maven toolchains** and check the detected paths. Use a full JDK. For Kotlin, install the command-line SDK with its `lib` folder. Gradle and Maven can use the project's wrapper or an installed distribution.
+2. Open **Run → Edit run configurations**. Use the direct compiler for a simple source folder. Select Gradle or Maven when the project needs dependencies or source sets. If a project has both builds, choose explicitly. Impulse defaults to Gradle.
+3. Save changes and choose **Run → Sync JVM project**. Trust only projects you intend to run. Sync can execute project scripts, wrappers and plugins, resolve dependencies and compile classes. A successful sync lists compiler-linked declarations in the JVM panel.
 4. Place the caret on a declaration or use. Try **Go to definition** (⌘B), **Find usages** (Shift F12), or **Rename symbol** (F2).
 
-The desktop host checks `JAVA_HOME`, `KOTLIN_HOME`, `GRADLE_HOME`, common installation folders and `~/Library/Application Support/Impulse/Toolchains`. The compiler helpers were exercised with JDK 21, Kotlin 2.2.21 and Gradle 8.14.3. Kotlin analysis uses K2 frontend APIs from the installed SDK. An incompatible SDK can still provide a working command-line compiler while semantic sync fails. Check JVM output before refactoring.
+The Mac host checks `JAVA_HOME`, `KOTLIN_HOME`, `GRADLE_HOME`, `MAVEN_HOME`, `M2_HOME`, common installation folders and `~/Library/Application Support/Impulse/Toolchains`. The compiler helpers were exercised with JDK 21, Kotlin 2.2.21, Gradle 8.14.3 and Maven 3.9.16. Kotlin analysis uses K2 frontend APIs from the installed SDK. An incompatible SDK can still provide a working command-line compiler while semantic sync fails. Check JVM output before refactoring.
+
+## Check unsaved code as you type
+
+1. Sync a trusted desktop project as above. Run **Toggle live JVM analysis** from the command palette. The first pass starts a local compiler process and gives it a temporary copy of your Java and Kotlin buffers, including unsaved edits.
+2. In a Java method with a `List<String> values` parameter, type `values.get(0).`. Impulse offers members of `String`. Type `substring(` for parameter help. The compiler can suggest a candidate overload while a call is incomplete. Kotlin uses K2 for receiver and call types.
+3. Try **Go to definition** on `substring`. The library viewer opens source from the JDK or an available dependency source archive. If source is unavailable it displays a read-only compiler API. Use the viewer’s search field to find other members.
+4. Remove an import, then use **Quick fix** on the diagnostic in **Problems**. Select a candidate when multiple packages match. Impulse can add several unambiguous imports together. **Optimize imports** previews cleanup of the current file. The compiler checks a temporary copy before showing the diff. Fix outstanding compile errors first if the proposed change is rejected.
+5. Apply the preview to your editor buffer or close it to leave the code untouched. Undo works before you save. Run **Toggle live JVM analysis** again to stop the compiler.
+
+The Java worker rechecks changed files, transitive consumers and any files still awaiting a successful compile. Type-set changes can trigger a full pass. Projects containing Kotlin use a full mixed-language pass. Analysis uses a combined classpath from the last sync. Run the actual Gradle or Maven build to check module boundaries, generated code, annotation processors and project-specific compiler options. Sync again after changing build files, moving files or adding sources.
+
+Live analysis accepts up to 4,096 synced Java and Kotlin files, 2 MiB per file and 16 MiB total. These are separate from the larger source index limits below.
+
+## Debug a Maven app across modules
+
+Open **JVM toolchains → Maven example** or open the folder that contains the root `pom.xml` of your own project. The example uses JDK 17 or later, Maven 3.9 and two modules. The `app` module calls `core`, which uses Apache Commons Lang. Its JUnit 5 test depends on both modules. The first build needs repository access. Once dependencies and plugins are available locally, you can enable **Offline**.
+
+1. Choose **Sync project**. Impulse runs `test-compile` and shows the resolved modules, source folders, dependencies and JARs. Look for `dev.example:app → dev.example:core`. Check the JVM log for a compiler error before trying to refactor.
+2. Choose **Configure**. Select `dev.example.App` and enter `["Impulse"]` for program arguments. **Run** prints `Welcome, IMPULSE`. Both **Run** and **Debug** use the selected module’s runtime classpath and the local JDK.
+3. In `App.java`, use **Go to definition** on `greet`. Click the gutter beside the return statement in `Core.java`. **Debug** stops there with the uppercase result visible. Resume to finish.
+4. Set **Test filter** to `AppTest#greets`. Choose **Test** and inspect the Surefire result. Clear the filter to run every unit test. A filter with no fresh results fails explicitly.
+5. Choose **Maven phases** in the JVM panel. Pick **package** to run the unit tests and produce JARs, or **verify** to include the configured integration checks. The picker also offers `validate`, `compile`, `test-compile` and `test`. Use the terminal for other plugin goals.
+6. In `Core.java`, select `greet` and press F2. Try `salute`. Check the preview for the declaration, caller and unit test. Undo the accepted change to restore all three buffers.
+
+Sync and launch read Maven’s resolved model through a temporary Maven 3 extension. Checked refactors rebuild each affected source set in a temporary copy in dependency order. The check separates production and test dependencies, substitutes fresh outputs for the original module classes and checks the compiler bindings again. It does not run tests or reproduce custom code generation. Run **Build** before shipping. If a generated file falls outside every indexed source root, Impulse stops the checked edit.
+
+In a browser, open the IDE with `#maven` for the same six-file example. Run commands open a local command preview. Use a desktop build for native compilation and breakpoints.
 
 ## Try a checked rename
 
@@ -46,11 +75,77 @@ Impulse compiles a temporary copy including indexed test sources. It resolves ev
 - Reflection, generated sources outside the index and downstream consumers outside the open folder are outside the proof. A failed compiler check leaves files unchanged. Review JVM output, refresh changed files and sync again.
 - Browser and desktop builds without native JVM tools offer highlighting, completion, local navigation and explicitly labeled text previews for unambiguous matches. Use a compiler-enabled build to resolve overloads.
 
+## Rename a type and its file
+
+In a saved, single-language project, select a top-level class or interface and invoke **Rename**. If the file and type have the same name, the preview includes the new file name. A collision or stale file version stops the operation.
+
+**Rename file and edit** moves the file on disk and updates references in the editor. Save all changed files together so the public Java type matches its file name. Before saving, **Undo** reverses the move and the grouped edits. **Redo** reapplies both. Check string lookups, reflection, external clients and launch configurations separately.
+
+## Extract a calculation
+
+Select just `value * factor` in the following Kotlin function and press Command + Option + M. Choose **Sync and continue**, enter `calculateGain` and select **Review**.
+
+```kotlin
+fun gain(value: Int, factor: Int): Int = value * factor + 1
+```
+
+The preview shows a typed call and a new helper.
+
+```kotlin
+fun gain(value: Int, factor: Int): Int = calculateGain(value, factor) + 1
+
+private fun calculateGain(value: Int, factor: Int): Int = value * factor
+```
+
+For Java the same command creates a private static method. The compiler resolves the result type and the selected references, including supported inferred locals. The second compilation checks the helper, the call and each captured input. Use arithmetic, comparisons or text expressions over primitive or string locals and parameters. Keep calls, field reads, updates and unsupported nullable values outside the selection. The selection must be one expression, with up to 32 distinct inputs.
+
+## Move or delete a method
+
+- **Refactor → Move JVM Declaration** shows eligible destinations in the same folder and package. Select a Java static method or a top-level Kotlin function. The preview includes affected callers. A move changes the JVM owner, so check external clients before saving. Use a single-language project with no file-level initialization or custom class initialization affecting the move.
+- **Refactor → Safe Delete JVM Declaration** checks an unannotated private method or local function. Impulse opens references if the method still has callers. An eligible unused function and its adjacent documentation can be removed after checking the proposed sources in isolation. Check reflective entry points yourself.
+
+## Change a signature across Java and Kotlin
+
+Use a separate folder for this example. Save both files and choose **Sync JVM project**.
+
+`Physics.kt`
+
+```kotlin
+package relay
+
+fun scale(speed: Int, gain: Int) = speed * gain
+fun scale(name: String) = name.length
+fun speed() = 6
+fun bounce() = scale(speed(), 3)
+```
+
+`Meter.java`
+
+```java
+package relay;
+
+import static relay.PhysicsKt.scale;
+
+final class Meter {
+    int read() { return scale(2, 3); }
+    int label() { return scale("spring"); }
+}
+```
+
+1. Put the caret on `scale` inside `read` and choose **Code → Change signature** (⌘F6).
+2. Move `speed` below `gain` using the arrow or Option + Down. **Add parameter** accepts an explicit type and a literal for each caller. An unused parameter can be removed when dropping its arguments is safe.
+3. Choose **Preview changes**. Look for the javac + K2 confirmation. The Java caller should become `scale(3, 2)`. In Kotlin, `scale(speed = speed(), gain = 3)` keeps the original evaluation order. The String overload stays untouched.
+4. **Apply changes** edits both buffers. Inspect the result, then save and test. One undo restores the previous signature and callers.
+
+Java calls and Kotlin calls to Java use positional arguments. A reorder involving side effects stops before preview. Store intermediate values in primitive locals first. Kotlin calls to Kotlin can preserve evaluation order with named arguments, including nested calls. Defaults, variable argument lists, callable references, generated accessors, some JVM name mappings and comments between arguments can prevent a checked change.
+
+Mixed projects use both compilers. javac identifies compiled Kotlin functions by owner and JVM parameter types. K2 links JVM calls back to Java source declarations. Impulse then checks that the candidate compiles and that retained references still resolve to the correct declarations. A successful compile alone does not prove that a different overload wasn't selected.
+
 ## Work with large projects
 
 The first scan loads sources in batches, yields between chunks and publishes a consistent snapshot. Later checks reuse unchanged file indexes. The JVM panel shows updated and reused counts and elapsed indexing time. **Pause** leaves a partial index usable for browsing. **Resume** retries the scan and reuses previously loaded files.
 
-The index targets up to 10,000 JVM source and build files, 32 million UTF-16 code units and 2.5 million tokens. The active file gets priority. A truncated listing or unreadable file can also make the index partial. Open a smaller root or correct file access and choose **Retry index**. A partial index disables project rename and direct compilation. Saved Gradle builds can still run against the full folder if files were omitted for size. Read failures require attention first.
+The desktop project listing and JVM index target up to 50,000 files. The JVM index also limits itself to 32 million UTF-16 code units and 2.5 million tokens. The active file gets priority. A truncated listing or unreadable file can also make the index partial. Open a smaller root or correct file access and choose **Retry index**. A partial index disables project refactoring and direct compilation. Saved Gradle and Maven builds can still run against the full folder if files were omitted for size. Read failures require attention first.
 
 ## Verify a local build
 
@@ -60,8 +155,14 @@ From a development checkout with the IDE build dependencies installed, run the f
 python3 -B tools/ide.py
 node tests/ide-jvm.mjs
 node tests/ide-jvm-incremental.mjs
+python3 -B native/ide/tests/JVMAnalysis.py
 bash tools/build-ide-mac.sh
 python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app
+python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --analysis-only
 ```
 
+To run the two-module Mac editor fixture, put Maven 3.9 on `PATH` and run `python3 -B native/ide/tests/JVMWorkbench.py dist/Impulse.app --maven-only`. The test uses a disposable Maven repository by default. Set `IMPULSE_MAVEN_TEST_REPO` to an isolated test cache to reuse downloaded artifacts between runs.
+
 The incremental benchmark reports the first index, the 95th percentile for 30 one-file updates and the corresponding check including synchronous UI refresh. It excludes disk loading, animation frames, painting and JVM startup. Compare repeated runs on the same machine and fixture.
+
+`JVMAnalysis.py` requires the JDK and Kotlin CLI on `PATH`. It exercises the compiler process directly, including a 1,024-file Java fixture with 20 incomplete member edits and a two-hop dependency break and repair. Its timings exclude process startup, request transport, the editor debounce and rendering.
