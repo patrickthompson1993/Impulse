@@ -1,0 +1,104 @@
+// Impulse SDK 1. Policies here are shared by the installer, action registry,
+// and the editor. Untrusted extensions never run in this compiler instance.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Command { id: text, title: text, group: text, keys: text, icon: text }
+record Review { read: bool, change: bool, message: text }
+
+const validAction = (action: Action) -> bool ->
+    action.id.trim() != "" && action.title.trim() != "" &&
+    ["edit", "report", "insert", "panel", "format"].includes(action.kind)
+
+const review = (plugin: Plugin, passed: number, runs: bool, checks: bool, templates: number, panels: bool) -> Review -> {
+    let actions = plugin.actions
+    let canRead = actions.some(a -> a.kind != "insert")
+    let canChange = actions.some(a -> ["edit", "insert", "format"].includes(a.kind))
+    let needRun = actions.some(a -> a.kind != "panel")
+    let needPanel = actions.some(a -> a.kind == "panel")
+    let distinct = actions.every(a -> actions.filter(b -> b.id == a.id).length == 1)
+    let identity = plugin.name.trim() != "" && plugin.version.trim() != "" &&
+        plugin.description.trim() != "" && plugin.language.trim() != "" && plugin.id.trim() != ""
+    let issue = if plugin.api != 1 { "This build supports Impulse plugin API 1." } else {
+        if !identity { "Add an ID, name, version, language and description." } else {
+            if passed < 1 { "Add a passing Cradle test to this plugin." } else {
+                if actions.length == 0 && !checks && templates == 0 { "Provide an action, inspection or template." } else {
+                    if actions.length > 16 || templates > 32 { "Keep each plugin to 16 actions and 32 templates." } else {
+                        if needRun && !runs { "Export run to handle your actions." } else {
+                            if needPanel && !panels { "Export panel to draw a tool window." } else {
+                                if !distinct { "Give each action a unique ID." } else {
+                                    if actions.every(a -> validAction(a)) { "" } else { "Use a title, ID and kind of edit, report, insert, format or panel." }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Review { read: canRead, change: canChange, message: issue }
+}
+
+const commands = (plugin: Plugin) -> Command[] ->
+    plugin.actions.map(a -> Command {
+        id: "plugin." + plugin.id + "." + a.id,
+        title: a.title + " · " + plugin.name, group: "Plugins", keys: "", icon: "plugin"
+    })
+
+const matches = (target: text, language: text) -> bool ->
+    target == "*" || target.split("|").some(part -> part.trim().lower() == language.lower())
+
+const context = (kind: text, selected: text, line: text) -> text ->
+    if kind == "insert" { "" } else { if selected != "" { selected } else { line } }
+
+const canApply = (line: number, lines: number, expected: text, current: text) -> bool ->
+    line >= 1 && line <= lines && expected == current
+
+const acceptsRow = (line: number, lines: number, progress: number) -> bool ->
+    line >= 0 && line <= lines && (progress == -1 || (progress >= 0 && progress <= 1))
+
+export { review, commands, matches, context, canApply, acceptsRow }
+
+const tidy = Action { id: "tidy", title: "Clean lines", kind: "edit" }
+const sample = (actions: Action[]) -> Plugin -> Plugin {
+    api: 1, id: "clean", name: "Clean", version: "1.0.0", description: "Tidy up lines.",
+    language: "*", actions: actions
+}
+
+test "valid actions are namespaced" {
+    let plugin = sample([tidy])
+    let result = review(plugin, 2, true, false, 0, false)
+    return result.change && result.read && result.message == "" &&
+        commands(plugin)[0].id == "plugin.clean.tidy"
+}
+test "duplicate action IDs are ambiguous" {
+    review(sample([tidy, tidy]), 1, true, false, 0, false).message != ""
+}
+test "unverified or incomplete plugins stay out of the editor" {
+    review(sample([tidy]), 0, true, false, 0, false).message != "" &&
+    review(sample([tidy]), 1, false, false, 0, false).message != "" &&
+    review(sample([tidy]), 1, true, false, 33, false).message != ""
+}
+test "templates and inspections need no action handler" {
+    review(sample([]), 1, false, true, 0, false).message == "" &&
+    review(sample([]), 1, false, false, 2, false).message == ""
+}
+test "limit text to the declared scope" {
+    context("insert", "private", "secret") == "" &&
+    context("edit", "public", "secret") == "public" && context("report", "", "line") == "line" &&
+    matches("Java|Kotlin", "Kotlin") && !matches("Java|Kotlin", "JavaScript") &&
+    matches("*", "Java") && matches("cradle", "Cradle") && !matches("Java", "Kotlin")
+}
+test "a tool window can read but cannot edit" {
+    let plugin = sample([Action { id: "stats", title: "Stats", kind: "panel" }])
+    let ok = review(plugin, 1, false, false, 0, true)
+    return ok.read && !ok.change && ok.message == "" && review(plugin, 1, true, false, 0, false).message != ""
+}
+test "panels cannot jump past the end of a file" {
+    acceptsRow(0, 1, -1) && acceptsRow(1, 1, 0.7) && !acceptsRow(2, 1, 0) && !acceptsRow(1, 1, 1.1)
+}
+test "diagnostics require the exact original line" {
+    canApply(1, 5, "old", "old") && !canApply(1, 5, "old", "changed") && !canApply(0, 5, "", "")
+}

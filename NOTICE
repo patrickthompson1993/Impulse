@@ -19,6 +19,9 @@ Original SVG paths and colors are embedded. The editor adjusts brightness
 for the active theme. The Cradle file marks are original Impulse designs.
 The marks identify file types and do not imply sponsorship.
 
+The offline database explorer includes SQLite WebAssembly. See
+web/sqlite/LICENSE.md and web/sqlite/NOTICE.md for licenses and provenance.
+
 The Windows host uses WebView2, webview2-rs and Rust dependencies. See
 native/windows/licenses for the SDK, bindings and toolchain terms, and
 WINDOWS-NOTICES.txt in each Windows distribution for dependency notices.

@@ -227,13 +227,13 @@ function drawTree(tree,old,focus){
 }
 // Use the editor's Cradle viewport math for lists that span many screens.
 // Keep a focused entry mounted when the user scrolls with the trackpad.
-function rowsIn(parent,items,make,name,cursor=null) {
+function rowsIn(parent,items,make,name,cursor=null,height=28) {
   const virtual=items.length>96,tree=cursor!==null
   if(!virtual&&!tree){
-    for(const item of items)parent.append(make(item))
+    for(const [i,item] of items.entries())parent.append(make(item,i))
     return
   }
-  const height=28,rows=new Map()
+  const rows=new Map()
   const content=virtual?box('rowWindow'):parent
   if(virtual){
     content.style.height=(height*items.length)+'px'
@@ -264,9 +264,9 @@ function rowsIn(parent,items,make,name,cursor=null) {
     for(let i=end-1;i>=first;i--){
       let node=rows.get(i)
       if(!node){
-        node=make(items[i])
+        node=make(items[i],i)
         node.dataset.rank=i
-        if(virtual)node.style.top=(i*height)+'px'
+        if(virtual){node.style.top=(i*height)+'px';if(height!==28)node.style.height=height+'px'}
         content.insertBefore(node,next)
         rows.set(i,node)
       }
@@ -313,7 +313,8 @@ function rowsIn(parent,items,make,name,cursor=null) {
   return reveal
 }
 function outline(){
-  const defs=S.symbols.filter(d=>d.path===activePath()).sort((a,b)=>a.start-b.start)
+  const file=activePath()
+  const defs=(isJvm(file)?jvm.symbols(file).slice():S.symbols.filter(d=>d.path===file)).sort((a,b)=>a.start-b.start)
   const content=box('outline',box('subhead',icon('outline'),'Structure',grow(),buttonCmd('structure','','search')))
   const scroll=box('outlineScroll')
   rowsIn(scroll,defs,s=>{
@@ -391,16 +392,22 @@ function testList(compact=false){
 function renderDock(quiet=false) {
   const key=S.layout.bottom,tabs=$('#dockTabs'),body=$('#dockBody')
   if(!key)return
-  const controls=S.views.bottom.map(view=>{
+  const views=S.views.bottom.filter(v=>v.action!=='pluginView'||plugins.hasPanel||key==='pluginView')
+  const controls=views.map(view=>{
     const b=button(view.label,()=>showPanel('bottom',view.action,true),'toolTab'+(view.action===key?' active':''),view.glyph)
     b.dataset.panel=view.action
     if(view.action==='problems'&&S.problems.length)b.append(token(S.problems.length,'danger'))
     return b
   })
   tabs.replaceChildren(box('tabstrip',...controls),grow(),
-    ib('More panels','more',e=>menu(e.currentTarget,S.views.bottom.map(v=>[v.label,v.glyph,()=>showPanel('bottom',v.action,true)]))),
+    ib('More panels','more',e=>menu(e.currentTarget,views.map(v=>[v.label,v.glyph,()=>showPanel('bottom',v.action,true)]))),
     ib(S.maximizing?'Restore panel':'Maximize panel',S.maximizing?'collapse':'expand',()=>{S.maximizing=!S.maximizing;renderLayout()}),
     ib('Hide results','x',()=>showPanel('bottom','')))
+  if(key==='pluginView'){
+    body.dataset.tool=key
+    if(!plugins.hasPanel)body.replaceChildren()
+    return plugins.panel(body)
+  }
   if(quiet&&['terminal','repl'].includes(key)&&body.dataset.tool===key)return
   const testTop=body.querySelector('.testChoices')?.scrollTop||0
   body.dataset.tool=key
@@ -419,7 +426,7 @@ function renderDock(quiet=false) {
     for(const issue of S.problems){
       const title=button(issue.code+'  '+issue.message,()=>navigate(issue),'problem','error')
       title.append(grow(),small(fileName(issue.path)+' · '+issue.line))
-      body.append(box('issue',title,issue.hint&&small(issue.hint),issue.replacement&&button('Review fix',()=>quickFix(issue),'soft','bulb')))
+      body.append(box('issue',title,issue.hint&&small(issue.hint),(issue.plugin?issue.fixable:issue.replacement)&&button('Review fix',()=>quickFix(issue),'soft','bulb')))
     }
   }
   if(key==='usages'){

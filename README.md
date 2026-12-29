@@ -33,7 +33,10 @@ See the [Impulse handbook](docs/IDE.md#edit-and-navigate) for live templates, ch
 | --- | --- | --- |
 | Editing | Highlighting, completion, navigation, search, rename and refactoring previews, themes and custom keymaps | Native windows, menus and direct folder access |
 | Cradle | Run, test, REPL, execution replay, live values, UI preview, captured interactions and WebAssembly builds | Bundled command-line compiler |
-| Java, Kotlin, Gradle | Source indexing, highlighting, suggestions, references and sample projects | [Java method resolution, Gradle sync](docs/IDE.md#resolve-java-overloads-and-debug-across-modules), task execution, test results and JDI debugging for direct runs and Gradle JavaExec classpaths |
+| Java, Kotlin, Gradle | Incremental source indexing, highlighting, suggestions, references and sample projects | [JDK and K2 compiler analysis, checked refactorings](docs/IDE-JVM.md), Gradle sync, task execution, test results and JDI debugging |
+| Services and data | [Spring routes, beans and configuration, SQLite explorer and SQL console](docs/IDE-SERVICES.md) | Local Spring requests and access to live SQLite files |
+| Performance | [Cradle measurements, report comparison and flame graphs](docs/IDE-PROFILER.md) | Java Flight Recorder for Java, Kotlin and Gradle |
+| Extensions | [Write Cradle plugins](docs/IDE-PLUGINS.md), run project inspections, preview grouped fixes and build tool windows | Same SDK and native menus |
 | Impulse Relay | Compare saved project snapshots and trace dependency paths | Multi-folder history, Git import/export, parallel copies, read-only MCP and live events |
 | Development tools | Project import and ZIP export | Interactive terminal, Git graph, staging, branch and remote controls, conflict resolution and GitHub reviews |
 

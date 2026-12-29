@@ -37,6 +37,8 @@ page = dist / 'IDE.html'
 app = dist / 'Impulse.app'
 archive = dist / f'Impulse-macOS-{os.uname().machine}.zip'
 native = Path('native/ide')
+jvm_assets = ('ImpulseModel.gradle', 'ImpulseProbe.java', 'ImpulseSymbols.java',
+              'ImpulseKotlin.java', 'ImpulseProfile.java')
 if not page.is_file() or page.is_symlink():
     sys.exit(f'Build a self-contained {page} before packaging Impulse.')
 if not compiler.is_file() or compiler.is_symlink() or not os.access(compiler, os.X_OK):
@@ -99,7 +101,7 @@ def package(staged, output):
         for path in ('Contents/MacOS/Impulse', 'Contents/Helpers/cradle'):
             if not os.access(extracted / path, os.X_OK):
                 sys.exit(f'Archive lost executable permissions for {path}.')
-        for source in [page, native / 'ImpulseModel.gradle', native / 'ImpulseProbe.java', native / 'ImpulseSymbols.java']:
+        for source in [page, *(native / name for name in jvm_assets)]:
             if (extracted / 'Contents/Resources' / source.name).read_bytes() != source.read_bytes():
                 sys.exit(f'Stale or inconsistent Mac bundle resource: {source.name}')
         run('/usr/bin/codesign', '--verify', '--deep', '--strict', extracted)
@@ -121,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
     for folder in (resources, helpers, executable.parent, icons):
         folder.mkdir(parents=True)
     shutil.copyfile(page, resources / 'IDE.html')
-    for asset in ['ImpulseModel.gradle', 'ImpulseProbe.java', 'ImpulseSymbols.java']:
+    for asset in jvm_assets:
         shutil.copyfile(native / asset, resources / asset)
     relay = resources / 'Relay'
     relay.mkdir()
@@ -137,7 +139,8 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
         shutil.copyfile(runtime, resources / 'compiler.wasm')
     if portable:
         for item in ('NOTICE', 'LICENSE', 'compiler/LICENSE', 'compiler/SHA256SUMS',
-                     'compiler/THIRD_PARTY_NOTICES.txt', 'web/fonts/OFL.txt', 'web/icons/LICENSE'):
+                     'compiler/THIRD_PARTY_NOTICES.txt', 'web/fonts/OFL.txt', 'web/icons/LICENSE',
+                     'web/sqlite/LICENSE.md', 'web/sqlite/NOTICE.md'):
             path = resources / 'Notices' / item
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(item, path)
@@ -176,7 +179,17 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
               *sorted(native.glob('Git*.swift')),
               native / 'tests/Fixtures.swift', '-o', fixtures)
         run(fixtures, helpers / 'cradle')
-        swift('-parse-as-library', native / 'Workspace.swift', native / 'JVMTools.swift',
+        swift('-parse-as-library', native / 'Workspace.swift', native / 'Services.swift',
+              native / 'tests/ServicesFixtures.swift', '-o', work / 'services-check')
+        run(work / 'services-check')
+        swift('-parse-as-library', native / 'Workspace.swift', native / 'JVMTools.swift', native / 'Profiler.swift',
+              native / 'tests/ProfilerFixtures.swift', '-o', work / 'profile-check')
+        recording = work / 'profiling.json'
+        run(work / 'profile-check', '--write-if-available', recording)
+        if recording.exists():
+            subprocess.run(['node', 'tests/ide-profiler.mjs'], check=True,
+                           env=dict(os.environ, IMPULSE_PROFILE_JSON=str(recording), CRADLE_IDE=str(page)))
+        swift('-parse-as-library', native / 'Workspace.swift', native / 'JVMTools.swift', native / 'Profiler.swift',
               native / 'Terminal.swift', native / 'tests/TerminalFixtures.swift',
               '-o', work / 'terminal')
         run(work / 'terminal')
@@ -201,6 +214,7 @@ with tempfile.TemporaryDirectory(prefix='build-impulse-') as temp:
         sign(smoke)
         run(smoke / 'Contents/MacOS/Impulse', '--check-window', '--project', selected)
         run(sys.executable, native / 'tests/Workbench.py', staged)
+        run(sys.executable, native / 'tests/Search.py', staged)
     package(staged, work / archive.name)
     # Swap the validated copy on the destination volume. Only this copy may
     # acquire Finder metadata. The ZIP always comes from the clean staging area.

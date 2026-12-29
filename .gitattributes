@@ -10,3 +10,5 @@ web/fonts/OFL.txt -whitespace
 *.exe binary
 *.ico binary
 native/windows/licenses/* -whitespace
+# Pin the upstream SQLite runtime and notices byte-for-byte.
+web/sqlite/* -text -whitespace

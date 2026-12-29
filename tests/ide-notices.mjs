@@ -15,7 +15,7 @@ try{
   await p.evaluate(()=>window.cradleWorkbench.dispatch('help'))
   const button=name=>p.locator('#dialog').getByRole('button',{name,exact:true})
   await button('Licenses').click()
-  const names=['NOTICE','LICENSE','compiler/LICENSE','compiler/SHA256SUMS','compiler/THIRD_PARTY_NOTICES.txt','web/fonts/OFL.txt', 'web/icons/LICENSE']
+  const names=['NOTICE','LICENSE','compiler/LICENSE','compiler/SHA256SUMS','compiler/THIRD_PARTY_NOTICES.txt','web/fonts/OFL.txt', 'web/icons/LICENSE', 'web/sqlite/LICENSE.md', 'web/sqlite/NOTICE.md']
   const picker=p.getByLabel('Notice file')
   assert.deepEqual(await picker.locator('option').allTextContents(),names)
   for(const name of names){

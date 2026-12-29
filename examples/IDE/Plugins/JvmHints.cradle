@@ -1,0 +1,49 @@
+// Small review prompts for code written by hand. These are line patterns,
+// not compiler findings. Review the context before changing code.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Finding { line: number, message: text, before: text, after: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "jvm-hints", name: "JVM Hints", version: "1.0.0",
+    description: "Review wildcard imports, blocking sleeps, empty catches, global coroutines and non-null assertions. Uses line patterns.",
+    language: "Java|Kotlin", actions: []
+}
+
+const hint = (line: text, language: text) -> text -> {
+    let comment = line.startsWith("//") || line.startsWith("*") || line.startsWith("/*")
+    let star = line.startsWith("import ") && (line.endsWith(".*;") || line.endsWith(".*"))
+    let empty = line.includes("catch") && (line.endsWith("{}") || line.endsWith("{ }"))
+    let kotlin = language == "Kotlin"
+    return if comment { "" } else {
+        if star { "Wildcard import. Would explicit names make the dependencies clearer?" } else {
+            if line.includes("Thread.sleep(") { "This blocks the current thread. Check which thread runs here." } else {
+                if empty { "Empty catch. Check whether the caller needs to know about this failure." } else {
+                    if kotlin && line.includes("GlobalScope.") { "Which scope should cancel this coroutine?" } else {
+                        if kotlin && line.includes("!!") { "This assertion throws when the value is null. Is there a fallback?" } else { "" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const inspect = (source: text, language: text) -> Finding[] ->
+    source.split("\n").map((line, i) -> Finding {
+        line: i + 1, message: hint(line.trim(), language), before: line, after: line
+    }).filter(f -> f.message != "").take(100)
+
+export { manifest, inspect }
+
+test "recognize assertions only in Kotlin and keep the line number" {
+    let input = "// skip value!!\n  val name = user!!.name"
+    let results = inspect(input, "Kotlin")
+    return results.length == 1 && results[0].line == 2 && inspect(input, "Java").length == 0
+}
+test "review blocking calls, imports and silent failures" {
+    let lines = "import java.util.*;\nThread.sleep(200);\n} catch (Exception e) { }"
+    return inspect(lines, "Java").length == 3 && inspect("GlobalScope.launch {}", "Kotlin").length == 1
+}

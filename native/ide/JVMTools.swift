@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import Darwin
 import Foundation
+import CryptoKit
 
 /// Tool lookup never invokes a wrapper, Java launcher or build script.
 struct JVMTools {
@@ -73,6 +74,33 @@ struct JVMTools {
     }
 }
 
+/// Successful syncs supply a private classpath for checked refactor previews.
+/// A preview cannot name arbitrary compiler inputs or trigger Gradle scripts.
+private final class JVMResolutions: @unchecked Sendable {
+    struct Snapshot {
+        let id, root, engine: String
+        let paths: Set<String>
+        let versions: [String:String]
+        let classpath: String?
+    }
+    static let shared = JVMResolutions()
+    static func version(_ text: String) -> String {
+        Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
+    }
+    private let lock = NSLock()
+    private var snapshots: [Snapshot] = []
+    func remember(_ snapshot: Snapshot) {
+        lock.lock(); defer { lock.unlock() }
+        snapshots.removeAll { $0.root == snapshot.root }
+        snapshots.append(snapshot)
+        if snapshots.count > 4 { snapshots.removeFirst() }
+    }
+    func lookup(_ id: String, root: String) -> Snapshot? {
+        lock.lock(); defer { lock.unlock() }
+        return snapshots.last(where: { $0.id == id && $0.root == root })
+    }
+}
+
 /// One explicitly authorized project action. Every launch uses an argv vector.
 /// Children run outside AppKit; switching workspaces cancels the active process.
 // Request data is immutable. Only the run queue emits events. All control
@@ -82,6 +110,7 @@ final class JVMJob: @unchecked Sendable {
     let root: String
     let action: String
     private let engine: String
+    private let recording: JVMProfile?
     private let args: Payload
     private let probe: URL?
     private let tools: JVMTools
@@ -105,8 +134,9 @@ final class JVMJob: @unchecked Sendable {
         root = try args.string("root")
         action = try args.string("action")
         engine = try args.string("engine")
+        recording = try JVMProfile.request(args, action: action, probe: probe)
         guard UUID(uuidString: id) != nil, root.isEmpty || root == activeRoot,
-              ["run","check","test","debug","build","gradle","tasks","sync"].contains(action),
+              ["run","check","test","debug","build","gradle","tasks","sync","verify"].contains(action),
               ["gradle","javac","kotlinc"].contains(engine) else {
             throw IDEError("This JVM request no longer matches the open project.")
         }
@@ -212,7 +242,7 @@ final class JVMJob: @unchecked Sendable {
         output(String(decoding: row, as: UTF8.self) + "\n")
     }
     private func execute(_ command: String, _ argv: [String], _ cwd: URL,
-                         interactive: Bool = false, debugger: Bool = false) throws -> Int32 {
+                         interactive: Bool = false, debugger: Bool = false, sampling: Bool = false) throws -> Int32 {
         if cancelled { return 130 }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
@@ -237,8 +267,10 @@ final class JVMJob: @unchecked Sendable {
         let aborted = stopped
         lock.unlock()
         if aborted { cancel() }
+        if sampling { recording?.watch(p) }
         if interactive { event(["event":"ready"]) }
         defer {
+            if sampling { recording?.finish() }
             lock.lock()
             process = nil; input = nil; debug = false
             lock.unlock()
@@ -299,8 +331,9 @@ final class JVMJob: @unchecked Sendable {
         try fm.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: base) }
         let cwd = root.isEmpty ? base.appendingPathComponent("source") : URL(fileURLWithPath: root, isDirectory: true)
-        guard let paths = args["paths"] as? [String], (1...1800).contains(paths.count),
-              Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 1,800 files.") }
+        guard let paths = args["paths"] as? [String], (1...10_000).contains(paths.count),
+              Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 10,000 files.") }
+        if action == "verify" { return try verify(paths, base) }
         let partial = args["partialIndex"] as? Bool == true
         if partial {
             let builds = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
@@ -359,13 +392,15 @@ final class JVMJob: @unchecked Sendable {
             let kotlinc = try tools.require("kotlinc")
             guard !tools.kotlinRuntime.isEmpty else { throw IDEError("Install Kotlin with its standard library alongside bin/kotlinc.") }
             output("Compiling Kotlin…\n")
-            let status = try execute(kotlinc, ["-java-parameters","-d",out.path] + sources, cwd)
+            let list = try compilerSources(sources, cwd, base, "kotlin")
+            let status = try execute(kotlinc, ["-java-parameters","-d",out.path] + list, cwd)
             if status != 0 { return status }
         }
-        if action == "sync" { return try indexJava(cwd,base,paths,classpath) }
+        if action == "sync" { return try indexSources(cwd,base,paths,classpath) }
         if !javaSources.isEmpty {
             output("Compiling Java…\n")
-            let status = try execute(tools.require("javac"), ["-g","-encoding","UTF-8","-proc:none","-cp",classpath,"-d",out.path] + javaSources, cwd)
+            let list = try compilerSources(javaSources, cwd, base, "java")
+            let status = try execute(tools.require("javac"), ["-g","-encoding","UTF-8","-proc:none","-cp",classpath,"-d",out.path] + list, cwd)
             if status != 0 { return status }
         }
         if action == "check" || action == "build" { output("Compiled \(sources.count) files.\n"); return 0 }
@@ -386,6 +421,24 @@ final class JVMJob: @unchecked Sendable {
         }
         return try launch(java, classpath, cwd, entry:args.string("entry"))
     }
+    /// Both compilers accept response files. Bound the argument vector even
+    /// with deep package paths and large environments. Only previously
+    /// validated relative names enter this file. "./" keeps names beginning
+    /// with a dash or @ from ever being interpreted as switches or includes.
+    private func compilerSources(_ sources: [String], _ cwd: URL, _ base: URL, _ name: String) throws -> [String] {
+        if sources.reduce(0, { $0 + $1.utf8.count + 1 }) <= 64 * 1024 { return sources }
+        let prefix = cwd.path + "/"
+        let lines = try sources.map { path -> String in
+            guard path.hasPrefix(prefix) else { throw IDEError("Source moved outside this project.") }
+            let relative = String(path.dropFirst(prefix.count))
+            _ = try Workspace.parts(relative)
+            let escaped = relative.replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"./\(escaped)\""
+        }
+        let file = base.appendingPathComponent("\(name)-sources.args")
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file, options: .withoutOverwriting)
+        return ["@" + file.path]
+    }
     private func valid(_ name: String) -> Bool {
         name.utf8.count <= 512 && name.range(of: #"^[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*\z"#, options: .regularExpression) != nil
     }
@@ -394,6 +447,13 @@ final class JVMJob: @unchecked Sendable {
         guard valid(entry), argv.count <= 512, argv.allSatisfy({ !$0.contains("\0") }),
               argv.reduce(0, { $0 + $1.utf8.count }) <= 65536 else { throw IDEError("Check the main class and program arguments.") }
         let parameters = [classpath,entry] + argv
+        if let recording {
+            output("Recording \(entry) with Flight Recorder for up to \(recording.seconds) s…\n")
+            return try recording.capture(entry: entry, target: ["-ea","-cp"] + parameters, cwd: cwd,
+                                         execute: { argv, folder, sampling in
+                try self.execute(java, argv, folder, interactive: sampling, sampling: sampling)
+            }, cancelled: { self.cancelled }, output: output, event: event)
+        }
         if action == "debug" {
             guard let probe, fm.fileExists(atPath: probe.path) else { throw IDEError("The bundled debugger is missing.") }
             output("Debugging \(entry)…\n")
@@ -402,37 +462,154 @@ final class JVMJob: @unchecked Sendable {
         output("Running \(entry)…\n")
         return try execute(java, ["-ea","-cp"] + parameters, cwd, interactive: true)
     }
-    private func indexJava(_ cwd: URL, _ base: URL, _ paths: [String], _ classpath: String) throws -> Int32 {
-        let files = paths.filter { $0.hasSuffix(".java") }
-        if files.isEmpty { output("No Java methods. Kotlin uses the editor source index.\n"); return 0 }
-        guard let helper = probe?.deletingLastPathComponent().appendingPathComponent("ImpulseSymbols.java"),
-              fm.fileExists(atPath: helper.path) else { throw IDEError("The Java symbol resolver is missing.") }
+    private func verify(_ paths: [String], _ base: URL) throws -> Int32 {
+        guard let sync = JVMResolutions.shared.lookup(try args.string("baseId"), root:root),
+              sync.paths == Set(paths), sync.engine == engine, args["partialIndex"] as? Bool != true,
+              let edits = args["edits"] as? [String:String], !edits.isEmpty,
+              edits.keys.allSatisfy({ sync.paths.contains($0) && ($0.hasSuffix(".java") || $0.hasSuffix(".kt")) }) else {
+            throw IDEError("Sync this project again before checking the refactor.")
+        }
+        let files = args["files"] as? [String:String] ?? [:]
+        guard root.isEmpty ? files.count == paths.count : files.isEmpty else {
+            throw IDEError("The source set changed. Sync again before renaming.")
+        }
+        let workspace = root.isEmpty ? nil : try Workspace(selection: URL(fileURLWithPath:root))
+        let candidate = base.appendingPathComponent("candidate")
+        let classes = base.appendingPathComponent("classes")
+        try fm.createDirectory(at: candidate, withIntermediateDirectories:false)
+        try fm.createDirectory(at: classes, withIntermediateDirectories:false)
+        var size = 0, sources = [String]()
+        func read(_ path: String) throws -> String {
+            if let workspace {
+                let current = try workspace.read(path)
+                guard let expected = sync.versions[path], current["version"] as? String == expected else {
+                    throw IDEError("Source changed on disk. Refresh \(path) and sync again.")
+                }
+                return try current.string("text")
+            }
+            guard let source = files[path], source.utf8.count <= Workspace.maxBytes,
+                  JVMResolutions.version(source) == sync.versions[path] else {
+                throw IDEError("Source changed in the editor. Sync this project again.")
+            }
+            return source
+        }
+        for path in paths {
+            if cancelled { return 130 }
+            _ = try Workspace.parts(path)
+            let original = try read(path)
+            if !path.hasSuffix(".java") && !path.hasSuffix(".kt") { continue }
+            let source = edits[path] ?? original
+            size += source.utf8.count
+            guard size <= 32 * 1024 * 1024, source.utf8.count <= Workspace.maxBytes else {
+                throw IDEError("Open a smaller JVM project to check this refactor.")
+            }
+            let destination = candidate.appendingPathComponent(path)
+            try fm.createDirectory(at:destination.deletingLastPathComponent(), withIntermediateDirectories:true)
+            try Data(source.utf8).write(to:destination, options:.withoutOverwriting)
+            sources.append(destination.path)
+        }
+        // Include test sources. Compile only this private copy, with annotation
+        // processing disabled. Do not run tests, wrappers or project tasks here.
+        let kotlin = sources.contains { $0.hasSuffix(".kt") }
+        let javaSources = sources.filter { $0.hasSuffix(".java") }
+        let dependencies = sync.classpath.map { [$0] } ?? (kotlin ? tools.kotlinRuntime : [])
+        let cp = ([classes.path] + dependencies).joined(separator:":")
+        guard cp.utf8.count <= 128 * 1024 else { throw IDEError("The verification classpath is too long.") }
+        output("Checking the refactor in a temporary copy…\n")
+        if kotlin {
+            let list = try compilerSources(sources, candidate, base, "kotlin")
+            let code = try execute(tools.require("kotlinc"), ["-java-parameters","-classpath",cp,"-d",classes.path]+list, candidate)
+            if code != 0 || cancelled { return cancelled ? 130 : code }
+        }
+        if !javaSources.isEmpty {
+            let list = try compilerSources(javaSources, candidate, base, "java")
+            let code = try execute(tools.require("javac"), ["-encoding","UTF-8","-proc:none","-cp",cp,"-d",classes.path]+list, candidate)
+            if code != 0 || cancelled { return cancelled ? 130 : code }
+        }
+        let code = try indexSources(candidate, base, paths, cp)
+        if code == 0 && workspace != nil {
+            for path in paths {
+                if cancelled { return 130 }
+                _ = try read(path)
+            }
+        }
+        return code
+    }
+    private func indexSources(_ cwd: URL, _ base: URL, _ paths: [String], _ classpath: String) throws -> Int32 {
+        let mixed = paths.contains { $0.hasSuffix(".kt") } && paths.contains { $0.hasSuffix(".java") }
+        for kotlin in [false, true] {
+            if cancelled { return 130 }
+            let files = paths.filter { $0.hasSuffix(kotlin ? ".kt" : ".java") }
+            if files.isEmpty { continue }
+            let inputs = kotlin ? paths.filter { $0.hasSuffix(".kt") || $0.hasSuffix(".java") } : files
+            let result = try resolveMethods(cwd,base,files,inputs,classpath,kotlin,mixed)
+            if result != 0 { return result }
+        }
+        if action == "sync" {
+            let versions = root.isEmpty ?
+                (args["files"] as? [String:String] ?? [:]).mapValues(JVMResolutions.version) :
+                (args["versions"] as? [String:String] ?? [:])
+            JVMResolutions.shared.remember(.init(id:id, root:root, engine:engine, paths:Set(paths),
+                versions:versions, classpath:engine == "gradle" ? classpath : nil))
+        }
+        return 0
+    }
+    private func resolveMethods(_ cwd: URL, _ base: URL, _ files: [String], _ inputs: [String],
+                                _ classpath: String, _ kotlin: Bool, _ mixed: Bool) throws -> Int32 {
+        let name = kotlin ? "Kotlin" : "Java"
+        let compiler = kotlin ? "K2" : "javac"
+        let resource = kotlin ? "ImpulseKotlin.java" : "ImpulseSymbols.java"
+        guard let helper = probe?.deletingLastPathComponent().appendingPathComponent(resource),
+              fm.fileExists(atPath: helper.path) else { throw IDEError("The \(name) symbol resolver is missing.") }
         let workspace = try Workspace(selection:cwd)
-        let versions = args["versions"] as? [String:String] ?? [:]
-        let input = base.appendingPathComponent("sources.txt"), outputFile = base.appendingPathComponent("symbols.json")
+        let versions = action == "sync" ? (args["versions"] as? [String:String] ?? [:]) : [:]
+        let input = base.appendingPathComponent(name+"-sources.txt"), outputFile = base.appendingPathComponent(name+"-symbols.json")
         func encode(_ value: String) -> String { Data(value.utf8).base64EncodedString() }
         var manifest = encode(classpath) + "\n"
-        for path in files {
+        for path in inputs {
             if cancelled { return 130 }
             let file = try workspace.read(path)
             if let version = versions[path], version != (file["version"] as? String) {
                 throw IDEError("Source changed on disk. Refresh \(path) and sync again.")
             }
             manifest += encode(path) + "\t" + encode(try file.string("text")) + "\n"
-            if manifest.utf8.count > 48 * 1024 * 1024 { throw IDEError("Open a smaller Java source root.") }
+            if manifest.utf8.count > 48 * 1024 * 1024 { throw IDEError("Open a smaller \(name) source root.") }
         }
         try Data(manifest.utf8).write(to:input,options:.withoutOverwriting)
-        output("Resolving Java method calls with javac…\n")
-        let status = try execute(tools.require("java"), ["--add-modules","jdk.compiler","-Xmx512m",helper.path,input.path,outputFile.path], cwd)
+        var flags = ["--add-modules","jdk.compiler","-Xmx768m"]
+        if kotlin {
+            guard let jar = tools.kotlinRuntime.first else { throw IDEError("Install the Kotlin SDK to resolve Kotlin calls.") }
+            let lib = URL(fileURLWithPath:jar).deletingLastPathComponent()
+            guard fm.fileExists(atPath:lib.appendingPathComponent("kotlin-compiler.jar").path) else {
+                throw IDEError("Install a complete Kotlin SDK with kotlin-compiler.jar.")
+            }
+            flags += ["-cp",lib.appendingPathComponent("*").path]
+        }
+        output("Resolving \(name) method calls with \(compiler)…\n")
+        let parameters = [helper.path,input.path,outputFile.path] + (mixed ? ["mixed"] : [])
+        let status = try execute(tools.require("java"), flags + parameters, base)
+        if kotlin && status != 0 && !cancelled {
+            output("K2 resolution unavailable. Check Kotlin errors and SDK compatibility (tested with Kotlin 2.2.21). The editor index is still available.\n")
+        }
         guard status == 0, !cancelled else { return cancelled ? 130 : status }
         let attrs = try outputFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
         guard attrs.isRegularFile == true, attrs.isSymbolicLink != true, (attrs.fileSize ?? Int.max) <= 8 * 1024 * 1024,
-              let methods = try JSONSerialization.jsonObject(with:Data(contentsOf:outputFile)) as? [[Any]] else {
-            throw IDEError("Java symbol results are too large or unreadable.")
+              let metadata = try JSONSerialization.jsonObject(with:Data(contentsOf:outputFile)) as? [String:Any],
+              let methods = metadata["methods"] as? [[Any]],
+              let signatures = metadata["signatures"] as? [[Any]] else {
+            throw IDEError("\(name) symbol results are too large or unreadable.")
         }
-        output("Resolved \(methods.count) Java methods across \(files.count) sources.\n")
+        output("Resolved \(methods.count) \(name) declarations across \(files.count) sources.\n")
         flush()
-        event(["event":"symbols","files":files,"methods":methods])
+        var result: [String:Any] = ["event":"symbols","language":name,"files":files,"methods":methods,"signatures":signatures]
+        if mixed {
+            guard let interop = metadata["interop"] as? [String:Any], interop["version"] as? Int == 1,
+                  interop["foreign"] is [[Any]], !kotlin || interop["exports"] is [[Any]] else {
+                throw IDEError("Mixed-source resolution was incomplete. Sync both Java and Kotlin together.")
+            }
+            result["interop"] = interop
+        }
+        event(result)
         return 0
     }
     /// Resolve the actual Gradle file collection including subproject outputs and
@@ -444,7 +621,7 @@ final class JVMJob: @unchecked Sendable {
         let destination = base.appendingPathComponent("model.json")
         var options = argv + ["--no-configuration-cache","--init-script",script.path,
                               "-Dimpulse.model=" + destination.path]
-        let debugging = action == "debug"
+        let debugging = action == "debug" || recording != nil
         if debugging { options.append("-Dimpulse.debugTask=" + task) }
         output(debugging ? "Resolving Gradle launch · \(task)…\n" : "Syncing Gradle sources and classpaths…\n")
         let status = try execute(command, options + [":impulseResolveWorkspace"], cwd)
@@ -467,10 +644,10 @@ final class JVMJob: @unchecked Sendable {
         event(["event":"model", "modules":modules, "jars":jars, "entries":entries.count, "main":entry])
         if !debugging {
             if args["partialIndex"] as? Bool == true {
-                output("Module sync complete. Open a smaller source root to resolve Java calls.\n")
+                output("Module sync complete. Open a smaller source root to resolve Java and Kotlin calls.\n")
                 return 0
             }
-            return try indexJava(cwd,base,paths,classpath)
+            return try indexSources(cwd,base,paths,classpath)
         }
         guard valid(entry) else { throw IDEError("Configure mainClass on Gradle task \(task) or select a Direct entry point.") }
         guard classpath.utf8.count <= 128 * 1024 else { throw IDEError("This runtime classpath is too long for the debugger.") }
@@ -497,7 +674,7 @@ final class JVMJob: @unchecked Sendable {
             argv.insert(wrapper.path, at: 0)
         } else { command = try tools.require("gradle") }
         if args["offline"] as? Bool == true { argv.append("--offline") }
-        if action == "debug" || action == "sync" {
+        if action == "debug" || action == "sync" || recording != nil {
             return try resolveGradle(command, argv, cwd, base, task, paths)
         }
         argv.append(task)

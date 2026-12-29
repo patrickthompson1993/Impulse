@@ -1,0 +1,128 @@
+// Sampling and clocks live in the platform. Cradle defines which measurements
+// can be compared and how the workbench ranks and presents them.
+record Timing {
+    median: number, p95: number, mean: number, minimum: number, maximum: number
+}
+
+// Each observation is the mean time per call in one warmed batch, in ms.
+// Use the nearest rank for p95, and the midpoint of the two middle batches
+// for the median when an even number of batches finished.
+const timing = (batches: number[]) -> Timing -> {
+    let values = batches.filter(value -> value > 0).sortBy(value -> value)
+    let n = values.length
+    return if n == 0 {
+        Timing { median: 0, p95: 0, mean: 0, minimum: 0, maximum: 0 }
+    } else {
+        Timing {
+            median: (values[floor((n - 1) / 2)] + values[floor(n / 2)]) / 2,
+            p95: values[ceil(n * 0.95) - 1],
+            mean: values.sum() / n,
+            minimum: values[0], maximum: values[n - 1]
+        }
+    }
+}
+
+record Reading {
+    cpu: number, observations: number, resident: number, before: number,
+    after: number, collections: number, pause: number, longest: number
+}
+record Memory {
+    cpu: number, resident: number, heap: number, after: number,
+    collections: number, pause: number, longest: number
+}
+
+// A negative reading denotes a missing observation. An idle CPU and a heap
+// with no recorded GC are different from an unavailable measurement.
+const memory = (bins: Reading[]) -> Memory -> {
+    let observations = bins.map(b -> b.observations).sum()
+    let load = bins.map(b -> b.observations * b.cpu).sum()
+    return Memory {
+        cpu: if observations == 0 { -1 } else { 100 * load / observations },
+        resident: bins.reduce((peak, b) -> max(peak, b.resident), -1),
+        heap: bins.reduce((peak, b) -> max(peak, max(b.before, b.after)), -1),
+        after: bins.reduce((last, b) -> if b.after >= 0 { b.after } else { last }, -1),
+        collections: bins.map(b -> b.collections).sum(),
+        pause: bins.map(b -> b.pause).sum(),
+        longest: bins.reduce((peak, b) -> max(peak, b.longest), 0)
+    }
+}
+
+record Hotspot {
+    id: number, name: text, own: number, total: number, count: number,
+    prior: number, local: bool
+}
+record Rank { id: number, share: number, change: number, order: number }
+const percent = (value: number, total: number) -> number ->
+    if total > 0 { 100 * value / total } else { 0 }
+
+// The delta is measured in percentage points of self cost. Comparing raw
+// sample counts would favor whichever recording happened to be shorter.
+const ranking = (rows: Hotspot[], total: number, prior: number, query: text, local: bool, column: text, descending: bool) -> Rank[] -> {
+    let filter = query.lower().trim()
+    let sign = if descending { -1 } else { 1 }
+    return rows.filter(row -> (!local || row.local) && row.name.lower().includes(filter))
+        .map(row -> {
+            let share = percent(row.own, total)
+            let change = share - percent(row.prior, prior)
+            let order = if column == "total" { row.total }
+                else if column == "change" { change }
+                else if column == "count" { row.count }
+                else { row.own }
+            return Rank { id: row.id, share, change, order: sign * order }
+        }).sortBy(row -> row.order)
+}
+
+// Times are integer nanoseconds relative to the start of the first bin.
+// An event crossing a boundary contributes only the portion inside the
+// selection. Concurrent waits on different threads remain independent.
+record WaitEvent {
+    id: number, start: number, duration: number, kind: number, thread: number
+}
+record WaitSpan { id: number, weight: number }
+const blocked = (events: WaitEvent[], start: number, end: number, kind: number, thread: number) -> WaitSpan[] -> {
+    return events.filter(w -> (kind < 0 || w.kind == kind) && (thread == -2 || w.thread == thread)
+            && w.start < end && w.start + w.duration > start)
+        .map(w -> WaitSpan {
+            id: w.id, weight: min(w.start + w.duration, end) - max(w.start, start)
+        }).filter(w -> w.weight > 0)
+        .sortBy(w -> -w.weight)
+}
+
+export { timing, memory, ranking, blocked }
+
+test "time per batch handles unsorted data and empty timer ticks" {
+    let t = timing([5, 1, 2, 0, 4])
+    t.median == 3 && t.mean == 3 && t.p95 == 5 && t.minimum == 1 &&
+        timing([]).median == 0 && timing([7]).p95 == 7
+}
+test "missing heap values are never converted to a measured zero" {
+    let empty = memory([])
+    empty.resident == -1 && empty.cpu == -1 && empty.heap == -1 && empty.collections == 0
+}
+test "load is weighted by samples and GC pauses by observed time" {
+    let m = memory([
+        Reading { cpu: 0.5, observations: 2, resident: 500, before: 250, after: 100, collections: 1, pause: 20, longest: 12 },
+        Reading { cpu: 0, observations: 3, resident: 600, before: -1, after: -1, collections: 0, pause: 0, longest: 0 }
+    ])
+    m.cpu == 20 && m.resident == 600 && m.heap == 250 && m.after == 100 && m.pause == 20 && m.longest == 12
+}
+test "self cost, inclusive work, and project ownership are independent" {
+    let rows = [
+        Hotspot { id: 9, name: "Math.calculate", own: 3, total: 3, count: 1, prior: 2, local: false },
+        Hotspot { id: 2, name: "Motion.calculate", own: 1, total: 4, count: 2, prior: 6, local: true }
+    ]
+    let ranked = ranking(rows, 4, 8, "CaLc", false, "own", true)
+    ranked[0].id == 9 && ranked[0].share == 75 && ranked[0].change == 50 &&
+        ranking(rows, 4, 8, "", false, "total", true)[0].id == 2 &&
+        ranking(rows, 4, 8, "", true, "own", true).length == 1
+}
+test "waits use half-open windows and keep overlapping threads separate" {
+    let waits = [
+        WaitEvent { id: 0, start: 0, duration: 30, kind: 0, thread: 5 },
+        WaitEvent { id: 1, start: 10, duration: 50, kind: 1, thread: 6 },
+        WaitEvent { id: 2, start: 40, duration: 5, kind: 1, thread: 6 }
+    ]
+    let slice = blocked(waits, 20, 40, -1, -2)
+    slice.length == 2 && slice[0].id == 1 && slice[0].weight == 20 && slice[1].weight == 10 &&
+        blocked(waits, 20, 40, 0, -2).length == 1 && blocked(waits, 20, 40, 1, 5).length == 0
+}

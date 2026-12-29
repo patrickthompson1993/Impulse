@@ -86,6 +86,14 @@ const commands: Command[] = [
     Command { id: "jvmSync", title: "Sync JVM project", group: "Run", keys: "", icon: "layers" },
     Command { id: "jvmTasks", title: "Discover Gradle tasks", group: "Run", keys: "", icon: "list" },
     Command { id: "jvmSetup", title: "JDK, Kotlin and Gradle toolchains", group: "Run", keys: "", icon: "knobs" },
+    Command { id: "profiler", title: "CPU, memory and allocation profiler", group: "Run", keys: "", icon: "pulse" },
+    Command { id: "services", title: "Spring Boot endpoints and beans", group: "Tools", keys: "", icon: "nodes" },
+    Command { id: "database", title: "Database explorer and SQL console", group: "Tools", keys: "", icon: "database" },
+    Command { id: "plugins", title: "Manage Cradle plugins", group: "Tools", keys: "", icon: "plugin" },
+    Command { id: "newPlugin", title: "New Cradle plugin…", group: "Tools", keys: "", icon: "plus" },
+    Command { id: "tryPlugin", title: "Test plugin from editor", group: "Tools", keys: "", icon: "test" },
+    Command { id: "inspectProject", title: "Inspect code…", group: "Code", keys: "", icon: "bulb" },
+    Command { id: "inspectPlugin", title: "Inspect file with plugins", group: "Code", keys: "", icon: "bulb" },
     Command { id: "build", title: "Build WebAssembly", group: "Run", keys: "", icon: "box" },
     Command { id: "debug", title: "Debug with Trace Impulse", group: "Run", keys: "F5", icon: "bug" },
     Command { id: "runToCursor", title: "Run to Cursor", group: "Run", keys: "Alt F9", icon: "forward" },
@@ -211,7 +219,11 @@ test "close others protects pinned and selected tabs" {
     dismiss(["app", "test", "lib"], ["lib"], "") == ["app", "test"]
 }
 
-test "menu groups and commands" { menu("").length == 130 && menu("Run").filter(item -> item.id == "jvmSync").length == 1 && menu("Project")[0].id == "new" }
+test "menu groups and commands" { menu("").length == 138 && menu("Run").filter(item -> item.id == "jvmSync").length == 1 && menu("Project")[0].id == "new" }
+test "tools are searchable from the keyboard" {
+    actions("spring boot")[0].id == "services" && actions("sql")[0].id == "database" &&
+    actions("memory")[0].id == "profiler" && actions("manage plugins")[0].id == "plugins"
+}
 test "search does not depend on the order of words" { actions("file new")[0].id == "new" }
 test "an unsupported action has no results" { actions("nothing-here") == [] }
 test "exact matches outrank partial ones" {

@@ -2,7 +2,7 @@
 
 Open the [user guide](../../docs/IDE.md) to start coding. To try changes to the editor itself, select the **IDE core** sample. Edits there run in a separate project. Rebuilding Impulse installs changes to its own behavior.
 
-Both editions use [the same entry point](index.html). The builder checks the Cradle programs and embeds their sources, a compiler compiled to WebAssembly, a numeric editor kernel, the local fonts and the browser host. It also checks the [Pendulum starter](Starter), the [interactive UI kit](../UI) and the [Relay simulation](Relay.cradle). No external editor engine or network connection is required for the example projects.
+All editions use [the same entry point](index.html). The builder checks the Cradle programs and embeds their sources, a compiler compiled to WebAssembly, a numeric editor kernel, the local fonts and the browser host. It also checks the [Pendulum starter](Starter), the [interactive UI kit](../UI) and the [Relay simulation](Relay.cradle). No external editor engine or network connection is required for the example projects.
 
 ## Where to make a change
 
@@ -11,6 +11,9 @@ Both editions use [the same entry point](index.html). The builder checks the Cra
 | Add a menu action or shortcut | [Workbench](Workbench.cradle), [Frame](Frame.cradle) | [panels](host/panels.js), [editor](host/editor.js) |
 | Change token colors or word boundaries | [Language](Language.cradle), [Kernel](Kernel.cradle) | [highlighter](host/highlighter.js), [editor CSS](host/code.css) |
 | Change line editing or refactoring | [Editing](Editing.cradle), [Refactor](Refactor.cradle) | [text buffer](host/buffer.js), [refactor analysis](host/refactor.js) |
+| Build a local extension | [Plugins](Plugins.cradle), [sample plugins](Plugins) | [manager](host/plugins.js), [worker](host/plugin-worker.js), [inspections](host/inspections.js) |
+| Explore Spring and SQL | [Services](Services.cradle) | [workspace](host/services.js) |
+| Record and compare performance | [Profiler](Profiler.cradle) | [profiles](host/profiler.js) |
 | Navigate and save project files | [Navigator](Navigator.cradle), [Projects](Projects.cradle) | [search](host/search.js), [files](host/files.js) |
 | Inspect an execution | [Debugger](Debugger.cradle), [Values](Values.cradle) | [debugger](host/debug.js), [live values](host/values.js) |
 | Change a live preview or its test | [Preview](Preview.cradle), [UI types](../UI/ui.cradle) | [preview](host/preview.js), [website preview](host/site.js) |

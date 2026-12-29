@@ -1,6 +1,7 @@
-"""Build one offline, dependency-free Cradle IDE for browsers and macOS."""
+"""Build one self-contained, offline Cradle IDE for browsers, macOS and Windows."""
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,13 @@ def build(root, dist, cli, compiler=None):
                     (relay / 'analyze.mjs').read_text(encoding='utf-8').replace('export function ', 'function ') +
                     '\nself.onmessage=({data})=>self.postMessage(analyze(data.projects,r=>makeRuntime(data.module).ask(r)))')
     worker = (host / 'bridge.js').read_text(encoding='utf-8') + '\n' + (host / 'worker.js').read_text(encoding='utf-8')
+    plugin_worker = (host / 'bridge.js').read_text(encoding='utf-8') + '\n' + (host / 'plugin-worker.js').read_text(encoding='utf-8')
+    plugins = read(source / 'Plugins', {'.cradle'})
+    for name in plugins:
+        report = run('test', source / 'Plugins' / name)['report']
+        if not report['ok'] or not report['passed']:
+            raise ValueError('Fix plugin tests in ' + name)
+        total += report['passed']
     starters = {'Pendulum': read(initial, {'.cradle', '.md', '.json'})}
     for name in ['Hello', 'Arrows', 'Discovery', 'Objects', 'Latch', 'Parallel', 'Momentum', 'Decisions', 'Orbit']:
         p = examples / (name + '.cradle')
@@ -114,11 +122,22 @@ def build(root, dist, cli, compiler=None):
         data = {'relay': b64(relay.read_bytes()), 'compiler': b64(gzip.compress(binary, compresslevel=6, mtime=0)),
                 'kernel': b64(kernel.read_bytes()), 'modules': modules,
                 'starters': starters, 'worker': worker, 'relayWorker': relay_worker, 'sheet': sheet,
+                'plugins': plugins, 'pluginWorker': plugin_worker,
                 'dynamics': b64(dynamics.read_bytes()), 'shapes': shapes,
                 'guide': (root / 'docs' / 'SYNTAX.md').read_text(encoding='utf-8')}
+    data['sqlite'] = {}
+    for key, name, digest in [
+        ('module', 'sqlite3.mjs', '95029f9310456109eb7bc51e62ff1321ec712b35cd992b5322d0f543e978edd9'),
+        ('wasm', 'sqlite3.wasm', '179b9ead9276152427a51ff88a9e670fb35a13ff432713f9fdf0a4788ecdb3b5')
+    ]:
+        raw = (web / 'sqlite' / name).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError('Check pinned SQLite distribution: ' + name)
+        data['sqlite'][key] = b64(gzip.compress(raw, compresslevel=9, mtime=0))
     if portable:
         licenses = ['NOTICE', 'LICENSE', 'compiler/LICENSE', 'compiler/SHA256SUMS',
                     'compiler/THIRD_PARTY_NOTICES.txt', 'web/fonts/OFL.txt', 'web/icons/LICENSE']
+        licenses.extend(['web/sqlite/LICENSE.md', 'web/sqlite/NOTICE.md'])
         data['notices'] = {name: b64(gzip.compress((root / name).read_bytes(), compresslevel=9, mtime=0))
                            for name in licenses}
     data['fileIcons'] = json.loads((web / 'icons/files.json').read_text(encoding='utf-8'))
@@ -127,7 +146,8 @@ def build(root, dist, cli, compiler=None):
     scripts = ['bridge', 'dom', 'glyphs', 'runtime', 'documents', 'highlighter', 'buffer',
                'editor', 'completion', 'templates', 'refactor', 'debug', 'relay', 'diff', 'files', 'panels',
                'search', 'navigation', 'hierarchy', 'code', 'profiles', 'runner', 'values', 'merge', 'version', 'conflict', 'repository', 'remotes', 'github', 'relay-local', 'connections', 'console', 'themes', 'preferences',
-               'preview', 'site', 'jvm-index', 'jvm', 'terminal-buffer', 'terminal', 'start']
+               'preview', 'site', 'jvm-index', 'jvm', 'terminal-buffer', 'terminal',
+               'services', 'profiler', 'inspections', 'plugins', 'start']
     js = '\n;\n'.join(['"use strict";', 'const EMBED=' + pack(data), (web / 'zip.js').read_text(encoding='utf-8'),
                         'const relayEvidence=(()=>{\n' + evidence + '\nreturn {summary,impact,comparison}})()',
                         'const renderKit = (() => {\n' + surfaces +
@@ -140,7 +160,8 @@ def build(root, dist, cli, compiler=None):
     html = html.replace('</html>', '<!-- Material Icon Theme 5.41.0\n' + icon_notice + ' -->\n</html>')
     # Parse exactly the script that the browser will load. Fail before replacing
     # the last known-good app if any host module contains invalid JavaScript.
-    for label, script in [('workbench', '(()=>{\n' + js + '\n})();'), ('worker', worker), ('relay worker', relay_worker)]:
+    for label, script in [('workbench', '(()=>{\n' + js + '\n})();'), ('worker', worker),
+                          ('relay worker', relay_worker), ('plugin worker', plugin_worker)]:
         syntax = subprocess.run(['node', '--check'], input=script, text=True, encoding='utf-8', capture_output=True)
         if syntax.returncode:
             raise ValueError(f'Invalid Impulse {label} script.\n' + syntax.stderr[:1400])

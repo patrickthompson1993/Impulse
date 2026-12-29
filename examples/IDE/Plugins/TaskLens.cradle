@@ -1,0 +1,48 @@
+// Build an interactive tool window from plain Cradle data.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record PanelRow { label: text, value: text, line: number, progress: number }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "task-lens", name: "Task Lens", version: "1.0.0",
+    description: "Find TODO, FIXME and DONE markers in the current file. Select a task to jump to its line.",
+    language: "*", actions: [
+        Action { id: "tasks", title: "Show tasks", kind: "panel" }
+    ]
+}
+
+const task = (line: text, i: number) -> PanelRow -> {
+    let label = if line.includes("FIXME") { "Fix" } else {
+        if line.includes("TODO") { "To do" } else {
+            if line.includes("DONE") { "Done" } else { "" }
+        }
+    }
+    return PanelRow { label, value: line.trim(), line: i + 1, progress: -1 }
+}
+
+const panel = (action: text, source: text, language: text) -> PanelRow[] -> {
+    let tasks = source.split("\n").map((line, i) -> task(line, i)).filter(row -> row.label != "")
+    let done = tasks.filter(row -> row.label == "Done").length
+    let count = tasks.length
+    let suffix = if count > 199 { " · first 199 shown" } else { "" }
+    let header = PanelRow {
+        label: language, value: text(done) + " of " + text(count) + " complete" + suffix, line: 0,
+        progress: if count == 0 { 0 } else { done / count }
+    }
+    return [header].concat(tasks.take(199))
+}
+
+export { manifest, panel }
+
+test "task lines link to the original file" {
+    let rows = panel("tasks", "// TODO reindex\n\n  // FIXME sort\n// DONE parse", "Cradle")
+    return rows.length == 4 && rows[2].line == 3 && rows[2].label == "Fix" &&
+        rows[0].value == "1 of 3 complete" && rows[0].progress == 1 / 3
+}
+test "empty file has a zero summary" {
+    let rows = panel("tasks", "", "Text")
+    return rows.length == 1 && rows[0].line == 0 && rows[0].progress == 0
+}

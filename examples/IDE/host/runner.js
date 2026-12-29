@@ -73,6 +73,10 @@ function diagnostic(error,context){
     message:error?.message||'The compiler could not check this program.',code:error?.code||'PROJECT'}
 }
 async function checkProject(force=false){
+  try{return await checkSources(force)}
+  finally{if(!S.pending)plugins.schedule()}
+}
+async function checkSources(force){
   clearTimeout(repairTimer)
   clearTimeout(checkTimer)
   const token=++S.checkToken,path=activePath(),started=performance.now()

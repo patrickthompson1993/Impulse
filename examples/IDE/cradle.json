@@ -13,6 +13,9 @@
     "values": "Values.cradle",
     "terminal": "Terminal.cradle",
     "jvm": "JVM.cradle",
-    "preview": "Preview.cradle"
+    "preview": "Preview.cradle",
+    "plugins": "Plugins.cradle",
+    "services": "Services.cradle",
+    "profiler": "Profiler.cradle"
   }
 }

@@ -97,6 +97,7 @@ private final class Session {
                 switch op {
                 case "verifyRoot": try current.checkRoot(); return [:]
                 case "read": return try current.read(args.string("path"))
+                case "readBatch": return try current.readBatch(args["paths"] as? [String] ?? [])
                 case "save": return try current.save(args)
                 case "stat": return try current.metadata(args.string("path"))
                 case "mkdir": return try current.makeFolder(args.string("path"))
@@ -130,6 +131,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
     let page: URL
     weak var window: NSWindow?
     private var activeRoot = ""
+    private let serviceTools = ImpulseServices()
+    private let profilerTools = ImpulseProfiler()
     private var trustedRoot: String?
     private var relay: RelaySession?
     private var jvmJob: JVMJob?
@@ -400,6 +403,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     func closeProcesses() {
+        serviceTools.close()
+        profilerTools.close()
         for grant in remoteAccess.values {grant.revoke()}
         remoteAccess.removeAll()
         relay?.close()
@@ -617,6 +622,11 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         case "openFolder", "openFile": pick(op == "openFolder", reply)
         case "relay": relayAction(args,reply)
         case "jvmTools": reply(JVMTools().available, nil)
+        case "profile":
+            profilerTools.handle(args, window: window, testing: testing, reply: reply)
+        case "services":
+            serviceTools.handle(args, activeRoot: activeRoot, trusted: trustedRoot == activeRoot,
+                                window: window, testing: testing, reply: reply)
         case "shellStart":
             do { try startTerminal(args, reply) }
             catch { reply(nil, error.localizedDescription) }
@@ -678,7 +688,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
             session.submit(op, args, done: answer(reply))
         case "gitOverview", "gitHistory", "gitPlan", "gitReview", "gitHunks", "gitApplyHunk", "gitConflict",
              "gitBranches", "gitCompare", "gitInspect", "gitBlame",
-             "workspace", "read", "save", "stat", "mkdir", "move", "trash", "restore",
+             "workspace", "read", "readBatch", "save", "stat", "mkdir", "move", "trash", "restore",
              "check", "test", "build", "gitStatus", "gitDiff", "gitLog", "stage", "unstage", "commit":
             session.submit(op, args, done: answer(reply))
         default: reply(nil, "Unknown Impulse operation.")

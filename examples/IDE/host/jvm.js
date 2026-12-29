@@ -5,6 +5,20 @@ const jvm=(()=>{
   let db=none(),job=null,last=null,paused=null,model=null,semantic=null,config={},tools=null,version=0
   let nativeErrors=[],verified=-1,tasks=[],testResults=[],skipped=0,readFailed=false
   const watched=new Set()
+  const dirtySources=new Set()
+  let listingChanged=true,indexedSpace=null,indexStats=null,progress=null,lastFailures=[],directorySize=0
+  // Keep room for the editor and one unpublished index while a refresh is in
+  // flight. Budget token objects as well as text. Compact generated Java can
+  // have many more tokens per MiB than a typical application.
+  const fileLimit=10000,unitLimit=32*1024*1024,tokenLimit=2500000,batchSize=64
+  // Yield to ordinary timers too. A chain of high-priority scheduler.yield
+  // continuations can starve a queued edit check through the entire scan.
+  const yieldIndex=()=>new Promise(resolve=>setTimeout(resolve,0))
+  function changed(doc){
+    if(isJvm(doc.path))dirtySources.add(doc.path)
+  }
+  function refreshListing(){listingChanged=true}
+  const symbols=path=>db.files.get(path)?.symbols||[]
   let inline=new Map(),previous=new Map()
   function selectFrame(index){
     const f=paused?.frames[index]
@@ -23,7 +37,7 @@ const jvm=(()=>{
   }
   const annotations=path=>paused&&job.generation===S.generation?inline.get(path):undefined
   const debugCommands=['runToCursor','stepOver','stepOut','stepInto','stepBack','stop']
-  const commands=['run','check','test','configure','debug','build','rename','format','liveValues','types','arrows','extractVariable','inlineConstant','extractFunction','eval',...debugCommands]
+  const commands=['run','check','test','configure','debug','build','rename','changeSignature','format','liveValues','types','arrows','extractVariable','inlineConstant','extractFunction','eval',...debugCommands]
   const handles=id=>['jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace'].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
   const partial=()=>!!(skipped||S.space?.truncated)
   const status=()=>job?'Running…':partial()?'Partial index':verified===S.generation?'Compiled':'Indexed'
@@ -37,49 +51,148 @@ const jvm=(()=>{
     for(const pane of S.panes)pane.refresh()
   }
   async function unmount(){
+    job?.finish?.(null)
     if(job)await host.request('jvmCommand',{id:job.id,command:'stop'}).catch(()=>{})
     watched.clear();inline.clear();previous.clear()
+    dirtySources.clear();listingChanged=true;indexedSpace=null;indexStats=null;lastFailures=[];progress=null
     db=none();job=null;last=null;paused=null;model=null;semantic=null;config={};nativeErrors=[];verified=-1;tasks=[];testResults=[];skipped=0;readFailed=false
   }
   function connectMethods(){
-    const packet=semantic
-    if(!packet||packet.generation!==S.generation||partial()){semantic=null;delete db.javac;return}
-    jvmIndex.bindMethods(db,packet,()=>packet===semantic&&packet.generation===S.generation)
+    const snapshot=semantic
+    if(!snapshot||snapshot.generation!==S.generation||partial()){
+      semantic=null;delete db.javac;delete db.k2;return
+    }
+    for(const packet of snapshot.packets){
+      const table=packet.language==='Kotlin'?db.k2:db.javac
+      if(!table?.current())jvmIndex.bindMethods(db,packet,()=>snapshot===semantic&&snapshot.generation===S.generation)
+    }
+  }
+  function showIndexProgress(){
+    const slot=document.querySelector('.jvmIndex')
+    if(!slot)return
+    if(progress?.ticket===S.checkToken){
+      const pending=progress
+      // Keep the same button between progress updates. A replacement between
+      // pointer-down and pointer-up would swallow a pause click.
+      if(slot.dataset.ticket!==String(pending.ticket)){
+        slot.dataset.ticket=String(pending.ticket)
+        const pause=button('Pause',()=>{pending.pause=true;pause.disabled=true},'soft','pause')
+        slot.replaceChildren(small(''),grow(),pause)
+      }
+      slot.firstElementChild.textContent='Indexing '+pending.done+' / '+pending.total+' files'
+      return
+    }
+    delete slot.dataset.ticket
+    slot.replaceChildren()
+    if(indexStats){
+      const st=indexStats
+      slot.append(small((st.full?'Project index':'Incremental')+' · '+st.updated+' updated · '+st.reused+
+        ' unchanged · '+st.ms.toFixed(1)+' ms'))
+      if(skipped)slot.append(grow(),button(st.paused?'Resume':'Retry index',()=>{
+        refreshListing();return checkProject()
+      },'soft','layers'))
+    }
   }
   async function check(ticket,path,started){
-    const space=S.space,files=new Map()
-    // Find the build before filling the index with sources in early subprojects.
-    const roots=[],remaining=[]
-    for(const p of space.docs.keys())if(p!==path&&isJvm(p)){
-      if(/^(settings|build)\.gradle(\.kts)?$/.test(p))roots.push(p)
-      else remaining.push(p)
-    }
-    const paths=[path,...roots,...remaining]
-    let bytes=0,lastYield=started,omitted=0
-    const failed=[]
-    for(const p of paths){
-      if(ticket!==S.checkToken)return false
-      try{
-        const buffer=space.docs.get(p)
-        if(p!==path&&(files.size>=1800||bytes+(buffer.size||0)>8*1024*1024)){omitted++;continue}
-        const d=buffer.loaded?buffer:await loadDoc(p,space)
-        if(ticket!==S.checkToken)return false
-        bytes+=d.source.length
-        if(bytes>8*1024*1024&&p!==path){omitted++;continue}
-        files.set(p,jvmIndex.index(d))
-        if(performance.now()-lastYield>18&&paths.length>10){
-          await new Promise(resolve=>setTimeout(resolve,0));lastYield=performance.now()
+    const space=S.space,generation=S.generation
+    const current=()=>ticket===S.checkToken&&space===S.space&&generation===S.generation
+    const edits=new Set(dirtySources)
+    edits.add(path)
+    let full=listingChanged||space!==indexedSpace||directorySize!==space.docs.size||!db.files.has(path)
+    let lastYield=started,updated=0,reused=0,paused=indexStats?.paused||false
+    let failed=lastFailures,omitted=skipped-failed.length
+    if(!current())return false
+    progress=null
+    if(!full){
+      // Stage changes before touching the published index. A newer check may
+      // supersede this one as the user types or changes projects.
+      const staged=[]
+      let units=db.units,tokens=db.tokens
+      for(const p of edits){
+        const d=space.docs.get(p),old=db.files.get(p)
+        if(!d?.loaded||!old){full=true;break}
+        if(old.rev===d.rev&&db.sources[p]===d.source)continue
+        const file=jvmIndex.index(d)
+        units+=d.source.length-db.sources[p].length
+        tokens+=file.tokens.length-old.tokens.length
+        staged.push([p,file,d.source])
+        if(performance.now()-lastYield>6){
+          await yieldIndex();lastYield=performance.now()
+          if(!current())return false
         }
-      }catch(e){failed.push({path:p,start:0,end:1,line:1,code:'INDEX',message:errorText(e)})}
+      }
+      if(units>unitLimit||tokens>tokenLimit)full=true
+      if(!full){
+        for(const [p,file,source] of staged)if(jvmIndex.update(db,p,file,source))updated++
+        reused=db.files.size-updated
+      }
     }
-    if(ticket!==S.checkToken)return false
+    if(full){
+      const next=none(),roots=[],remaining=[]
+      // Load the active source and root build first. A saved Gradle build
+      // can still operate when a project is too large for the local index.
+      for(const p of space.docs.keys())if(p!==path&&isJvm(p)){
+        if(/^(settings|build)\.gradle(\.kts)?$/.test(p))roots.push(p)
+        else remaining.push(p)
+      }
+      const paths=[path,...roots,...remaining]
+      const work=progress={ticket,done:0,total:paths.length,pause:false}
+      if(paths.length>batchSize)showIndexProgress()
+      failed=[];omitted=0
+      let published=started
+      for(let i=0;i<paths.length;i+=batchSize){
+        if(!current())return false
+        if(work.pause||next.files.size>=fileLimit||next.units>=unitLimit||next.tokens>=tokenLimit){
+          omitted+=paths.length-i;break
+        }
+        const batch=paths.slice(i,i+batchSize),missing=[]
+        for(const p of batch){
+          const d=space.docs.get(p)
+          if(!d?.loaded&&(p===path||next.units+(d?.size||0)<=unitLimit))missing.push(p)
+        }
+        const errors=new Map()
+        if(missing.length){
+          const results=typeof loadDocs==='function'?await loadDocs(missing,space):
+            await Promise.allSettled(missing.map(p=>loadDoc(p,space)))
+          if(!current())return false
+          results.forEach((r,k)=>{if(r.status==='rejected')errors.set(missing[k],r.reason)})
+        }
+        for(const p of batch){
+          work.done++
+          try{
+            if(errors.has(p))throw errors.get(p)
+            const d=space.docs.get(p)
+            if(p!==path&&(work.pause||!d?.loaded||next.files.size>=fileLimit||
+              next.units+d.source.length>unitLimit||next.tokens>=tokenLimit)){omitted++;continue}
+            const file=jvmIndex.index(d)
+            if(p!==path&&next.tokens+file.tokens.length>tokenLimit){omitted++;continue}
+            jvmIndex.update(next,p,file,d.source)
+            if(file===db.files.get(p))reused++
+            else updated++
+          }catch(e){failed.push({path:p,start:0,end:1,line:1,code:'INDEX',message:errorText(e)})}
+          const now=performance.now()
+          if(now-lastYield>6){
+            if(now-published>100){showIndexProgress();published=now}
+            await yieldIndex();lastYield=performance.now()
+            if(!current())return false
+          }
+        }
+      }
+      if(!current())return false
+      paused=work.pause&&omitted>0
+      db=next
+    }
+    progress=null
+    listingChanged=false;indexedSpace=space;directorySize=space.docs.size
+    dirtySources.clear();lastFailures=failed
+    indexStats={full,updated,reused,paused,files:db.files.size,ms:performance.now()-started}
     const changed=S.context?.key!==configId()
     if(changed){
       S.debugger?.sync({symbols:[],revision:null,files:{}})
       S.lastGood=null;S.repl=[];S.replKey=null;S.result=null;S.trace=null;S.usages=[];pinnedRun=null
     }
-    db=jvmIndex.combine(files);version++;skipped=omitted+failed.length;readFailed=!!failed.length;connectMethods()
-    const sources=Object.fromEntries([...files.keys()].map(p=>[p,space.docs.get(p).source]))
+    version++;skipped=omitted+failed.length;readFailed=!!failed.length;connectMethods()
+    const sources=db.sources
     S.context={path,key:configId(),byName:{},byPath:{},files:{},sources,generation:S.generation,language:'jvm'}
     S.symbols=db.symbols
     S.targets=[...new Set(db.entries.map(d=>d.name))]
@@ -94,6 +207,11 @@ const jvm=(()=>{
     return !S.problems.length
   }
   function complete(doc,offset){return jvmIndex.complete(db,doc,offset)}
+  async function ensureCurrent(){
+    const space=S.space,path=activePath()
+    if(S.pending||S.context?.key!==configId()||S.context?.generation!==S.generation)await checkProject()
+    return space===S.space&&path===activePath()&&!S.pending&&S.context?.key===configId()&&S.context.generation===S.generation
+  }
   function codeBlock(path,text){
     const node=el('pre','fragment'),doc=new EditBuffer(path,text)
     jvmIndex.index(doc)
@@ -105,11 +223,36 @@ const jvm=(()=>{
   }
   async function symbol(id){
     const doc=current(),point=S.active.range().start
-    if(S.pending||S.context?.key!==configId())await checkProject()
+    if(!await ensureCurrent())return
     const file=db.files.get(doc.path)
     if(doc!==current()||!file)return
     const {token:word,locations,resolved}=jvmIndex.locate(db,file,point)
     if(!locations.length)return notify('Select a declaration or a use from the indexed project.')
+    const signature=id==='changeSignature',refactor=signature||id==='rename'
+    if(refactor&&partial())throw Error('The project index is incomplete. Open a smaller source root before refactoring.')
+    if(signature&&!supportsHost('jvm'))throw Error('Change Signature needs the Java or Kotlin compiler. Open this project in Impulse for Mac.')
+    if(refactor&&locations.some(d=>['method','parameter','variable'].includes(d.kind))){
+      const compiler=file.style.java?'javac':'K2',table=file.style.java?db.javac:db.k2
+      const ambiguous=locations.some(d=>d.kind==='method')&&(db.names.get(word.v)||[]).filter(s=>s.kind==='method').length>1
+      const mode=cr('jvm.renameMode',!!supportsHost('jvm'),!!table?.current(),!!resolved,!!resolved?.rename,ambiguous)
+      if(mode==='sync'){
+        const generation=S.generation
+        const info=gradle()?'Gradle will build the project to resolve its dependencies.':'The compiler will resolve references in this project.'
+        if(!await confirmDialog(signature?'Resolve calls before changing the signature?':'Resolve references before renaming?',info+' Impulse will check the edits in a temporary copy.','Sync and continue'))return
+        if(doc!==current()||generation!==S.generation)return
+        return launch('sync',null,0,async()=>{
+          if(doc===current()&&generation===S.generation&&point===S.active.range().start){
+            const synced=file.style.java?db.javac:db.k2
+            if(!synced?.current())throw Error('The compiler could not resolve these sources. Check the JVM output.')
+            return symbol(id)
+          }
+        })
+      }
+      if(mode==='unsafe')throw Error(resolved?.mixed?'Java and Kotlin share this project. Review cross-language references before editing.':
+        resolved?'This declaration may be inherited, annotated or used externally. Review its references before editing.':
+        compiler+' could not safely resolve every use of this name. Review its references before editing.')
+      if(mode==='ambiguous')throw Error('Several methods share that name. Use Sync JVM project on Mac to resolve overloads.')
+    }
     if(locations.length>1){
       const list=box('modalBody stack',small('Several declarations match. Choose one to open it.'))
       for(const d of locations)list.append(button(d.signature+' · '+d.path+':'+d.line,()=>{closeDialog();return navigate(location(d))},'choice','function'))
@@ -119,32 +262,27 @@ const jvm=(()=>{
     if(id==='definition')return navigate(location(target))
     if(id==='references'){
       S.usages=sites;showPanel('bottom','usages',true)
-      notify((resolved?'javac · ':'Project index · ')+sites.length+' matching locations including the declaration.')
+      notify((resolved?resolved.compiler+' · ':'Project index · ')+sites.length+' matching locations including the declaration.')
       return
     }
+    if(signature){
+      if(target.kind!=='method'||target.runnable||target.junit)throw Error('Select a regular method or function name.')
+      return signatureEditor(jvmIndex.signatureInfo(db,resolved))
+    }
     if(id==='rename'){
-      if(partial())throw Error('The project index is incomplete. Open a smaller source root before renaming.')
       if(!['variable','method','parameter'].includes(target.kind)||target.runnable||target.junit)
         throw Error('Choose a local variable, parameter or non-entry method. Rename types and files together in the project tree.')
       if(!sites.length||!sites.some(s=>s.path===file.path&&s.start===word.start))throw Error('This reference is ambiguous. Rename from its declaration.')
-      if(target.kind==='method'){
-        if(resolved&&!resolved.rename)throw Error('This method may have external, inherited, annotated or Kotlin uses. Review the references before editing it.')
-        if(target.path.endsWith('.java')&&db.javac?.current()&&!resolved)throw Error('This call was not resolved by javac. Check its declaration before renaming.')
-        if(!resolved&&db.names.get(word.v).filter(s=>s.kind==='method').length>1)
-          throw Error('Several methods share that name. On Mac, choose Sync JVM project to resolve Java overloads.')
-      }
-      const generation=S.generation
-      const replacement=await promptDialog('Rename '+word.v,'Preview '+sites.length+(resolved?' javac locations':' indexed matches')+' · compile to verify',word.v,'Review')
-      if(generation!==S.generation||!replacement||replacement===word.v)return
+      const generation=S.generation,space=S.space
+      const message=resolved?' '+resolved.compiler+' locations · compile before preview':' indexed matches · text preview only'
+      const replacement=await promptDialog('Rename '+word.v,'Preview '+sites.length+message,word.v,'Review')
+      if(space!==S.space||generation!==S.generation||!replacement||replacement===word.v)return
       if(!/^[A-Za-z_]\w*$/.test(replacement)||file.style.keywords.has(replacement)||db.names.has(replacement))
         throw Error('Use a new, unambiguous identifier.')
-      const edits=Object.create(null)
-      for(const s of sites.reverse()){
-        const text=edits[s.path]??S.space.docs.get(s.path).source
-        if(text.slice(s.start,s.end)!==word.v)throw Error('The index changed. Check the project and repeat the rename.')
-        edits[s.path]=text.slice(0,s.start)+replacement+text.slice(s.end)
-      }
-      return previewFiles('Rename '+word.v+' to '+replacement,edits)
+      const title='Rename '+word.v+' to '+replacement
+      const proposal=jvmIndex.renamePlan(db,target,sites,replacement)
+      if(!resolved)return previewFiles(title,proposal.edits)
+      return checkedPreview(title,proposal,resolved)
     }
     const source=S.space.docs.get(target.path)
     const fragment=source.source.slice(source.starts[target.line-1],Math.min(target.end,source.starts[target.line-1]+3200))
@@ -152,6 +290,120 @@ const jvm=(()=>{
       codeBlock(target.path,id==='documentation'?target.signature:fragment),label('Indexed locations'))
     for(const s of sites.slice(0,50))list.append(button(s.path+' · '+s.line,()=>{closeDialog();return navigate(s)},'choice','link'))
     modal(target.name,list)
+  }
+  function signatureEditor(info){
+    const {parameters,target,kotlin,calls,types,binding}=info
+    const title='Change signature · '+target.word
+    const rows=box('signatureRows'),sample=el('code','signatureSample'),error=span('danger')
+    error.setAttribute('role','alert')
+    const preview=button('Preview changes',review,'primary','diff')
+    const add=button('Add parameter',insert,'secondary','plus')
+    const reset=button('Reset',()=>{items=parameters.slice();render()},'textBtn')
+    const values={int:'0',long:'0L',float:'0.0f',double:'0.0',boolean:'false',string:'""'}
+    let items=parameters.slice(),serial=0
+    const name=p=>p.index===-1?p.input.value.trim()||'new parameter':p.name
+    function describe(){
+      error.textContent=''
+      sample.textContent=target.word+'('+items.map(p=>p.index===-1?cr('jvm.parameterText',kotlin,name(p),p.type.value):p.text).join(', ')+')'
+      preview.disabled=items.length===parameters.length&&items.every((p,i)=>p.index===i)
+      add.disabled=items.length>=128
+    }
+    function insert(){
+      const suffix=' '+(++serial)
+      const input=field('New parameter name'+suffix,'','Name')
+      const literal=field('Value at every call'+suffix,'0','Call value')
+      const type=dropdown('Type of new parameter'+suffix,types,types[0],value=>{
+        literal.value=values[value.toLowerCase()]
+        describe()
+      })
+      input.oninput=literal.oninput=describe
+      items.push({index:-1,input,type,literal})
+      render()
+      input.focus()
+    }
+    function move(i,by){
+      if(i+by<0||i+by>=items.length)return
+      const [item]=items.splice(i,1)
+      items.splice(i+by,0,item)
+      render()
+      rows.children[i+by].focus()
+    }
+    function render(){
+      rows.replaceChildren()
+      items.forEach((p,i)=>{
+        const up=ib('Move '+name(p)+' up','up',()=>move(i,-1))
+        const down=ib('Move '+name(p)+' down','down',()=>move(i,1))
+        const remove=ib('Remove '+name(p),'trash',()=>{items.splice(i,1);render()})
+        up.disabled=!i;down.disabled=i===items.length-1
+        if(p.used){remove.disabled=true;remove.title='This parameter is used in the body.'}
+        const content=p.index===-1?box('jvmSignatureInputs',p.input,p.type,p.literal):el('code','',p.text)
+        const item=box('signatureRow jvmSignatureRow',span('muted',String(i+1)),content,up,down,remove)
+        item.tabIndex=0
+        item.onkeydown=e=>{
+          if(e.altKey&&['ArrowUp','ArrowDown'].includes(e.key)){
+            e.preventDefault();move(i,e.key==='ArrowUp'?-1:1)
+          }else if(e.key==='Enter'&&!e.isComposing&&e.target.tagName==='INPUT'&&!preview.disabled){
+            e.preventDefault();preview.click()
+          }
+        }
+        rows.append(item)
+      })
+      describe()
+    }
+    async function review(){
+      let proposal
+      try{
+        proposal=jvmIndex.signaturePlan(db,info,items.map(p=>p.index===-1?
+          {index:-1,name:p.input.value.trim(),type:p.type.value,literal:p.literal.value.trim()}:{index:p.index}))
+      }catch(e){error.textContent=errorText(e);return}
+      closeDialog()
+      await checkedPreview(title,proposal,binding)
+    }
+    render()
+    const count=calls.length+' call'+(calls.length===1?'':'s')
+    const policy=kotlin?'Calls keep their evaluation order with named arguments.':'Java reorders only simple values without side effects.'
+    modal(title,box('modalBody signatureBody jvmSignatureBody',
+      row(span('muted',target.path),grow(),small(binding.compiler+' · '+count)),sample,rows,
+      row(add,grow(),small(keys('Alt ArrowUp')+' / '+keys('Alt ArrowDown')+' to reorder')),
+      small(policy+' New values must be literals. Only unused parameters can be removed.'),
+      span('signatureWarning','Review callers outside the project before saving.'),error),
+      box('modalFoot',reset,grow(),button('Cancel',closeDialog,'secondary'),preview),'signatureDialog')
+    if(items.length)rows.children[0].focus()
+    else add.focus()
+  }
+  async function checkedPreview(title,proposal,resolved){
+    const snapshot=semantic,space=S.space,generation=S.generation
+    await verifyRefactor(proposal,snapshot)
+    const fresh=()=>space===S.space&&generation===S.generation&&snapshot===semantic&&
+      !partial()&&snapshot.paths.every(path=>!space.docs.get(path)?.external)
+    if(!fresh())throw Error('Source changed. Sync the project and repeat the refactor.')
+    const evidence=resolved.compiler+' · compiled and confirmed '+resolved.sites.length+' locations · tests not run'
+    return previewFiles(title,proposal.edits,{evidence,commit:pairs=>{
+      if(!fresh())throw Error('Source changed. Check the refactor again.')
+      applyBatch(pairs,title)
+    }})
+  }
+  async function verifyRefactor(proposal,snapshot){
+    if(job)throw Error('Stop the current JVM process before checking a refactor.')
+    if(!snapshot||snapshot.generation!==S.generation||partial())
+      throw Error('The project changed. Sync again before refactoring.')
+    const {generation,paths,engine}=snapshot
+    const spec={id:crypto.randomUUID(),action:'verify',baseId:snapshot.id,root:root(),paths,engine,edits:proposal.edits}
+    if(!spec.root)spec.files=Object.fromEntries(paths.map(path=>[path,S.space.docs.get(path).source]))
+    let finish
+    const completed=new Promise(resolve=>{finish=resolve})
+    job=last={id:spec.id,spec,text:'',started:performance.now(),generation,title:proposal.expectedCalls?'Check signature':'Check rename',finish}
+    showPanel('bottom','jvm',true);renderBar();statusBar()
+    try{await host.request('jvmStart',spec)}
+    catch(e){
+      if(job?.id===spec.id){last.text=errorText(e);last.code=1;job=null;refresh()}
+      throw e
+    }
+    const done=await completed
+    if(!done||done.code===130)throw Error('Refactor cancelled. Sources are unchanged.')
+    if(done.code!==0)throw Error('The proposed edits did not compile. Sources are unchanged. See JVM output for details.')
+    if(!jvmIndex.matchesCandidate(proposal,done.packets))
+      throw Error('The compiler could not confirm every reference and argument after editing. Sources are unchanged.')
   }
   async function format(){
     const doc=current(),file=jvmIndex.index(doc),lines=[],size=S.prefs.indent
@@ -291,8 +543,8 @@ const jvm=(()=>{
       return command(step)
     }
     if(!isJvm(activePath()))return setup()
-    if(S.pending||S.context?.key!==configId())await checkProject()
-    if(id==='rename')return symbol(id)
+    if(!await ensureCurrent())return
+    if(id==='rename'||id==='changeSignature')return symbol(id)
     if(id==='format')return format()
     if(id==='configure')return configure()
     if(id==='liveValues')return showPanel('bottom','debug',true)
@@ -304,12 +556,25 @@ const jvm=(()=>{
     if(name&&db.symbols.some(s=>s.name===name))S.selected=name
     return launch(id)
   }
-  async function launch(action,task){
+  async function runGradle(action,task){
+    if(!['run','debug'].includes(action)||!/^:?(?:[\w.-]+:)*bootRun$/.test(task))
+      throw Error('Choose a Gradle bootRun task to run or debug.')
+    if(!isJvm(activePath()))throw Error('Open a JVM source or build file first.')
+    if(!await ensureCurrent())return
+    if(!gradle())throw Error('Select Gradle in the JVM run configuration to start Spring Boot.')
+    return launch(action,task)
+  }
+  async function launch(action,task,profileSeconds=0,afterSync=null){
     if(job)throw Error('Stop the current JVM process before starting another.')
     if(!isJvm(activePath()))return setup()
-    if(S.pending)await checkProject()
+    if(!await ensureCurrent())return
+    if(job)throw Error('Stop the current JVM process before starting another.')
     if(action==='tasks'&&!db.gradle)throw Error('Open a project with build.gradle or build.gradle.kts.')
     const target=selected(),spec=plan(action,target,task)
+    if(profileSeconds){
+      if(action!=='run'||!supportsHost('jvm'))throw Error('JVM profiling requires Impulse for Mac.')
+      spec.profileSeconds=profileSeconds
+    }
     if(partial()){
       if(readFailed)throw Error('A source could not be read. Check Problems and refresh the project before building.')
       if(!cr('jvm.canBuildPartial',spec.engine,!!spec.root,readFailed))
@@ -334,9 +599,9 @@ const jvm=(()=>{
       spec.files=Object.fromEntries([...db.files.keys()].map(p=>[p,space.docs.get(p).source]))
     }
     if(space!==S.space||generation!==S.generation||job)return
-    if(action==='sync'){model=null;semantic=null;delete db.javac}
+    if(action==='sync'){model=null;semantic=null;delete db.javac;delete db.k2}
     spec.id=crypto.randomUUID()
-    job=last={id:spec.id,spec,debug:action==='debug',text:'',started:performance.now(),generation,title:spec.engine==='gradle'&&!['debug','sync'].includes(action)?'Gradle · '+spec.task:spec.label}
+    job=last={id:spec.id,spec,debug:action==='debug',text:'',afterSync,started:performance.now(),generation,title:spec.engine==='gradle'&&!['debug','sync'].includes(action)?'Gradle · '+spec.task:spec.label}
     previous.clear();inline.clear();paused=null;nativeErrors=[];S.currentLine=null;S.problems=[...db.problems];verified=-1
     if(action==='test')testResults=[]
     showPanel('bottom',job.debug?'debug':'jvm',true);renderBar();statusBar()
@@ -512,17 +777,27 @@ const jvm=(()=>{
       }
       refresh();return
     }
-    if(e.event==='symbols'){job.symbols=e;return}
+    if(e.event==='profile'&&job.spec.profileSeconds){job.profile=e.report;return}
+    if(e.event==='symbols'){(job.packets??=[]).push(e);return}
     if(e.event==='model'){job.model=e;return}
     if(e.event==='test'){testResults.push(e);return}
     if(e.event==='end'){
       const done=job
       job=null;paused=null;S.currentLine=null;done.code=e.code;done.ms=performance.now()-done.started
       if(e.message)done.text+='\n'+e.message+'\n'
+      if(done.spec.action==='verify'){
+        // These diagnostics refer to an unpublished copy, never to live text.
+        done.finish(done)
+        pushOutput(done.title+' · exit '+e.code,done.text.trim()||'Process exited.',e.code===0?'jvm':'bad',done.ms)
+        refresh();drawText();return
+      }
       if(done.generation===S.generation){
         nativeErrors=diagnostics(done.text)
         if(isJvm(activePath()))S.problems=[...db.problems,...nativeErrors]
-        if(done.symbols&&e.code===0){semantic={...done.symbols,generation:done.generation};connectMethods()}
+        if(done.packets&&e.code===0){
+          semantic={packets:done.packets,generation:done.generation,id:done.id,engine:done.spec.engine,paths:done.spec.paths}
+          connectMethods()
+        }
         if(done.model)model={...done.model,generation:done.generation}
         if(e.code===0&&!['tasks','sync'].includes(done.spec.action))verified=S.generation
         if(done.spec.action==='tasks'&&e.code===0)tasks=discover(done.text)
@@ -532,6 +807,8 @@ const jvm=(()=>{
       if(nativeErrors.length&&isJvm(activePath()))showPanel('bottom','problems',true)
       else if(done.spec.action==='test'&&testResults.length)showPanel('bottom','test',true)
       else drawText()
+      if(done.profile)profiler.receive(done.profile,done.generation,done.code)
+      if(done.afterSync&&done.code===0&&done.generation===S.generation)done.afterSync().catch(fault)
     }
   })
   function testList(compact){
@@ -600,7 +877,8 @@ const jvm=(()=>{
     body.append(wrap)
     const heading=box('jvmBar',token(db.gradle?'Gradle':db.kotlin?'Kotlin':'Java'),small(db.files.size+' files'+(skipped?' · '+skipped+' not indexed':'')),
       grow(),button('Configure',()=>configure(),'soft','knobs'),button('Toolchains',()=>action('jvmSetup'),'soft','box'))
-    wrap.append(heading)
+    wrap.append(heading,box('row jvmIndex'))
+    showIndexProgress()
     if(key==='debug'&&(job?.debug||paused))debugView(wrap)
     else{
       const actions=box('row wrap')
@@ -617,9 +895,10 @@ const jvm=(()=>{
     }
     if(!supportsHost('jvm'))wrap.append(small((windows?'Windows':'Browser')+' · local source index. Choose an action for its command preview, or open this project in Impulse for Mac.'))
     if(partial())wrap.append(small(readFailed?'Source read failed. Check Problems before building.':
-      gradle()&&root()?'Partial index · Gradle uses the full saved build. Java call resolution and project rename are unavailable.':
+      gradle()&&root()?'Partial index · Gradle uses the full saved build. Compiler call resolution and project rename are unavailable.':
       'Partial index · Open a smaller source root to build or rename.'))
-    if(db.javac?.current())wrap.append(small('javac · '+db.javac.byMethod.size+' methods linked to source'))
+    for(const table of [db.javac,db.k2])if(table?.current())
+      wrap.append(small(table.compiler+' · '+table.methods+' methods linked to source · '+table.variables+' variables and parameters'))
     if(model&&model.generation===S.generation){
       const {modules,jars,entries,main}=model
       const info=el('details','jvmTasks',el('summary','',modules.length+' modules · '+jars.length+' JARs · '+entries+' classpath entries'))
@@ -686,6 +965,8 @@ const jvm=(()=>{
     }
     details.append(button('Open JVM tools',()=>action('jvm'),'soft','box'))
   }
-  return {check,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,
-    configure,get running(){return !!job},get debugging(){return !!job?.debug},get indexVersion(){return version}}
+  return {check,changed,refreshListing,symbols,runGradle,complete,handles,status,annotations,action,symbol,panel,inspector,testList,unmount,syncBreakpoints,
+    get indexStats(){return indexStats},
+    configure,profile:seconds=>launch('run',null,seconds),
+    get running(){return !!job},get debugging(){return !!job?.debug},get indexVersion(){return version}}
 })()

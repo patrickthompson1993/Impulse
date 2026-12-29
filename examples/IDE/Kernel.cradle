@@ -62,13 +62,46 @@ const editDelay = (length: number, busy: bool, assist: bool) -> number -> {
 }
 // Count from the last edit, so a quicker check never applies a fix sooner.
 const repairDelay = (elapsed: number) -> number -> max(180, 280 - elapsed)
+// Search Everywhere stays on the numeric Wasm path. The editor supplies
+// UTF-16 code units, the same positions used by the text selection.
+const capital = (c: number) -> bool -> c >= 65 && c <= 90
+const lowercase = (c: number) -> bool -> c >= 97 && c <= 122
+const wordStart = (previous: number, c: number, following: number) -> bool ->
+    (capital(c) || lowercase(c) || digit(c)) && (
+        !identifier(previous) || previous == 95 || digit(c) != digit(previous) ||
+        (capital(c) && (lowercase(previous) || lowercase(following))))
+// Exact symbols always win. Camel humps and initials outrank a match
+// found only in the directory. A shorter fuzzy match has fewer gaps.
+const relevance = (exact: bool, prefix: bool, inside: bool, initials: bool,
+                   words: bool, gaps: number, recent: number) -> number -> {
+    let matchScore = if exact { 100 } else {
+        if prefix { 80 } else {
+            if inside { 60 } else {
+                if initials { 50 } else {
+                    if words { 40 } else {
+                        if gaps < 0 { 0 } else { 30 - min(20, gaps) }
+                    }
+                }
+            }
+        }
+    }
+    return if matchScore == 0 { 0 } else { matchScore * 1000 + min(500, max(-500, recent)) }
+}
 const progress = (current: number, total: number) -> number ->
     max(0, min(1, current / max(1, total)))
 
 export { begin, letter, digit, identifier, bracket, viewportStart, viewportEnd, gutter, pin,
-         move, nextIndent, completionDelay, analysisDelay, editDelay, repairDelay, progress }
-realtime { begin, identifier, bracket, viewportStart, viewportEnd, move }
+         move, nextIndent, completionDelay, analysisDelay, editDelay, repairDelay, progress, wordStart, relevance }
+realtime { begin, identifier, bracket, viewportStart, viewportEnd, move, wordStart, relevance }
 
+test "word boundaries include HTTPServer and snake_case" {
+    wordStart(80, 83, 101) && wordStart(95, 99, 97) && !wordStart(84, 84, 80) && wordStart(98, 49, 50)
+}
+test "abbreviations outrank path text and a source name beats recency" {
+    relevance(false, false, false, true, false, 2, 0) > relevance(false, false, false, false, true, -1, 300)
+    && relevance(true, true, true, false, true, 0, -999) > relevance(false, true, true, false, true, 0, 999)
+    && relevance(false, false, false, false, false, -1, 999) == 0
+}
 test "help during typing, repairs after the author pauses" {
     completionDelay(500) < editDelay(500, false, true) && editDelay(500, false, true) < repairDelay(14)
 }

@@ -89,7 +89,7 @@ final class Workspace {
         var visited = 0, truncated = false
         for case let url as URL in iterator {
             visited += 1
-            if visited > 60_000 || entries.count + folders.count >= 10_000 { truncated = true; break }
+            if visited > 60_000 || entries.count >= 10_000 || folders.count >= 10_000 { truncated = true; break }
             guard let properties = try? url.resourceValues(forKeys: keys), properties.isSymbolicLink != true else { continue }
             let relative = url.pathComponents.suffix(iterator.level).joined(separator: "/")
             if properties.isDirectory == true {
@@ -203,6 +203,29 @@ final class Workspace {
             guard let current = try revision(dir, name, path) else { throw IDEError("File no longer exists. Refresh the project.") }
             return ["path": path, "text": current.text, "version": current.version]
         }
+    }
+
+    /// Fewer WebKit round trips while indexing. Each path still goes through
+    /// the same scoped, descriptor-relative read and revision as an editor tab.
+    /// Return a prefix when the batch is full. A single larger document can
+    /// always make progress, subject to the normal per-file size limit.
+    func readBatch(_ paths: [String]) throws -> Payload {
+        guard (1...64).contains(paths.count) else { throw IDEError("Read between 1 and 64 files at a time.") }
+        var files = [Payload]()
+        var bytes = 0
+        for path in paths {
+            do {
+                let result = try read(path)
+                let size = try result.string("text").utf8.count
+                if !files.isEmpty && bytes + size > 1_048_576 { break }
+                files.append(result)
+                bytes += size
+                if bytes >= 1_048_576 { break }
+            } catch {
+                files.append(["path":path, "error":error.localizedDescription])
+            }
+        }
+        return ["files":files]
     }
 
     /// A filesystem notification is only a hint. Check every visible path

@@ -14,7 +14,9 @@ function makeRuntime(module) {
   function binary() {
     return new Uint8Array(api.memory.buffer, api.module_ptr(), api.module_len()).slice()
   }
-  return { ask, binary }
+  // Reserved linear memory belongs to this compiler instance. It is a
+  // capacity reading, not a count of live application allocations.
+  return { ask, binary, memoryBytes:()=>api.memory.buffer.byteLength }
 }
 // The cross-platform build runner shares this exact protocol.
 if(typeof module!=='undefined'&&module.exports)module.exports={makeRuntime}

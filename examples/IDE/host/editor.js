@@ -3,6 +3,19 @@
 // journal belong to the underlying file and are shared across views.
 const themeMetrics=()=>({size:S.prefs.font,height:Math.round(S.prefs.font*S.prefs.spacing)})
 const spanAt=(start,end=start)=>({start,end})
+// A browser can defer restoring a textarea selection until after the task
+// closing a modal. Commands need the original range synchronously.
+function commandSelection(){
+  const pane=S.active,doc=pane?.doc
+  if(!doc)return ()=>{}
+  const {ink,proj}=pane,rev=doc.rev
+  const {selectionStart,selectionEnd,selectionDirection}=ink
+  return ()=>{
+    if(S.active!==pane||pane.doc!==doc||doc.rev!==rev||pane.proj!==proj)return
+    ink.focus({preventScroll:true})
+    ink.setSelectionRange(selectionStart,selectionEnd,selectionDirection)
+  }
+}
 function textColumn(text) {
   let width=0
   for(const c of text)width+=c==='\t'?S.prefs.indent-width%S.prefs.indent:1
@@ -360,7 +373,7 @@ class Pane {
     const word=end>start&&end-start<64?doc.source.slice(start,end):''
     const matches=[...this.matches,...this.multi.map(p=>({...p,cls:'multi'}))]
     const marks=S.problems.filter(d=>d.path===doc.path)
-    const symbols=S.symbols.filter(s=>s.path===doc.path)
+    const symbols=isJvm(doc.path)?jvm.symbols(doc.path):S.symbols.filter(s=>s.path===doc.path)
     const values=isJvm(doc.path)?jvm.annotations(doc.path):pinnedRun?.lines.get(doc.path)
     const brace=kernel.bracket(doc.source.charCodeAt(start))?start:start-1
     const mate=mateOf(doc,brace)
@@ -460,6 +473,8 @@ class Pane {
 }
 function onChanged(doc,origin,assist=false) {
   S.generation++
+  jvm.changed(doc)
+  plugins.invalidate()
   invalidateValues()
   // Other views of this buffer only need the changed text and their own cursor.
   for(const pane of S.panes)if(pane!==origin&&pane.doc===doc&&origin)pane.sync(pane.range(),true)

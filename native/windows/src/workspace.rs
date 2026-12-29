@@ -12,8 +12,8 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FILES: usize = 5000;
-const MAX_ENTRIES: usize = 20000;
+const MAX_FILES: usize = 10_000;
+const MAX_ENTRIES: usize = 60_000;
 const CHANGED: &str =
     "This item changed on disk. Refresh the project and compare it with your edits.";
 const BAD_PATH: &str =
@@ -435,6 +435,30 @@ impl Workspace {
         }
         if op == "restore" {
             return self.restore(field(args, "token")?);
+        }
+        if op == "readBatch" {
+            let paths = args["paths"]
+                .as_array()
+                .filter(|items| (1..=64).contains(&items.len()))
+                .ok_or("Read between 1 and 64 files at a time.")?;
+            let mut files = Vec::with_capacity(paths.len());
+            let mut size = 0;
+            for item in paths {
+                let rel = item.as_str().ok_or(BAD_PATH)?;
+                let data = json!({"root":args["root"],"path":rel});
+                let result = self.request("read", &data)
+                    .unwrap_or_else(|message| json!({"path":rel,"error":message}));
+                let bytes = result["text"].as_str().map_or(0, str::len);
+                if !files.is_empty() && size + bytes > 1_048_576 {
+                    break;
+                }
+                size += bytes;
+                files.push(result);
+                if size >= 1_048_576 {
+                    break;
+                }
+            }
+            return Ok(json!({"files":files}));
         }
         let rel = field(args, "path")?;
         if matches!(op, "read" | "save") && !source(rel) {

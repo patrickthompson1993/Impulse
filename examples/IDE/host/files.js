@@ -97,6 +97,7 @@ function remapPaths(space,rename){
 async function afterStructure(space,payload){
   if(space!==S.space)return
   if(payload)await mergeListing(space,payload)
+  jvm.refreshListing()
   S.generation++;S.usages=[];S.context=null;S.lastGood=null;S.git=null
   if(S.debugger?.active)S.debugger.stop()
   if(space.kind==='local')await storeLocal(space,[])
@@ -237,7 +238,7 @@ async function compareDisk(doc){
 async function mergeListing(space,payload){
   if(!payload||space!==S.space||space.root!==payload.root)return false
   if(payload.truncated){
-    if(!space.truncated){space.truncated=true;S.generation++;if(isJvm(activePath()))await checkProject()}
+    if(!space.truncated){space.truncated=true;jvm.refreshListing();S.generation++;if(isJvm(activePath()))await checkProject()}
     return false
   }
   const next=nativeSpace(payload)
@@ -256,7 +257,7 @@ async function mergeListing(space,payload){
   for(const p of next.docs.keys())if(!space.docs.has(p))changed=true
   space.docs=next.docs
   space.folders=next.folders
-  if(changed)S.generation++
+  if(changed){jvm.refreshListing();S.generation++}
   renderSide();renderTabs()
   return changed
 }
@@ -265,26 +266,33 @@ async function checkDisk(paths=null,rescan=false){
   if(!disk())return
   if(space.editing||space.reading||S.saving){space.rescan=true;queueDisk(space);return}
   space.reading=true
+  if(rescan||paths?.length)invalidateFileSearch(space,rescan?null:paths)
   try{
     let dirtyStructure=false
     if(space.kind==='native'&&rescan)dirtyStructure=await mergeListing(space,await nativeRequest(space,'workspace'))
     if(space!==S.space)return
     const visible=new Set([...S.panes.flatMap(p=>p.tabs),...Object.values(S.context?.byName||{}),...dirty().map(d=>d.path)])
     let any=false
-    for(const doc of documents()){
-      if(!doc.loaded||doc.fresh||!rescan&&!(paths?paths.some(p=>withinPath(p,doc.path)):visible.has(doc.path)||fileName(doc.path)==='cradle.json'))continue
-      const version=doc.version
-      let data
-      try{data=await readDisk(space,doc.path)}catch{continue}
+    const candidates=documents().filter(doc=>doc.loaded&&!doc.fresh&&(rescan||
+      (paths?paths.some(p=>withinPath(p,doc.path)):visible.has(doc.path)||fileName(doc.path)==='cradle.json')))
+    const stride=space.kind==='native'?64:16
+    for(let start=0;start<candidates.length;start+=stride) {
+      const chunk=candidates.slice(start,start+stride)
+      const versions=chunk.map(d=>d.version)
+      const items=await readGroup(space,chunk.map(d=>d.path))
       if(space!==S.space)return
-      if(space.editing||S.saving||version!==doc.version||space.docs.get(doc.path)!==doc)continue
-      const text=data.text.replace(/\r\n?/g,'\n')
-      if(data.version===version&&doc.saved===text)continue
-      if(text===doc.saved||text===doc.source){attachDisk(doc,data);continue}
-      if(doc.dirty){
-        if(!doc.external)notify('External changes in '+doc.path+'. Compare from the file menu before saving.','bad')
-        doc.external=true;renderTabs();renderSide()
-      }else{attachDisk(doc,data,true);any=true}
+      for(const [i,doc] of chunk.entries()){
+        if(items[i].status==='rejected')continue
+        const data=items[i].value,version=versions[i]
+        if(space.editing||S.saving||version!==doc.version||space.docs.get(doc.path)!==doc)continue
+        const text=data.text.replace(/\r\n?/g,'\n')
+        if(data.version===version&&doc.saved===text)continue
+        if(text===doc.saved||text===doc.source){attachDisk(doc,data);continue}
+        if(doc.dirty){
+          if(!doc.external)notify('External changes in '+doc.path+'. Compare from the file menu before saving.','bad')
+          doc.external=true;renderTabs();renderSide()
+        }else{attachDisk(doc,data,true);any=true}
+      }
     }
     if(space!==S.space)return
     if(dirtyStructure||any)await checkProject(true)

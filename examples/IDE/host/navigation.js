@@ -72,7 +72,7 @@ function showNavigator(mode='recents'){
   function entries(){
     if(mode==='structure'){
       if(!editor)return []
-      const symbols=S.symbols.filter(s=>s.path===editor.path).map(s=>({
+      const symbols=(isJvm(editor.path)?jvm.symbols(editor.path):S.symbols.filter(s=>s.path===editor.path)).map(s=>({
         doc:editor,start:s.start,end:s.end,title:shortName(s.name),detail:s.signature||s.kind,glyph:symbolGlyph(s)
       }))
       for(const test of S.tests)if(test.path===editor.path)symbols.push({

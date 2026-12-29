@@ -5,6 +5,7 @@ async function quickFix(issue=null,automatic=false) {
   if(!issue&&S.pending)await checkProject()
   const ctx=S.context
   issue=issue||S.problems[0]
+  if(issue?.plugin)return automatic?undefined:plugins.fix(issue)
   if(!issue?.replacement||!ctx){
     if(automatic)return
     if(S.checked?.typeEdits?.length)return fillTypes()

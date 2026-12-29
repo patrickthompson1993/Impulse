@@ -1,0 +1,37 @@
+// Static snippets use tab stops. They never receive source text.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Template { label: text, detail: text, body: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "relay-kit", name: "Relay Kit", version: "1.0.0",
+    description: "Cradle completions for a typed Relay, a Latch and a regression test.",
+    language: "Cradle", actions: [
+        Action { id: "example", title: "Insert a tested Relay", kind: "insert" }
+    ]
+}
+
+const snippets = () -> Template[] -> [
+    Template { label: "relayfn", detail: "Typed Relay with an editable name and formula",
+        body: "const ${1:double} = (${2:x}: number) -> number -> $2 * ${3:2}$0" },
+    Template { label: "relaystate", detail: "Hold a number in a Latch",
+        body: "const ${1:speed} = latch(${2:0})$0" },
+    Template { label: "relaytest", detail: "Pin an observed result",
+        body: "test \"${1:regression}\" { ${2:double}(${3:2}) == ${4:4} }$0" }
+]
+
+const run = (action: text, input: text, language: text) -> text ->
+    "const relaySpeed = (speed: number) -> number -> abs(speed)\n" +
+    "test \"direction independent\" { relaySpeed(-3) == 3 }\n"
+
+export { manifest, run, snippets }
+
+test "the installed templates have tab stops" {
+    snippets().length == 3 && snippets().every(s -> s.body.includes("$0"))
+}
+test "insert a regression test beside the implementation" {
+    run("example", "", "Cradle").includes("relaySpeed(-3) == 3")
+}

@@ -6,7 +6,7 @@ function actionItem(id){
 }
 function mainMenu(anchor){
   const groups=[...new Set(commandList.map(c=>c.group))]
-  menu(anchor,[...groups.map(name=>[name,'right',()=>menu(anchor,cr('workbench.menu',name).map(c=>c.id))]),null,'actions','settings','help'])
+  menu(anchor,[...groups.map(name=>[name,'right',()=>menu(anchor,commandList.filter(c=>c.group===name).map(c=>c.id))]),null,'actions','settings','help'])
 }
 async function copyText(value){
   if(navigator.clipboard)try{await navigator.clipboard.writeText(value);notify('Copied','ok');return}catch{}
@@ -38,6 +38,9 @@ async function dispatch(id) {
     if(id==='remotes'||id==='github')return await openRepository(id==='github'?'GitHub':'Remotes')
     if(id==='repository'||id==='conflicts')return await openRepository(id==='conflicts'?'Conflicts':'')
     if(id==='connections')return await openConnections()
+    if(id==='profiler')return await profiler.open()
+    if(id==='services'||id==='database')return await services.open(id)
+    if(['plugins','newPlugin','tryPlugin','inspectPlugin','inspectProject'].includes(id)||id.startsWith('plugin.'))return await plugins.action(id)
     if(id==='newShell')return await macTerminal.open()
     if(jvm.handles(id))return await jvm.action(id)
     if(['quick','actions','everywhere','symbol','bookmarks'].includes(id))return palette(id)
@@ -206,6 +209,7 @@ async function boot(){
   timing.startup=performance.now()-startedAt
   performance.mark('impulse.ready')
   window.cradleWorkbench=Object.freeze({ready:true,dispatch,metrics:()=>structuredClone(timing)})
+  plugins.start().catch(fault)
   if(windows) window.dispatchEvent(new Event('impulse-ready'))
   if(openError)confirmDialog('Could not open the requested project',
     openError+' The editor is showing '+S.space.name+'.','Choose a folder','Stay here')

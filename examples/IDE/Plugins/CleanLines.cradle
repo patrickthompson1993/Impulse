@@ -1,0 +1,58 @@
+// Impulse plugin API 1. Edit a test and run “Test plugin from editor”.
+record Action { id: text, title: text, kind: text }
+record Plugin {
+    api: number, id: text, name: text, version: text, description: text,
+    language: text, actions: Action[]
+}
+record Finding { line: number, message: text, before: text, after: text }
+
+const manifest = () -> Plugin -> Plugin {
+    api: 1, id: "clean-lines", name: "Clean Lines", version: "1.0.0",
+    description: "Trim trailing whitespace, sort a selection or count its nonempty lines.",
+    language: "*", actions: [
+        Action { id: "trim", title: "Trim line endings", kind: "edit" },
+        Action { id: "format", title: "Trim the entire file", kind: "format" },
+        Action { id: "sort", title: "Sort lines by name", kind: "edit" },
+        Action { id: "count", title: "Count nonempty lines", kind: "report" }
+    ]
+}
+
+const clean = (line: text) -> text -> {
+    let body = line.trim()
+    return if body == "" { "" } else { line.split(body)[0] + body }
+}
+
+const run = (action: text, input: text, language: text) -> text -> {
+    let lines = input.split("\n")
+    let last = if input.endsWith("\n") { 1 } else { 0 }
+    return match action {
+        "format" -> lines.map(line -> clean(line)).join("\n"),
+        "trim" -> lines.map(line -> clean(line)).join("\n"),
+        "sort" -> lines.take(lines.length - last).sortBy(line -> line.trim().lower()).join("\n") +
+            if last == 1 { "\n" } else { "" },
+        "count" -> language + " · " + text(lines.filter(line -> line.trim() != "").length) + " nonempty lines",
+        _ -> input
+    }
+}
+
+const inspect = (source: text, language: text) -> Finding[] ->
+    source.split("\n").map((line, i) -> Finding {
+        line: i + 1, message: "Trailing whitespace", before: line, after: clean(line)
+    }).filter(issue -> issue.before != issue.after).take(80)
+
+export { manifest, run, inspect }
+
+test "keep indentation and final newline" {
+    run("format", "  hello  \nπ   \n", "Text") == "  hello\nπ\n" &&
+    run("trim", "  hello  \nπ   \n", "Text") == "  hello\nπ\n"
+}
+test "sort the selection without adding blank lines" {
+    run("sort", "zebra\nAnchor\n", "Text") == "Anchor\nzebra\n"
+}
+test "count nonempty lines" {
+    run("count", "  \na\nb", "Java") == "Java · 2 nonempty lines"
+}
+test "the finding points at the original line" {
+    let issue = inspect("first\n  second \n", "Kotlin")[0]
+    return issue.line == 2 && issue.before == "  second " && issue.after == "  second"
+}

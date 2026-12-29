@@ -191,6 +191,7 @@ extension IDEApplication {
 
         project.addItem(.separator())
         command(project, "JVM Tools and Tasks", "jvm", "j", [.command, .option])
+        command(project, "Sync JVM Project", "jvmSync", "")
         command(project, "Discover Gradle Tasks", "jvmTasks", "")
         command(project, "Analyze JVM Stack Trace…", "jvmTrace", "u", [.command, .shift])
         command(project, "JVM Toolchains…", "jvmSetup", "")
@@ -208,6 +209,18 @@ extension IDEApplication {
         command(debug, "Step Into", "stepInto", "")
         command(debug, "Step Out", "stepOut", "")
         command(debug, "Step Back", "stepBack", "")
+        debug.addItem(.separator())
+        command(debug, "CPU, Memory and Allocation Profiler…", "profiler", "")
+
+        let tools = group("Tools")
+        command(tools, "Spring Boot Endpoints and Beans…", "services", "")
+        command(tools, "Database Explorer and SQL Console…", "database", "")
+        tools.addItem(.separator())
+        command(tools, "Manage Cradle Plugins…", "plugins", "")
+        command(tools, "New Cradle Plugin…", "newPlugin", "")
+        command(tools, "Test Plugin from Editor", "tryPlugin", "")
+        command(tools, "Inspect Code…", "inspectProject", "")
+        command(tools, "Inspect File with Plugins", "inspectPlugin", "")
 
         let window = group("Window")
         item(window, "Minimize", "m", #selector(NSWindow.performMiniaturize(_:)))

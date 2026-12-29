@@ -74,6 +74,31 @@ const plan = (action: text, gradle: bool, kotlin: bool) -> Plan -> {
 const canBuildPartial = (engine: text, saved: bool, readFailed: bool) -> bool ->
     engine == "gradle" && saved && !readFailed
 
+// Once a compiler is available, a missing or unsafe binding must never
+// silently fall back to a text replacement. A browser can offer an explicitly
+// labeled source preview for a unique method without resolving overloads.
+const renameMode = (native: bool, synced: bool, resolved: bool, eligible: bool, ambiguous: bool) -> text -> {
+    return if native {
+        if !synced { "sync" } else { if resolved && eligible { "verify" } else { "unsafe" } }
+    } else { if ambiguous { "ambiguous" } else { "text" } }
+}
+
+// Kotlin can preserve evaluation order by naming the original arguments.
+// Java requires a proof for every moved expression and its conversion.
+const signatureMode = (kotlin: bool, moved: bool, readsRemoved: bool, dropsEffect: bool, movesEffect: bool) -> text -> {
+    return if readsRemoved { "used" } else { if dropsEffect { "drop" } else {
+        if kotlin { "named" } else { if moved && movesEffect { "reorder" } else { "positional" } }
+    } }
+}
+
+const parameterTypes = (kotlin: bool) -> text[] -> {
+    return if kotlin { ["Int", "Long", "Float", "Double", "Boolean", "String"] }
+    else { ["int", "long", "float", "double", "boolean", "String"] }
+}
+
+const parameterText = (kotlin: bool, name: text, type: text) -> text ->
+    if kotlin { name + ": " + type } else { type + " " + name }
+
 const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
     !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
@@ -92,7 +117,35 @@ const newFile = (language: text, name: text) -> text -> {
     else { "" } }
 }
 
-export { dialect, syntax, snippets, plan, validTask, newFile, Origin, frameSource }
+export { dialect, syntax, snippets, plan, validTask, newFile, Origin, frameSource, canBuildPartial, renameMode,
+    signatureMode, parameterTypes, parameterText }
+
+test "preserve argument evaluation when changing a JVM signature" {
+    return signatureMode(true, true, false, false, true) == "named" &&
+        signatureMode(false, true, false, false, true) == "reorder" &&
+        signatureMode(false, true, false, false, false) == "positional" &&
+        signatureMode(false, false, false, false, true) == "positional"
+}
+test "do not discard a live parameter or a call with side effects" {
+    return signatureMode(true, false, true, false, false) == "used" &&
+        signatureMode(false, false, false, true, false) == "drop" &&
+        signatureMode(true, true, false, true, true) == "drop"
+}
+test "render typed JVM parameters" {
+    return parameterText(false, "speed", parameterTypes(false)[0]) == "int speed" &&
+        parameterText(true, "label", parameterTypes(true)[5]) == "label: String"
+}
+
+test "require semantic checks for native method rename" {
+    return renameMode(true, false, false, false, false) == "sync" &&
+        renameMode(true, true, false, true, false) == "unsafe" &&
+        renameMode(true, true, true, false, false) == "unsafe" &&
+        renameMode(true, true, true, true, true) == "verify"
+}
+test "browser offers only unambiguous text previews" {
+    return renameMode(false, false, false, false, true) == "ambiguous" &&
+        renameMode(false, false, false, false, false) == "text"
+}
 
 test "resolve the unique matching JVM package" {
     let java = Origin { path: "src/main/one/Main.java", namespace: "one" }

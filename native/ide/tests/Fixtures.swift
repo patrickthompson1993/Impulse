@@ -34,6 +34,18 @@ struct Fixtures {
         _ = try project.save(fresh)
         let read = try project.read(path)
         try require(try read.string("text") == text, "UTF-8 round trip")
+        let group = try project.readBatch([path,"../private.md",".env","missing.java",path])["files"] as? [Payload] ?? []
+        try require(group.count == 5 && group[0]["version"] as? String == read["version"] as? String &&
+                    group[1...3].allSatisfy { $0["error"] != nil && $0["text"] == nil } &&
+                    group[4]["text"] as? String == text, "Ordered, scoped batch with partial failures")
+        try rejects("oversized batch") { try project.readBatch(Array(repeating:path, count:65)) }
+        try rejects("empty batch") { try project.readBatch([]) }
+        let large = String(repeating: "é", count: 550_000)
+        _ = try project.save(["path":"oversize.txt","text":large,"version":NSNull()])
+        let first = try project.readBatch([path,"oversize.txt",path])["files"] as? [Payload]
+        let second = try project.readBatch(["oversize.txt",path])["files"] as? [Payload]
+        try require(first?.count == 1 && second?.count == 1 && second?.first?["text"] as? String == large, "Batch byte limit")
+        try files.removeItem(at:folder.appendingPathComponent("oversize.txt"))
         try rejects("create over existing") { try project.save(fresh) }
         try rejects("stale content version") { try project.save(["path": path, "text": "", "version": "expired"]) }
         try rejects("missing version") { try project.save(["path": path, "text": ""]) }

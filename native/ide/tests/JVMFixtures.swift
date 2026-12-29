@@ -8,6 +8,7 @@ struct JVMRun {
     var results = [Payload]()
     var model = Payload()
     var symbols = Payload()
+    var bindings = [String:Payload]()
 }
 
 @main
@@ -37,7 +38,10 @@ enum JVMFixtures {
             precondition(info["id"] as? String == spec["id"] as? String)
             if kind == "output" { result.output += info["text"] as? String ?? "" }
             if kind == "paused" { result.stops.append(info) }
-            if kind == "symbols" { result.symbols = info }
+            if kind == "symbols" {
+                result.symbols = info
+                result.bindings[info["language"] as? String ?? "Java"] = info
+            }
             if kind == "model" { result.model = info }
             if kind == "test" { result.results.append(info) }
             if kind == "end" {
@@ -184,7 +188,183 @@ enum JVMFixtures {
         let invalid = try run(files,["engine":"gradle","action":"debug","task":":app:build"],root:root.path)
         try expect(invalid,false,"Reject a non-JavaExec Gradle task",invalid.output.contains("Choose a JavaExec task"))
     }
+    // Explicit stress run: creates 10,000 real sources outside the checkout.
+    // A main in the first file calls a type in the last one. This cannot
+    // succeed by compiling a prefix of the file list.
+    static func large() throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("Impulse Large \(UUID().uuidString)")
+        let dir = "@sources # \"quoted\" 'files' λ"
+        let folder = root.appendingPathComponent(dir)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        var files = [String:String]()
+        for i in 0..<10_000 {
+            let file = String(format: "Entry%04d.java", i)
+            let source = i == 0 ?
+                "class Entry0000 { public static void main(String[] args){ System.out.println(Entry9999.answer()); } }" :
+                "class \(file.dropLast(5)) { static int answer() { return \(i); } }"
+            try Data(source.utf8).write(to: folder.appendingPathComponent(file), options: .withoutOverwriting)
+            files[dir + "/" + file] = source
+        }
+        let start = Date()
+        let java = try run(files, ["entry":"Entry0000"], root:root.path)
+        let elapsed = String(format:"%.2f",Date().timeIntervalSince(start))
+        try expect(java,true,"10,000 saved Java files · direct run in \(elapsed)s",
+                   java.output.contains("9999") && !fm.fileExists(atPath:folder.appendingPathComponent("Entry0000.class").path))
+        files["Over.java"] = "class Over {}"
+        try expect(run(files, ["action":"check"], root:root.path),false,"Reject a too-large direct build")
+        if !CommandLine.arguments.contains("--java-only") {
+            let sample = files.keys.sorted().prefix(640)
+            var mixed = files.filter { sample.contains($0.key) }
+            mixed[dir + "/Entry9999.java"] = files[dir + "/Entry9999.java"]
+            mixed[dir + "/Main.kt"] = "fun main() { println(Entry9999.answer()) }"
+            let kt = try run(mixed,["entry":"MainKt","engine":"kotlinc"])
+            try expect(kt,true,"Kotlin and Java response files with quoted paths",kt.output.contains("9999"))
+        }
+    }
+    static func javaSemantics() throws {
+        let physics = """
+        package demo;
+        interface Orbit { double force(double d); }
+        public final class Physics implements Orbit {
+            private int id = 0;
+            public static int tap(int speed) { var next = speed * 2; return next; }
+            public static double tap(double speed) { return speed / 2; }
+            public double force(double d) { return d + this.id; }
+            public double respond(double speed) { return speed * 2.0; }
+        }
+        """
+        let view = """
+        package demo;
+        import static demo.Physics.tap;
+        public class View {
+            double next() {
+                var number = tap(2);
+                double value = tap(5.0);
+                var obj = new Physics();
+                java.util.function.DoubleUnaryOperator op = obj::respond;
+                java.util.function.DoubleUnaryOperator other = Physics::tap;
+                return value + number + op.applyAsDouble(1.0);
+            }
+        }
+        """
+        let paths = ["demo/Physics.java","demo/View.java"], id = UUID().uuidString
+        let files = [paths[0]:physics, paths[1]:view]
+        let sync = try run(files, ["id":id,"action":"sync"])
+        let rows = sync.symbols["methods"] as? [[Any]] ?? []
+        func offset(_ file: Int, _ string: String, _ plus: Int = 0) -> [Int] {
+            [file, ((file == 0 ? physics : view) as NSString).range(of:string).location + plus]
+        }
+        func linked(_ flag: Int, _ sites: [[Int]]) -> Bool {
+            rows.contains{ row in
+                row.first as? Int == flag && row.dropFirst().compactMap { $0 as? [Int] } == sites
+            }
+        }
+        try expect(sync,true,"javac checks final methods, overloaded static imports, private fields, inferred locals and shadowing",
+            linked(1, [offset(0,"tap(double"),offset(1,"tap(5.0)"),offset(1,"Physics::tap",9),offset(1,"tap;")+[1]]) &&
+            linked(1, [offset(0,"respond"),offset(1,"respond")]) && linked(0,[offset(0,"public double force",14)]) &&
+            linked(2, [offset(0,"id ="),offset(0,"this.id",5)]) &&
+            linked(2, [offset(0,"next ="),offset(0,"return next",7)]) &&
+            linked(2, [offset(0,"int speed",4),offset(0,"speed *")]))
+        let edits = [paths[0]:physics.replacingOccurrences(of:"tap(double", with:"bounce(double"),
+                     paths[1]:view.replacingOccurrences(of:"import static",with:"import static demo.Physics.bounce;\nimport static")
+                        .replacingOccurrences(of:"tap(5.0)",with:"bounce(5.0)")
+                        .replacingOccurrences(of:"::tap",with:"::bounce")]
+        let preview: Payload = ["action":"verify","baseId":id,"edits":edits]
+        let verified = try run(files,preview)
+        try expect(verified,true,"javac checks the candidate in isolation",verified.symbols["language"] as? String == "Java")
+        var changed = files
+        changed[paths[0]] = physics + "\n"
+        let stale = try run(changed,preview)
+        try expect(stale,false,"Reject a stale in-memory source set",stale.output.contains("Source changed in the editor"))
+        var bad = preview
+        bad["edits"] = [paths[0]:edits[paths[0]]!]
+        let failed = try run(files,bad)
+        try expect(failed,false,"Reject missing Java callers",failed.symbols.isEmpty && failed.output.contains("error"))
+    }
+    static func semantics() throws {
+        try javaSemantics()
+        let core = "src/Math.kt", app = "test/Release.kt"
+        let math = """
+        package relay
+        // 🌎 · Position markers are UTF-16 code units
+        fun transfer(value: Int) = value * 2
+        fun transfer(value: Double) = value * 0.94
+        open class Catch { open fun release() = 1 }
+        class Other : Catch() { override fun release() = 2 }
+        """.replacingOccurrences(of:"\n",with:"\r\n")
+        let caller = """
+        package demo
+        import relay.transfer
+        fun result() = transfer(2) + transfer(2.0)
+        val launch: (Double) -> Double = ::transfer
+        fun caption(amount: Int): String {
+            val doubled = amount * 2
+            return "output = $doubled"
+        }
+        fun render() = caption(amount = 7)
+        """
+        let files = [core:math, app:caller]
+        let root = fm.temporaryDirectory.appendingPathComponent("Impulse Refactor \(UUID().uuidString)")
+        try fm.createDirectory(at:root,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:root) }
+        for (path,text) in files {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try text.write(to:url,atomically:true,encoding:.utf8)
+        }
+        let ws = try Workspace(selection:root)
+        let versions = try Dictionary(uniqueKeysWithValues: files.keys.map { path in
+            (path, try ws.read(path).string("version"))
+        })
+        let id = UUID().uuidString
+        let sync = try run(files,["id":id, "engine":"kotlinc", "action":"sync", "versions":versions],root:root.path)
+        let methods = sync.symbols["methods"] as? [[Any]] ?? []
+        let names = sync.symbols["files"] as? [String] ?? []
+        let text = math.replacingOccurrences(of:"\r\n",with:"\n") as NSString
+        let uses = caller as NSString
+        let row = methods.first(where:{ ($0[1] as? [Int]) == [0,text.range(of:"transfer(value: Double").location] })
+        let offset = uses.range(of:"::transfer").location+2
+        let sites = row?.dropFirst().compactMap { $0 as? [Int] }
+        let expected = [[0,text.range(of:"transfer(value: Double").location],
+                        [1,uses.range(of:"transfer").location,1],[1,uses.range(of:"transfer(2.0)").location],[1,offset]]
+        try expect(sync,true,"Kotlin K2 resolves overloaded calls, shared imports and callable references",
+                   names == [core,app] && row?.first as? Int == 1 && sites == expected &&
+                   methods.filter { $0.first as? Int == 0 }.count == 2)
+        let variables = methods.filter { $0.first as? Int == 2 }.map { $0.dropFirst().compactMap { $0 as? [Int] } }
+        let parameter = [[1,uses.range(of:"amount:").location],[1,uses.range(of:"amount *").location],
+                         [1,uses.range(of:"amount =").location]]
+        let local = [[1,uses.range(of:"doubled =").location],[1,uses.range(of:"$doubled").location + 1]]
+        try expect(sync,true,"Kotlin parameters include named arguments and template references",
+                   variables.contains(parameter) && variables.contains(local))
+        let edits = [core:math.replacingOccurrences(of:"transfer(value: Double",with:"propagate(value: Double"),
+                     app:caller.replacingOccurrences(of:"import relay.transfer",with:"import relay.transfer\nimport relay.propagate")
+                        .replacingOccurrences(of:"transfer(2.0)",with:"propagate(2.0)")
+                        .replacingOccurrences(of:"::transfer",with:"::propagate")]
+        let preview: Payload = ["action":"verify","baseId":id,"engine":"kotlinc","edits":edits]
+        let valid = try run(files,preview,root:root.path)
+        let retained = try files.allSatisfy { try ws.read($0.key).string("version") == versions[$0.key] }
+        try expect(valid,true,"Checked Kotlin candidate leaves originals untouched",
+                   valid.symbols["language"] as? String == "Kotlin" && retained)
+        var bad = preview
+        bad["edits"] = [core:edits[core]!]
+        let failed = try run(files,bad,root:root.path)
+        try expect(failed,false,"Uncompiled candidate produces no symbols",
+                   failed.symbols.isEmpty && failed.output.contains("error"))
+        bad["edits"] = ["Other.kt":""]
+        try expect(run(files,bad,root:root.path),false,"Reject edits outside the synced source set")
+        try (caller+"\n").write(to:root.appendingPathComponent(app),atomically:true,encoding:.utf8)
+        let stale = try run(files,preview,root:root.path)
+        try expect(stale,false,"Reject stale preview before compilation",stale.output.contains("Source changed on disk"))
+        let mixed = try run(["Scale.java":"class Scale { static int speed(int x) { return x; } }",
+                             "Entry.kt":"fun speed(x: Int) = Scale.speed(x)"],["engine":"kotlinc","action":"sync"])
+        try expect(mixed,true,"Mixed JVM sync publishes separate Java and Kotlin symbol sets",
+                   Set(mixed.bindings.keys) == ["Java","Kotlin"])
+    }
     static func main() throws {
+        if CommandLine.arguments.contains("--java-semantic-only") { try javaSemantics(); return }
+        if CommandLine.arguments.contains("--semantic-only") { try semantics(); return }
+        if CommandLine.arguments.contains("--large-only") { try large(); return }
         if CommandLine.arguments.contains("--linked-only") { try linkedGradle(); return }
         let java = try sample("Java")
         let direct = try run(java)
@@ -212,6 +392,7 @@ enum JVMFixtures {
         try debug(java,kotlin:false)
         try cursor(java,kotlin:false)
         if !CommandLine.arguments.contains("--java-only") {
+            try semantics()
             let kotlin = try sample("Kotlin")
             let kt = try run(kotlin,["engine":"kotlinc","action":"test","tests":["relay.RelayTestKt"]])
             try expect(kt,true,"Kotlin test entry",kt.output.contains("Both collision"))

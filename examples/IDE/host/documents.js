@@ -52,17 +52,67 @@ async function readDisk(space,path) {
   if(text.includes('\0'))throw Error('Binary data is not editable here.')
   return {text,version:stamp(file)}
 }
-async function loadDoc(path,space=S.space) {
-  const buffer=space?.docs.get(path)
-  if(!buffer)throw Error('Cannot find '+path)
-  if(buffer.loaded)return buffer
-  if(!buffer.loading)buffer.loading=readDisk(space,path).then(({text,version})=>{
+// Each desktop call returns an ordered prefix. The native reader checks
+// every file independently and stops at a byte budget, including on rescan.
+async function readGroup(space,paths) {
+  if(space.kind!=='native'||space.singleReads||paths.length<2)
+    return Promise.allSettled(paths.map(path=>readDisk(space,path)))
+  const out=[]
+  while(out.length<paths.length) {
+    const part=paths.slice(out.length,out.length+64)
+    try {
+      const {files}=await nativeRequest(space,'readBatch',{paths:part})
+      if(!Array.isArray(files)||!files.length||files.length>part.length||
+        files.some((file,i)=>file?.path!==part[i]||(!file.error&&(typeof file.text!=='string'||typeof file.version!=='string'))))
+        throw Error('The project returned an invalid file batch.')
+      for(const value of files)out.push(value.error?{status:'rejected',reason:Error(value.error)}:{status:'fulfilled',value})
+    }catch(reason){
+      if(/unknown.*operation|unsupported.*operation|unexpected.*readBatch/i.test(errorText(reason))){
+        space.singleReads=true
+        return out.concat(await Promise.allSettled(paths.slice(out.length).map(path=>readDisk(space,path))))
+      }
+      for(const path of part)out.push({status:'rejected',reason})
+    }
+  }
+  return out
+}
+function beginLoad(space,path,buffer,promise) {
+  buffer.loading=promise.then(({text,version})=>{
+    if(space.docs.get(path)!==buffer||buffer.path!==path)throw Error(path+' changed during loading. Try again.')
     const doc=new EditBuffer(path,text,version)
     doc.breakpoints=buffer.breakpoints;doc.bookmarks=buffer.bookmarks
     space.docs.set(path,doc)
     return doc
   }).finally(()=>{buffer.loading=null})
   return buffer.loading
+}
+async function loadDoc(path,space=S.space) {
+  const buffer=space?.docs.get(path)
+  if(!buffer)throw Error('Cannot find '+path)
+  if(buffer.loaded)return buffer
+  return buffer.loading||beginLoad(space,path,buffer,readDisk(space,path))
+}
+// Coalesce disk reads with foreground opens. Results keep the original order,
+// including repeated paths and individual failures, without replacing edits.
+async function loadDocs(paths,space=S.space) {
+  const result=[]
+  const stride=space?.kind==='native'?64:16
+  for(let start=0;start<paths.length;start+=stride){
+    const chunk=paths.slice(start,start+stride)
+    const missing=[...new Set(chunk)].filter(path=>{
+      const buffer=space?.docs.get(path)
+      return buffer&&!buffer.loaded&&!buffer.loading
+    })
+    if(missing.length){
+      const group=readGroup(space,missing)
+      missing.forEach((path,i)=>beginLoad(space,path,space.docs.get(path),group.then(items=>{
+        if(items[i].status==='rejected')throw items[i].reason
+        return items[i].value
+      })))
+    }
+    result.push(...await Promise.allSettled(chunk.map(path=>loadDoc(path,space))))
+  }
+  return result
 }
 async function allSources(space=S.space,limit=16*1024*1024) {
   const items=[...space.docs.keys()],out=Object.create(null)
@@ -288,7 +338,7 @@ async function pickWorkspace(folder=false) {
   let dir,name,kind='local'
   function include(path,handle) {
     if(!actualFile(path))return
-    if(docs.size>=5000)throw Error('This workspace contains over 5,000 text files. Open a smaller folder.')
+    if(docs.size>=10000)throw Error('This workspace contains over 10,000 text files. Open a smaller folder.')
     handles.set(path,handle)
     docs.set(path,new EditBuffer(path))
   }
@@ -431,6 +481,9 @@ async function mountWorkspace(space,first=false){
   if(!space)return
   const initial=initialPath(space)
   if(initial)await loadDoc(initial,space)
+  profiler.unmount()
+  resetFileSearch()
+  plugins.unmount()
   await jvm.unmount()
   await macTerminal.unmount()
   if(host&&S.space?.kind==='native'&&space.kind!=='native')await nativeRequest(S.space,'forgetWorkspace')

@@ -12,6 +12,7 @@ function templateCatalog(lang){
   const list=Array.isArray(mine)?mine.filter(t=>t&&typeof t.label==='string'&&typeof t.detail==='string'&&typeof t.body==='string').slice(0,200):[]
   const names=new Set(list.map(t=>t.label))
   const items=[...list.map(t=>({...t,custom:true})),...templateDefaults.get(lang).filter(t=>!names.has(t.label))]
+  items.push(...plugins.catalog(lang,new Set(items.map(t=>t.label))))
   templateLists.set(lang,items)
   return items
 }

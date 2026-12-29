@@ -106,7 +106,7 @@ def validate(path, cpu):
         expected = sorted(digest(package.read(s))+'  '+s for s in names if s != 'SHA256SUMS')
         check(sorted(records) == expected, 'ZIP checksum mismatch')
         for name in ['LICENSE', 'NOTICE', 'compiler/LICENSE', 'compiler/SHA256SUMS',
-                     'compiler/THIRD_PARTY_NOTICES.txt', 'web/fonts/OFL.txt', 'web/icons/LICENSE']:
+                     'compiler/THIRD_PARTY_NOTICES.txt', 'web/fonts/OFL.txt', 'web/icons/LICENSE', 'web/sqlite/LICENSE.md', 'web/sqlite/NOTICE.md']:
             check(package.read(name) == (ROOT / name).read_bytes(), 'Changed notices: ' + name)
         check(package.read('IDE.html') == (DIST / 'IDE.html').read_bytes(), 'Stale web edition')
         check(package.read('cradle.exe') == (ROOT / 'compiler' / ('windows-' + arch) / 'cradle.exe').read_bytes(),
@@ -134,7 +134,7 @@ def build(target):
                                               '1', '--filter-platform', target], cwd=WIN))
     release = Path(meta['target_directory']) / target / 'release'
     files = {name: (ROOT/name).read_bytes() for name in ['NOTICE', 'LICENSE', 'compiler/LICENSE',
-             'compiler/THIRD_PARTY_NOTICES.txt', 'compiler/SHA256SUMS', 'web/fonts/OFL.txt', 'web/icons/LICENSE']}
+             'compiler/THIRD_PARTY_NOTICES.txt', 'compiler/SHA256SUMS', 'web/fonts/OFL.txt', 'web/icons/LICENSE', 'web/sqlite/LICENSE.md', 'web/sqlite/NOTICE.md']}
     files['Impulse.exe'] = (release / 'Impulse.exe').read_bytes()
     files['cradle.exe'] = (ROOT / 'compiler' / ('windows-' + arch) / 'cradle.exe').read_bytes()
     files['IDE.html'] = (DIST / 'IDE.html').read_bytes()

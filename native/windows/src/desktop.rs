@@ -4,7 +4,7 @@
 use super::{
     watch::Watch,
     webview::{self, Fallible},
-    workspace::{field, Reply, Workspace},
+    workspace::{field, replace_with, Reply, Workspace},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -93,6 +93,12 @@ fn execute(job: Job, project: &mut Option<Workspace>, recovery: &Path) -> Reply 
                 .map_err(|_| "The exported data was incomplete.")?;
             if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.is_symlink()) {
                 return Err("Choose a regular file.".into());
+            }
+            if args.get("newOnly").and_then(Value::as_bool) == Some(true) {
+                // A Save As dialog may let the user select an existing file.
+                // The new-file path must still fail if the name is occupied.
+                replace_with(&path, &bytes, None)?;
+                return Ok(json!(true));
             }
             let temp = path.with_file_name(format!(
                 ".impulse-export-{}-{}.tmp",

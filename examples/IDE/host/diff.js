@@ -125,7 +125,7 @@ async function verifyBatch(pairs,space,automatic){
   }
   return {ok:true,passed,failed,removed,count:checkedFiles.size}
 }
-async function previewFiles(title,updates,{automatic=false,restore=false,commit=null,cta='Apply changes'}={}) {
+async function previewFiles(title,updates,{automatic=false,restore=false,commit=null,cta='Apply changes',evidence=''}={}) {
   const space=S.space,generation=S.generation,pairs=[]
   for(const [path,after] of Object.entries(updates)){
     const doc=await loadDoc(path,space)
@@ -148,7 +148,7 @@ async function previewFiles(title,updates,{automatic=false,restore=false,commit=
     return
   }
   message.className=verdict.apply?'success':'danger'
-  message.textContent=verdict.apply?(result.count?result.passed+' tests passed · '+result.count+' source file(s) checked':pairs.some(p=>isJvm(p.path))?'JVM text preview · compile after applying':'Text change · no Cradle code'):verdict.message+(result.error?' '+result.error:'')
+  message.textContent=verdict.apply?(result.count?result.passed+' tests passed · '+result.count+' source file(s) checked':pairs.some(p=>isJvm(p.path))?evidence||'JVM text preview · compile after applying':'Text change · no Cradle code'):verdict.message+(result.error?' '+result.error:'')
   if(restore&&!verdict.apply&&fresh())message.textContent+=' Restoring replaces your editor buffer only.'
   affirm.disabled=!allowed
   async function apply(){

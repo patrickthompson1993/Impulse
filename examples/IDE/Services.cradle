@@ -1,0 +1,118 @@
+// Services and Database share this policy in every edition of Impulse.
+// The host supplies source spans, draws the view, and owns local I/O.
+record Mapping { annotation: text, verbs: text[], base: text, leaf: text }
+record Endpoint { verbs: text[], path: text }
+record Candidate { id: number, name: text, types: text[], primary: bool }
+record Injection { type: text, qualifier: text, name: text }
+record Binding { candidates: number[], evidence: text }
+record Filter { column: text, value: text }
+record Order { column: text, descending: bool }
+
+const verbs = (annotation: text, methods: text[]) -> text[] -> match annotation {
+    "GetMapping" -> ["GET"],
+    "PostMapping" -> ["POST"],
+    "PatchMapping" -> ["PATCH"],
+    "PutMapping" -> ["PUT"],
+    "DeleteMapping" -> ["DELETE"],
+    _ -> if methods.length == 0 { ["ANY"] } else { methods }
+}
+
+const pathJoin = (base: text, leaf: text) -> text -> {
+    let path = if base == "" { leaf }
+        else if leaf == "" { base }
+        else if base.endsWith("/") && leaf.startsWith("/") { base + leaf.slice(1, leaf.length) }
+        else if base.endsWith("/") || leaf.startsWith("/") { base + leaf } else { base + "/" + leaf }
+    return if path.startsWith("/") { path } else { "/" + path }
+}
+
+const endpoints = (mapping: Mapping[]) -> Endpoint[] ->
+    mapping.map(item -> Endpoint { verbs: verbs(item.annotation, item.verbs), path: pathJoin(item.base, item.leaf) })
+
+// A static link is evidence, never a claim about runtime bean selection.
+// Keep ambiguous and missing providers visible.
+const resolve = (available: Candidate[], input: Injection) -> Binding -> {
+    let typed = available.filter(bean -> bean.types.some(kind -> kind == input.type))
+    let named = typed.filter(bean -> bean.name == input.qualifier)
+    let matches = if input.qualifier != "" { named } else { typed }
+    let preferred = matches.filter(bean -> bean.primary)
+    let byName = matches.filter(bean -> bean.name == input.name)
+    let usePrimary = matches.length > 1 && preferred.length == 1
+    let useName = matches.length > 1 && preferred.length == 0 && byName.length == 1
+    let found = if usePrimary { preferred } else if useName { byName } else { matches }
+    let label = if found.length == 0 { "External or unresolved" }
+        else if found.length > 1 { "Several candidates" }
+        else if usePrimary { "@Primary" } else if useName { "Parameter name" }
+        else if input.qualifier != "" { "@Qualifier" } else { "Type match" }
+    return Binding { candidates: found.map(bean -> bean.id), evidence: label }
+}
+
+const bindings = (available: Candidate[], inputs: Injection[]) -> Binding[] ->
+    inputs.map(input -> resolve(available, input))
+
+const bootTask = (module: text) -> text -> {
+    let parts = module.split("/").filter(part -> part != "" && part != ".")
+    return if parts.length == 0 { "bootRun" } else { ":" + parts.join(":") + ":bootRun" }
+}
+
+const sensitive = (key: text) -> bool -> {
+    let name = key.lower().split("-").join("").split("_").join("").split(".").join("")
+    let blocked = "password passwd passphrase token secret credential cookie privatekey signingkey apikey accesskey authorization sessionid".split(" ")
+    return blocked.some(word -> name.includes(word)) || name == "pwd" || name == "auth" || name == "jwt"
+}
+
+const requestBlock = (method: text, path: text, port: number, missing: text[]) -> text -> {
+    return if missing.length > 0 { "Fill in " + missing.join(", ") + "." }
+        else if port < 1024 || port > 65535 { "Choose a port from 1024 to 65535." }
+        else if path.includes("{") || path.includes("}") || path.includes("*") { "Enter a concrete path for this mapping." }
+        else if !path.startsWith("/") || path.startsWith("//") || path.includes("#") || path.includes(" ") { "Enter a local path starting with a single slash." }
+        else if method == "TRACE" { "TRACE is unavailable in the local client." }
+        else { "" }
+}
+
+const identifier = (name: text) -> text -> "\"" + name.split("\"").join("\"\"") + "\""
+const literal = (value: text) -> text -> "'" + value.split("'").join("''") + "'"
+
+// Use literal substring matches. Underscores and percent signs stay literal.
+// The extra row tells the page controls whether to offer a next page.
+const page = (table: text, filter: Filter, order: Order, offset: number) -> text -> {
+    let where = if filter.column == "" || filter.value == "" { "" }
+        else { "\nWHERE instr(lower(CAST(" + identifier(filter.column) + " AS TEXT)), lower(" + literal(filter.value) + ")) > 0" }
+    let sort = if order.column == "" { "" }
+        else { "\nORDER BY " + identifier(order.column) + if order.descending { " DESC" } else { " ASC" } }
+    let next = if offset > 0 { " OFFSET " + text(offset) } else { "" }
+    return "SELECT * FROM " + identifier(table) + where + sort + "\nLIMIT 101" + next + ";"
+}
+
+const query = (sql: text, explain: bool) -> text ->
+    if explain { "EXPLAIN QUERY PLAN " + sql.trim() } else { sql.trim() }
+
+export { endpoints, pathJoin, bindings, bootTask, sensitive, requestBlock, identifier, page, query }
+
+test "class and handler mappings compose" {
+    let route = endpoints([Mapping { annotation: "GetMapping", verbs: [], base: "/v1/", leaf: "/people/{id}" }])[0]
+    route.path == "/v1/people/{id}" && route.verbs[0] == "GET" && pathJoin("", "") == "/"
+}
+test "preserve a method list or an unconstrained mapping" {
+    verbs("RequestMapping", ["GET","HEAD"]).length == 2 && verbs("RequestMapping", [])[0] == "ANY"
+}
+test "direct and multi-module Gradle projects" {
+    bootTask("") == "bootRun" && bootTask("api/catalog") == ":api:catalog:bootRun"
+}
+test "keep ambiguous wiring visible" {
+    let available = [Candidate { id: 1, name: "disk", types: ["Store"], primary: false }, Candidate { id: 2, name: "memory", types: ["Store"], primary: false }]
+    resolve(available, Injection { type: "Store", qualifier: "", name: "store" }).candidates.length == 2 &&
+    resolve(available, Injection { type: "Store", qualifier: "memory", name: "store" }).candidates[0] == 2
+}
+test "mark sensitive properties by key" {
+    sensitive("db.password") && sensitive("api-key") && !sensitive("spring.application.name")
+}
+test "only render complete paths" {
+    requestBlock("GET","/v1/{id}",8080,["id"]) != "" && requestBlock("GET","/v1/1",8080,[]) == ""
+}
+test "quoted SQL identifiers and filter literals" {
+    page("a\"b", Filter { column: "title", value: "O'Neil" }, Order { column: "id", descending: true }, 100) ==
+    "SELECT * FROM \"a\"\"b\"\nWHERE instr(lower(CAST(\"title\" AS TEXT)), lower('O''Neil')) > 0\nORDER BY \"id\" DESC\nLIMIT 101 OFFSET 100;"
+}
+test "query plan uses selected SQL" {
+    query(" SELECT 1 ", true) == "EXPLAIN QUERY PLAN SELECT 1" && query(" SELECT 1 ", false) == "SELECT 1"
+}

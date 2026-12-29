@@ -30,7 +30,8 @@ const results = () -> Control[] -> [
     { action: "terminal", label: "Terminal", glyph: "terminal" },
     { action: "repl", label: "REPL", glyph: "cradle" },
     { action: "jvm", label: "JVM", glyph: "box" },
-    { action: "usages", label: "Usages", glyph: "link" }
+    { action: "usages", label: "Usages", glyph: "link" },
+    { action: "pluginView", label: "Plugins", glyph: "plugin" }
 ]
 // One set of color roles drives the editor, previews, debugger and native shell.
 const themes = () -> Theme[] -> [

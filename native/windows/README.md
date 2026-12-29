@@ -12,7 +12,7 @@ Use the x64 archive for an Intel or AMD computer and the ARM64 archive on Window
 
 The native host manages files, folders, external changes, saving, recovery and export. The editor runs Cradle locally in a WebAssembly worker. Java, Kotlin and Gradle have editor support and command previews. Use a separate terminal for JVM execution, Git and Relay on Windows. `IDE.html` is the standalone browser edition.
 
-Folder scans stop at 5,000 source files or 20,000 entries. Text files must be UTF-8 and at most 4 MiB. Hidden paths, build directories, link targets and Windows reparse points are excluded. Open a smaller folder if a scan is incomplete. Recovery copies are kept in `%LOCALAPPDATA%\Impulse\Recovery`. Review your saved files before clearing recovery data.
+Folder scans stop at 10,000 source files or 60,000 entries. Text files must be UTF-8 and at most 4 MiB. Hidden paths, build directories, link targets and Windows reparse points are excluded. Open a smaller folder if a scan is incomplete. Recovery copies are kept in `%LOCALAPPDATA%\Impulse\Recovery`. Review your saved files before clearing recovery data.
 
 ## Build and verify from an Impulse checkout
 

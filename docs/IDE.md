@@ -4,6 +4,18 @@ Impulse is a local IDE for writing, testing and tracing Cradle programs. Open `I
 
 [First run](#first-run) · [Write a function](#write-a-function) · [Themes](#themes) · [Java, Kotlin and Gradle](#java-kotlin-and-gradle) · [Live values](#live-values) · [Live UI](#live-ui) · [Website preview](#website-preview) · [Trace a ranked list](#trace-a-ranked-list) · [Explore the examples](#explore-the-examples) · [Save and build](#save-and-build) · [Git and GitHub](#local-git-on-mac) · [Impulse Relay](RELAY.md) · [Troubleshooting](#troubleshooting)
 
+## Work across a project
+
+Press Shift twice to run any of these actions.
+
+| Goal | Where to start |
+| --- | --- |
+| Inspect Java and Kotlin overloads, sync Gradle and preview refactorings | [Sync JVM project](IDE-JVM.md) |
+| Follow a Spring route to its bean and configuration, run a local request or query SQLite | [Spring Boot endpoints and beans](IDE-SERVICES.md) |
+| Record a JVM application, drill into allocations or time a Cradle calculation | [CPU, memory and allocation profiler](IDE-PROFILER.md) |
+| Write a formatter, interactive tool window or inspection in Cradle | [Manage Cradle plugins](IDE-PLUGINS.md) |
+| Apply checked fixes across selected files or export diagnostics | [Inspect code…](IDE-PLUGINS.md#inspect-a-whole-project) |
+
 ## First run
 
 1. Start with **Pendulum**. If Impulse reopened other work, choose **View → Cradle language guide → Example projects**, select **Pendulum**, then **Open in new project**. Examples open as editable copies.
@@ -96,7 +108,7 @@ Use the run configuration to choose the build system, a task such as `:app:run`,
 
 ### Work with a large build
 
-If the status bar says **Partial index**, open **JVM tools and tasks** to see how many files Impulse could index. It indexes up to 1,800 JVM files with a size budget of about 8 MB, preferring the active file and root build scripts. A truncated folder listing also makes the index partial.
+Open **JVM tools and tasks** to watch the first index build, pause it or resume it. Edits update the affected file in the local index. The compiler view needs a new sync after source changes. The local index stops at 10,000 files, 32 million UTF-16 code units or 2.5 million tokens. Check **Partial index** before relying on search or refactoring. A truncated folder listing also makes the index partial.
 
 On Mac, open the saved build root and choose **Gradle** in **Configure**. You can discover tasks, sync modules, compile, test, run and debug. Gradle reads its own source sets from disk, including files outside the editor index. Save changes before launching. Navigation, diagnostics and breakpoint locations can be incomplete for unindexed files.
 
@@ -107,7 +119,7 @@ For project renames, Java call resolution or direct JDK and Kotlin compilation, 
 1. Open the build root containing `settings.gradle` or `settings.gradle.kts`. In **Configure**, choose **Gradle** and enter a task path such as `:app:run`. A library without a runnable task can still sync.
 2. Choose **Run → Sync JVM project**. Gradle builds the main and test outputs, then Impulse displays the modules, declared project links, source directories and resolved JAR names in **JVM tools and tasks**. Direct JDK projects can sync Java methods without Gradle.
 3. Look for **javac · … methods linked to source**. At a call such as `Core.label(4)`, go to its definition or find usages. The JDK distinguishes it from `Core.label("4")`. The index includes Java method references. Editing a source discards the compiler result. Sync again for a fresh one.
-4. Use **Rename** to review a proposed change. A synced Java-only project allows a narrower set of methods, primarily unannotated private or static methods. Entry points, native methods, explicit static imports and possible overrides need extra review. Inspect reflection, public APIs, generated code and callers outside the workspace yourself. Compile and test after applying. The preview itself does not prove compatibility.
+4. Try **Rename symbol** or **Change signature** on a supported method. Check the before and after calls in the preview, including which overload the compiler resolved. Inspect reflection, public APIs, generated code and callers outside the workspace yourself. Build and test after applying. See the [JVM guide](IDE-JVM.md) for Kotlin and the current limitations.
 5. Put a breakpoint in the library, then choose **Debug**. Impulse builds the selected task's classpath and starts its main class under the local JDK debugger. It passes the configured JSON list of program arguments from the project root. Gradle does not run the task's custom actions in this mode. Use **Run** for task-specific JVM options, environment, working directory and other Gradle launch behavior.
 
 Sync analyzes the workspace's Java files together. Mixed Kotlin calls, Android variants, composite builds, different module language levels and duplicate fully qualified names can require a separate workflow. If Java analysis fails, the editor keeps its local source index. The build output explains the failure. The sync script lives in the application bundle and leaves the project's build scripts alone.
@@ -241,6 +253,12 @@ Numeric traces retain up to 512 completed calls and 512 local updates. A clipped
 | Check project / run / run all tests | Mod+Shift+B / Mod+Enter / Mod+Shift+Enter |
 
 Use **Code → Insert inferred types** to make inferred types explicit. Review multi-file edits in the diff before applying them. **Mod+Z** undoes a grouped change. Under **View → Preferences → Editor**, **Apply verified fixes** controls automatic repairs. These require a passing baseline, preserved tests and a successful recheck. Repairs update the editor buffer. Save explicitly to write the file.
+
+### Search a large folder
+
+Use **Mod+P** with the capital letters of a name or append a location such as `Motion.kt:42:8`. Navigate long lists with Home, End, Page Up and Page Down. For text, open **Mod+Shift+F**. Choose the project, current directory, open files or unsaved changes. A mask such as `*.java, *.kt, !generated/*` narrows the files. Results are paged in groups of 100.
+
+Use **Mod+Shift+H** for a replacement. Check the file list for unreadable files, exclude unwanted paths and review the diff. Narrow it to 500 files and 25 million characters per review. A change since the search requires a fresh preview. Applying updates the buffers. Save after reviewing the result.
 
 ### Organize the editor
 

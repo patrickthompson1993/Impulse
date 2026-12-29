@@ -1,6 +1,45 @@
-// Scalar IDs are the only bridge between the editable Cradle ranking rules and
-// the host closures that actually navigate, open files or perform actions.
+// Keep native strings in the editor. Cradle's compiled kernel ranks matches
+// and identifies initials for symbols like HttpRequest, HTTPServer and x_y.
+function initialLetters(label,positions){
+  let key=''
+  for(let i=0;i<label.length;i++){
+    if(!kernel.wordStart(label.charCodeAt(i-1)||0,label.charCodeAt(i),label.charCodeAt(i+1)||0))continue
+    key+=label[i].toLowerCase();positions?.push(i)
+  }
+  return key
+}
+function searchGaps(name,key,positions){
+  if(key.length<3||key.length>80||key.length>name.length)return -1
+  let after=0,first=0
+  for(let i=0;i<key.length;i++){
+    const index=name.indexOf(key[i],after)
+    if(index<0)return -1
+    if(!i)first=index
+    positions?.push(index)
+    after=index+1
+  }
+  return after-first-key.length
+}
+function navigationLabel(item,key){
+  const title=item.entry.title
+  if(!key)return span('clip',title)
+  const label=span('clip',''),positions=[],at=item.lower.indexOf(key)
+  if(at>=0){
+    label.append(title.slice(0,at),el('mark','',title.slice(at,at+key.length)),title.slice(at+key.length))
+  }else{
+    if(item.initials?.startsWith(key)){
+      initialLetters(title,positions);positions.length=key.length
+    }else if(searchGaps(item.lower,key,positions)<0)return span('clip',title)
+    let start=0
+    for(const i of positions){
+      label.append(title.slice(start,i),el('mark','',title[i]||''));start=i+1
+    }
+    label.append(title.slice(start))
+  }
+  return label
+}
 function palette(opened='everywhere') {
+  const restoreSelection=commandSelection()
   const modes=['everywhere','quick','symbol','actions','bookmarks']
   const tabs=box('scopeTabs')
   const q=field('Search everywhere')
@@ -32,15 +71,20 @@ function palette(opened='everywhere') {
     const item=list[index]
     if(!item)return
     closeDialog()
+    if(item.kind==='actions')restoreSelection()
     Promise.resolve(item.run(loc)).catch(fault)
   }
+  let revealRow
   const select=(n,reveal=true)=>{
-    results.children[selected]?.setAttribute('aria-selected','false')
+    results.querySelector('[aria-selected="true"]')?.setAttribute('aria-selected','false')
     selected=n
-    const b=results.children[n]
-    if(!b||!list[n])return
+    if(!list[n]){q.removeAttribute('aria-activedescendant');hint.textContent='No matches';return}
+    if(reveal)revealRow?.(n,false)
+    const b=results.querySelector('#choice'+n)
+    if(!b)return
     q.setAttribute('aria-activedescendant',b.id)
     b.setAttribute('aria-selected','true')
+    hint.textContent=(n+1)+' of '+list.length
     if(reveal)b.scrollIntoView({block:'nearest'})
   }
   const change=mode=>{
@@ -58,45 +102,63 @@ function palette(opened='everywhere') {
     loc=line&&{line:Number(line[1]),column:Number(line[2])||1}
     if(line)term=term.slice(0,line.index)
     const eligible=new Set(modes.filter(k=>cr('navigator.include',line?'quick':live,k)))
-    const words=term.toLowerCase().split(/\s+/).filter(Boolean)
-    const entries=[]
+    const key=term.toLowerCase(),words=key.split(/\s+/).filter(Boolean)
+    const matches=[]
     for(const item of items){
       if(!eligible.has(item.kind))continue
-      const {title,detail}=item.entry
-      if(words.length&&!words.every(word=>(title+' '+detail).toLowerCase().includes(word)))continue
-      entries.push(item.entry)
+      const {title,detail,recent}=item.entry
+      if(!key){
+        item.score=recent
+      }else{
+        const name=item.lower??=title.toLowerCase()
+        const literal=name.includes(key)
+        const acronym=!literal&&words.length===1&&key.length>1&&
+            (item.initials??=initialLetters(title)).startsWith(key)
+        const multipart=!literal&&!acronym&&words.every(word=>name.includes(word)||
+          (item.full??=(detail+(detail.endsWith('/')?'':'/')+title).toLowerCase()).includes(word))
+        const gaps=!literal&&!acronym&&!multipart&&words.length===1?searchGaps(name,key):-1
+        item.score=kernel.relevance(name===key,name.startsWith(key),literal,acronym,multipart,gaps,recent)
+        if(!item.score)continue
+      }
+      matches.push(item)
     }
-    // Limit serialization work for giant trees. Exact names and recent files
-    // must still make it through even if they occur past the visible page.
-    if(entries.length>192){
-      const name=term.toLowerCase()
-      const weight=x=>x.recent+(x.title.toLowerCase()===name?2000:x.title.toLowerCase().startsWith(name)?1000:0)
-      entries.sort((a,b)=>weight(b)-weight(a))
-    }
-    list=cr('workbench.palette',entries.slice(0,192),term).map(v=>items[Number(v.id)])
-    const view=document.createDocumentFragment()
-    for(const [i,it] of list.entries()){
+    list=matches.sort((a,b)=>b.score-a.score)
+    selected=0
+    results.disconnectRows?.();results.disconnectRows=null
+    results.onscroll=null;results.onkeydown=null
+    results.classList.remove('virtualList')
+    results.replaceChildren();results.scrollTop=0
+    revealRow=rowsIn(results,list,(it,i)=>{
       const b=button('',()=>launch(i),'match',it.glyph)
-      b.setAttribute('role','option');b.id='choice'+i
-      b.append(span('clip',it.entry.title),span('clip dim',it.entry.detail),grow())
+      b.setAttribute('role','option');b.id='choice'+i;b.tabIndex=-1
+      b.setAttribute('aria-selected',String(i===selected))
+      b.setAttribute('aria-setsize',String(list.length))
+      b.setAttribute('aria-posinset',String(i+1))
+      b.append(navigationLabel(it,key),span('clip dim',it.entry.detail),grow())
       if(it.shortcut)b.append(el('kbd','',it.shortcut))
-      b.onpointermove=()=>select(i,false)
-      view.append(b)
-    }
-    if(!list.length)view.append(blank('No matches',scope.kind==='bookmarks'?'Toggle a bookmark on a line to find it here.':'Try a shorter search.'))
-    results.replaceChildren(view);results.scrollTop=0;select(0)
-    hint.textContent=entries.length>list.length?'Showing '+list.length+' of '+entries.length:entries.length+' matches'
+      b.onpointermove=()=>{if(i!==selected)select(i,false)}
+      return b
+    },'Search results',null,34)
+    results.setAttribute('role','listbox')
+    if(!list.length)results.append(blank('No matches',scope.kind==='bookmarks'?'Toggle a bookmark on a line to find it here.':'Try a shorter search.'))
+    select(0)
   }
   q.oninput=draw
   q.onkeydown=e=>{
     if(e.isComposing)return
     const dir=e.key==='ArrowDown'?1:e.key==='ArrowUp'?-1:0
     if(dir){e.preventDefault();select(cr('navigator.move',selected,dir,list.length).index)}
+    if(['PageUp','PageDown','Home','End'].includes(e.key)&&list.length&&!e.shiftKey&&!e.altKey){
+      const page=Math.max(1,Math.floor(results.clientHeight/34)-1)
+      const index=({PageUp:selected-page,PageDown:selected+page,Home:0,End:list.length-1})[e.key]
+      e.preventDefault();select(bounded(index,0,list.length-1))
+    }
     if(e.key==='Enter'){e.preventDefault();launch(selected)}
     if(e.key==='Tab'){e.preventDefault();change(modes[cr('navigator.move',modes.indexOf(live),e.shiftKey?-1:1,modes.length).index])}
   }
   modal('Search everywhere',box('palette',tabs,box('lookup',icon('search'),q),results),
     box('modalFoot',hint,grow(),small('↑ ↓  Select    ↵  Open    Tab  Switch    >  Actions    @  Symbols')),'paletteModal')
+  finishDialog=()=>results.disconnectRows?.()
   draw();q.focus()
 }
 
@@ -104,19 +166,31 @@ function palette(opened='everywhere') {
 // expressions by terminating just this search, including on a new query.
 function finderWorker() {
   self.onmessage=({data})=>{
-    const {files,query,options,replace,limit}=data
-    const hits=[],updates=Object.create(null)
+    const {files,query,options,replace,limit,mode='editor',offsets,budget:byteBudget}=data
+    const hits=[],updates=Object.create(null),counts=Object.create(null)
     let truncated=false
     try{
       const raw=options.pattern?query:query.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&')
       const matcher=new RegExp(options.word?'\\b(?:'+raw+')\\b':raw,options.exact?'gmu':'gimu')
-      let budget=8*1024*1024
+      let budget=byteBudget??8*1024*1024
       for(const [path,source] of Object.entries(files)){
         const segments=[]
-        let position=0
+        let position=0,count=0,line=0,lineStart=0
         for(const match of source.matchAll(matcher)){
-          if(hits.length===limit){truncated=true;break}
+          if(mode==='count'){count++;continue}
+          if(mode==='page'&&count++<(offsets[path]||0))continue
+          if(mode!=='replace'&&hits.length===limit){truncated=true;break}
           const start=match.index,end=start+match[0].length
+          if(mode==='page'){
+            // Only materialize visible excerpts. Avoid allocating a line table
+            // (or a multi-megabyte match) to draw a 100-row page.
+            let nl
+            while((nl=source.indexOf('\n',lineStart))>=0&&nl<start){line++;lineStart=nl+1}
+            const before=source.slice(Math.max(lineStart,start-36),start).trimStart()
+            const matchText=source.slice(start,Math.min(start+128,end))
+            const after=source.slice(end,end+80).split('\n',1)[0]
+            hits.push({path,start,end,line,before,matchText,after});continue
+          }
           const insert=options.pattern?replace.replace(/\$(\$|&|\d\d?|<[^>]+>)/g,(literal,k)=>{
             if(k==='$')return '$'
             if(k==='&')return match[0]
@@ -125,34 +199,47 @@ function finderWorker() {
           }):replace
           budget-=insert.length
           if(budget<0)throw Error('This replacement adds too much text. Narrow the search.')
-          hits.push({path,start,end,insert})
+          if(mode==='editor')hits.push({path,start,end,insert})
+          if(mode==='replace'&&++count>100000)throw Error('Narrow the search to fewer replacements in '+path+'.')
           segments.push(source.slice(position,start),insert)
           position=end
         }
+        if(mode==='count')counts[path]=count
         if(truncated)break
-        if(segments.length)updates[path]=segments.join('')+source.slice(position)
+        if(segments.length){
+          const changed=segments.join('')+source.slice(position)
+          if(mode==='replace'&&changed.length>4*1024*1024)throw Error(path+' would exceed the file size limit.')
+          if(mode!=='replace'||changed!==source)updates[path]=changed
+        }
       }
-      self.postMessage({hits,updates,truncated})
+      self.postMessage({hits,updates,counts,truncated,budget})
     }catch(e){self.postMessage({error:e.message})}
   }
 }
 function finder(){
-  let currentJob
-  const stop=()=>{currentJob?.();currentJob=null}
-  const run=(files,query,options,replace='',limit=5000)=>new Promise(resolve=>{
-    stop()
+  let currentJob,worker
+  const stop=()=>{currentJob?.();currentJob=null;worker?.terminate();worker=null}
+  const run=(files,query,options,replace='',limit=5000,extra={})=>new Promise(resolve=>{
+    if(currentJob)stop()
     if(!query){resolve({hits:[],updates:{}});return}
-    const url=URL.createObjectURL(new Blob(['('+finderWorker.toString()+')()'],{type:'text/javascript'}))
-    const worker=new Worker(url)
-    URL.revokeObjectURL(url)
-    const done=v=>{
-      clearTimeout(timer);worker.terminate();currentJob=null;resolve(v)
+    if(!worker){
+      const url=URL.createObjectURL(new Blob(['('+finderWorker.toString()+')()'],{type:'text/javascript'}))
+      try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
     }
+    const instance=worker
+    const done=v=>{
+      if(currentJob!==cancel)return
+      clearTimeout(timer);currentJob=null
+      if(!extra.reuse||!v||v.error){instance.terminate();worker=null}
+      resolve(v)
+    }
+    const cancel=()=>done(null)
     const timer=setTimeout(()=>done({error:'Search timed out. Simplify the expression.'}),1800)
-    currentJob=()=>done(null)
+    currentJob=cancel
     worker.onerror=()=>done({error:'Could not start search.'})
     worker.onmessage=e=>done(e.data)
-    worker.postMessage({files,query,options,replace,limit})
+    try{worker.postMessage({files,query,options,replace,limit,...extra})}
+    catch(error){done({error:errorText(error)})}
   })
   return {run,stop}
 }
@@ -234,80 +321,349 @@ function openFind(pane,replace=false){
   query.focus();query.select();update().catch(fault)
 }
 
+// File counts are cheap to retain even when a query matches millions of lines.
+// Materialize only the visible page and build replacements only on request.
 let fileSearchState
+function resetFileSearch(){
+  if(!fileSearchState)return
+  clearTimeout(fileSearchState.timer)
+  fileSearchState.ticket++
+  fileSearchState.engine.stop()
+  fileSearchState=null
+}
+// Searching unopened files must not turn every file into an editor buffer.
+// Keep only a bounded working set of text. Counts and disk versions survive
+// eviction, so opening page 500 never has to rescan pages 1 through 499.
+function invalidateFileSearch(space,paths=null){
+  const state=fileSearchState
+  if(state?.space!==space)return
+  if(!paths){
+    state.recent.clear();state.characters=0;state.cache=new WeakMap()
+  }else{
+    const changed=new Set(paths)
+    for(const [path,doc] of space.docs){
+      if(doc.loaded)continue
+      let part=path,affected=changed.has('')
+      while(part&&!affected){
+        affected=changed.has(part)||changed.has(part+'/')
+        part=dirname(part).slice(0,-1)
+      }
+      if(!affected)continue
+      state.cache?.delete(doc)
+      const item=state.recent.get(path)
+      if(item){state.characters-=item.source.length;state.recent.delete(path)}
+    }
+  }
+  state.refresh?.()
+}
+function* searchChunks(space,paths){
+  const stride=space.kind==='native'?64:16
+  let chunk=[],size=0
+  for(const path of paths){
+    const doc=space.docs.get(path)
+    const length=doc?.loaded?doc.source.length:doc?.size??131072
+    if(chunk.length&&(chunk.length>=stride||size+length>2*1024*1024)){
+      yield chunk;chunk=[];size=0
+    }
+    chunk.push(path);size+=length
+  }
+  if(chunk.length)yield chunk
+}
+async function searchRead(state,paths,countOnly,valid){
+  const out=[],need=[],space=state.space
+  for(const path of paths){
+    const doc=space.docs.get(path)
+    if(!doc)return null
+    const item={doc,path,rev:doc.rev,version:doc.version}
+    out.push(item)
+    const cached=countOnly&&state.cache.get(doc)
+    if(cached&&cached.rev===doc.rev)Object.assign(item,cached)
+    else if(doc.loaded)item.source=doc.source
+    else{
+      const copy=state.recent.get(path)
+      if(copy?.doc===doc){
+        item.source=copy.source;item.version=copy.version
+        state.recent.delete(path);state.recent.set(path,copy)
+      }else need.push(item)
+    }
+  }
+  if(need.length){
+    const data=await readGroup(space,need.map(e=>e.path))
+    if(!valid())return null
+    for(const [i,item] of need.entries()){
+      const {path,doc}=item
+      const entry=data[i]
+      if(entry.status==='rejected'){item.error=errorText(entry.reason);continue}
+      const {text,version}=entry.value,source=text.replace(/\r\n?/g,'\n')
+      item.version=version;item.source=source
+      const old=state.recent.get(path)
+      if(old){state.recent.delete(path);state.characters-=old.source.length}
+      state.recent.set(path,{doc,source,version});state.characters+=source.length
+      while(state.characters>12*1024*1024||state.recent.size>10000){
+        const first=state.recent.keys().next().value
+        state.characters-=state.recent.get(first).source.length
+        state.recent.delete(first)
+      }
+    }
+  }
+  return out
+}
+function fileMatcher(input){
+  const rules=input.toLowerCase().split(',').map(s=>s.trim()).filter(Boolean).map(value=>{
+    const exclude=value.startsWith('!')
+    const pattern=exclude?value.slice(1):value
+    const parts=pattern.split('*').filter(Boolean)
+    function matches(path){
+      if(!pattern.includes('*'))return path.includes(pattern)
+      const name=pattern.includes('/')?path:fileName(path)
+      if(!pattern.startsWith('*')&&!name.startsWith(parts[0]))return false
+      if(!pattern.endsWith('*')&&!name.endsWith(parts.at(-1)))return false
+      let index=0
+      for(const part of parts){
+        const at=name.indexOf(part,index)
+        if(at<0)return false
+        index=at+part.length
+      }
+      return true
+    }
+    return {exclude,matches}
+  })
+  const include=rules.filter(r=>!r.exclude),exclude=rules.filter(r=>r.exclude)
+  return value=>{
+    const path=value.toLowerCase()
+    return (!include.length||include.some(r=>r.matches(path)))&&!exclude.some(r=>r.matches(path))
+  }
+}
 function projectSearch() {
   if(fileSearchState?.space!==S.space){
-    fileSearchState?.engine.stop()
-    fileSearchState={space:S.space,options:{},query:'',replace:'',filter:'',engine:finder(),ticket:0}
+    resetFileSearch()
+    fileSearchState={space:S.space,options:{},query:'',replace:'',filter:'',scope:'project',engine:finder(),ticket:0,characters:0,recent:new Map(),page:0}
   }
-  const state=fileSearchState
+  const state=fileSearchState,replaceMode=S.replaceMode,pageSize=100
   const query=field('Find in files',state.query,'Search for text')
   const replace=field('Replace in files',state.replace,'Replace with')
-  const filter=field('Files to include',state.filter,'Files, e.g. *.cradle')
+  const filter=field('Files to include',state.filter,'*.kt, *.java, !build/')
+  filter.title='Comma-separated paths and wildcards. Prefix exclusions with !'
+  const scopePick=dropdown('Search scope',[['project','Project'],['open','Open files'],['folder','Current directory'],['dirty','Unsaved changes']],state.scope,value=>{
+    state.scope=value;schedule()
+  })
   const count=small(''),list=box('searchHits'),opts=optionButtons(state.options,()=>schedule())
-  const preview=button('Review replacements',async()=>{
-    if(state.generation!==S.generation||!state.plan)return work()
-    await previewFiles('Replace in files',state.plan,{intent:'replace'})
-  },'soft','swap')
-  const toggle=ib(S.replaceMode?'Hide replace':'Show replace',S.replaceMode?'down':'right',()=>dispatch(S.replaceMode?'search':'replaceAll'))
+  count.setAttribute('aria-live','polite')
+  const pager=box('row searchPager'),warning=box('searchWarning')
+  const preview=button('Review replacements',()=>review(),'soft','swap')
+  const toggle=ib(replaceMode?'Hide replace':'Show replace',replaceMode?'down':'right',()=>dispatch(replaceMode?'search':'replaceAll'))
   preview.disabled=true
-  const root=box('sideScroll searchProject',row(toggle,query),S.replaceMode&&replace,
-      row(...opts,grow(),ib('Refresh results','refresh',()=>work())),filter,S.replaceMode&&preview,count,list)
+  const root=box('sideScroll searchProject',row(toggle,query),replaceMode&&replace,
+      row(...opts,grow(),ib('Refresh results','refresh',()=>work(true))),scopePick,filter,replaceMode&&preview,count,warning,pager,list)
+  let result=null
+  state.refresh=()=>{if(root.isConnected)schedule()}
   function schedule(){
+    state.page=0
     state.query=query.value;state.replace=replace.value;state.filter=filter.value
     state.ticket++;state.engine.stop()
     clearTimeout(state.timer);preview.disabled=true
     state.timer=setTimeout(work,150)
   }
-  function message(text){count.textContent=text;list.replaceChildren()}
-  async function work(){
+  function message(text){count.textContent=text;list.replaceChildren();pager.replaceChildren();warning.replaceChildren()}
+  const obsolete=r=>!r||r.op!==state.ticket||!root.isConnected||state.space!==S.space
+  const stale=r=>obsolete(r)||r.generation!==S.generation
+  function fail(r,e){
+    if(obsolete(r))return
+    state.engine.stop()
+    r.error=true;message(errorText(e));preview.disabled=true
+  }
+  const pause=()=>new Promise(resolve=>setTimeout(resolve,0))
+  async function work(force=false){
     if(!root.isConnected)return
-    const op=++state.ticket,generation=S.generation,scope=S.space
-    const stale=()=>op!==state.ticket||!root.isConnected||scope!==S.space
+    clearTimeout(state.timer);state.engine.stop()
+    const space=S.space
+    const r={op:++state.ticket,generation:S.generation,needle:query.value,options:{...state.options},
+      replacement:replace.value,excluded:new Set(),total:0,files:[],skipped:[],page:0,loading:false}
+    result=r
     preview.disabled=true
-    const needle=query.value
-    if(!needle)return message('Search text inside this project.')
+    if(!r.needle)return message('Search text inside this project.')
     message('Searching…')
     try{
-      const filters=filter.value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean)
-      const files=Object.create(null)
-      let size=0
-      for(const [path,doc] of scope.docs){
-        if(filters.length&&!filters.some(f=>f.startsWith('*.')?path.toLowerCase().endsWith(f.slice(1)):path.toLowerCase().includes(f)))continue
-        const item=doc.loaded?doc:await loadDoc(path,scope)
-        if(stale())return
-        size+=enc.encode(item.source).length
-        if(size>16*1024*1024)throw Error('Over 16 MB. Add a file filter.')
-        files[path]=item.source
+      const open=new Set(S.panes.flatMap(p=>p.tabs)),directory=dirname(activePath()||'')
+      const accepts=fileMatcher(filter.value),paths=[]
+      for(const [path,doc] of space.docs){
+        if(state.scope==='open'&&!open.has(path)||state.scope==='dirty'&&!doc.dirty||
+            state.scope==='folder'&&!path.startsWith(directory)||!accepts(path))continue
+        paths.push(path)
       }
-      const data=await state.engine.run(files,needle,state.options,S.replaceMode?replace.value:'')
-      if(stale()||!data)return
-      if(data.error)return message(data.error)
-      if(generation!==S.generation)return schedule()
-      const {hits,updates,truncated}=data
-      state.generation=generation;state.plan=updates
-      preview.disabled=truncated||!hits.length||!Object.keys(updates).some(p=>files[p]!==updates[p])
-      count.textContent=hits.length+(truncated?'+':'')+' results in '+new Set(hits.map(m=>m.path)).size+' files'+(truncated?' · Narrow the search':'')
-      let folder=null,prior='',shown=0
+      const key=JSON.stringify([r.needle,r.options])
+      if(force){state.recent.clear();state.characters=0}
+      if(force||key!==state.key){state.key=key;state.cache=new WeakMap()}
+      let done=0,lastYield=performance.now()
+      for(const chunk of searchChunks(space,paths)){
+        if(obsolete(r))return
+        const loaded=await searchRead(state,chunk,true,()=>!stale(r))
+        if(obsolete(r))return
+        if(!loaded||stale(r))return schedule()
+        const files=Object.create(null)
+        for(const item of loaded){
+          if(item.error)r.skipped.push(item.path+' · '+item.error)
+          else if(item.count===undefined)files[item.path]=item.source
+        }
+        if(Object.keys(files).length){
+          const data=await state.engine.run(files,r.needle,r.options,'',0,{mode:'count',reuse:true})
+          if(obsolete(r)||!data)return
+          if(data.error)throw Error(data.error)
+          if(stale(r))return schedule()
+          for(const item of loaded)if(Object.hasOwn(data.counts,item.path)){
+            const {doc,path,rev,version,source}=item
+            item.count=data.counts[path];item.length=source.length
+            state.cache.set(doc,{rev,version,count:item.count,length:item.length})
+          }
+        }
+        for(const {doc,path,version,rev,count:found,length} of loaded){
+          if(!found)continue
+          r.files.push({doc,path,rev,version,length,count:found,offset:r.total})
+          r.total+=found
+        }
+        done+=chunk.length
+        if(performance.now()-lastYield>36){
+          count.textContent='Searched '+done+' of '+paths.length
+          await pause();lastYield=performance.now()
+        }
+      }
+      if(obsolete(r))return
+      if(stale(r))return schedule()
+      count.textContent=r.total+' results in '+r.files.length+' files'
+      if(r.skipped.length){
+        const more=el('details','',el('summary','',r.skipped.length+' files skipped · review disabled'))
+        for(const reason of r.skipped.slice(0,8))more.append(small(reason))
+        warning.append(more)
+      }
+      if(space.truncated&&state.scope==='project')warning.append(small('Only listed files were searched. Open a subfolder to include omitted files.'))
+      await show(r,state.page)
+    }catch(e){fail(r,e)}
+    finally{if(r.op===state.ticket)state.engine.stop()}
+  }
+  function current(entry){
+    const doc=S.space.docs.get(entry.path)
+    return !!doc&&(doc===entry.doc?doc.rev===entry.rev:
+      !entry.doc.loaded&&doc.loaded&&doc.version===entry.version&&!doc.dirty)
+  }
+  function updatePreview(r){
+    preview.disabled=stale(r)||r.error||r.loading||r.skipped.length>0||!r.total||r.excluded.size===r.files.length
+    preview.textContent='Review replacements'+(r.excluded.size?' · '+(r.files.length-r.excluded.size)+' files':'')
+  }
+  async function review(){
+    const r=result
+    if(stale(r))return work()
+    if(preview.disabled)return
+    r.loading=true;updatePreview(r)
+    const plan=Object.create(null)
+    try{
+      const selected=r.files.filter(e=>!r.excluded.has(e.path))
+      const size=selected.reduce((sum,e)=>sum+e.length,0)
+      if(size>25000000||selected.length>500)throw Error('Select up to 500 files and 25 million characters for a single diff. Narrow the file filter or uncheck files.')
+      let budget=8*1024*1024
+      const byPath=new Map(selected.map(e=>[e.path,e]))
+      for(const paths of searchChunks(S.space,byPath.keys())){
+        const files=Object.create(null)
+        const loaded=await loadDocs(paths,state.space)
+        for(const [i,item] of loaded.entries()){
+          if(item.status==='rejected')throw item.reason
+          const entry=byPath.get(paths[i])
+          if(!current(entry)||stale(r)||item.value.version!==entry.version)return work(true)
+          files[entry.path]=item.value.source
+        }
+        const data=await state.engine.run(files,r.needle,r.options,r.replacement,0,{mode:'replace',budget,reuse:true})
+        if(obsolete(r)||!data)return
+        if(data.error)throw Error(data.error)
+        budget=data.budget
+        for(const [path,source] of Object.entries(data.updates)){
+          if(enc.encode(source).length>4*1024*1024)throw Error(path+' would exceed 4 MiB.')
+          plan[path]=source
+        }
+      }
+      if(stale(r)||!selected.every(current))return work()
+      await previewFiles('Replace in files',plan,{intent:'replace'})
+    }catch(e){if(!obsolete(r))notify(errorText(e),'bad')}
+    finally{
+      if(r.op===state.ticket){state.engine.stop();r.loading=false;updatePreview(r)}
+    }
+  }
+  async function show(r,page){
+    if(r.loading||obsolete(r))return
+    if(stale(r))return work()
+    r.loading=true;updatePreview(r)
+    const pages=Math.ceil(r.total/pageSize)
+    const from=Math.max(0,Math.min(pages-1,page))*pageSize
+    try{
+      const visible=new Map(),hits=[]
+      for(const entry of r.files){
+        if(entry.offset+entry.count<=from)continue
+        if(entry.offset>=from+pageSize)break
+        if(!current(entry))return work()
+        visible.set(entry.path,entry)
+      }
+      for(const chunk of searchChunks(S.space,visible.keys())){
+        const loaded=await searchRead(state,chunk,false,()=>!stale(r))
+        if(obsolete(r))return
+        if(stale(r)||!loaded)return schedule()
+        const files=Object.create(null),offsets=Object.create(null)
+        for(const {path,source,version,error} of loaded){
+          if(error)throw Error(error)
+          const entry=visible.get(path)
+          if(version!==entry.version||!current(entry))return work(true)
+          files[path]=source
+          offsets[path]=Math.max(0,from-entry.offset)
+        }
+        const data=await state.engine.run(files,r.needle,r.options,'',pageSize-hits.length,{mode:'page',offsets,reuse:true})
+        if(!data||obsolete(r))return
+        if(stale(r))return schedule()
+        if(data.error)throw Error(data.error)
+        hits.push(...data.hits)
+      }
+      if(obsolete(r))return
+      state.engine.stop()
+      list.replaceChildren();pager.replaceChildren()
+      state.page=r.page=from/pageSize
+      if(pages>1){
+        const at=field('Search results page',r.page+1,'','number')
+        at.min=1;at.max=pages
+        at.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();show(r,Math.trunc(Number(at.value)||1)-1)}}
+        const previous=ib('Previous results page','left',()=>show(r,r.page-1))
+        const next=ib('Next results page','right',()=>show(r,r.page+1))
+        previous.disabled=from===0;next.disabled=from+pageSize>=r.total
+        pager.append(previous,small('Page'),at,small('of '+pages),grow(),next)
+      }
+      let folder=null,prior=''
       for(const hit of hits){
-        if(shown++>=500){list.append(small('Showing the first 500 matches.'));break}
-        const d=scope.docs.get(hit.path),line=d.row(hit.start)
+        const {line,before,matchText,after}=hit
         if(hit.path!==prior){
           const head=el('summary','clip',icon(fileGlyph(hit.path)),fileName(hit.path))
           head.title=hit.path
+          if(replaceMode){
+            const include=el('input')
+            include.type='checkbox';include.checked=!r.excluded.has(hit.path)
+            include.setAttribute('aria-label','Replace in '+hit.path)
+            include.onclick=e=>e.stopPropagation()
+            include.onchange=()=>{
+              if(r.loading){include.checked=!include.checked;return}
+              if(include.checked)r.excluded.delete(hit.path);else r.excluded.add(hit.path)
+              updatePreview(r)
+            }
+            head.prepend(include)
+          }
           folder=el('details','hitFile',head);folder.open=true;list.append(folder);prior=hit.path
         }
-        const before=d.source.slice(Math.max(d.starts[line],hit.start-36),hit.start).trimStart()
-        const after=d.source.slice(hit.end,Math.min(d.end(line),hit.end+80))
         const item=button('',async()=>{
-          if(state.generation!==generation||S.generation!==generation)return work()
-          await navigate(hit)
+          if(stale(r))return work()
+          const doc=await loadDoc(hit.path,state.space)
+          if(stale(r)||!current(visible.get(hit.path))||doc.version!==visible.get(hit.path).version)return work(true)
+          await navigate({path:hit.path,start:hit.start,end:hit.end})
         },'hit')
         item.title=hit.path+':'+(line+1)
-        item.append(small(String(line+1)),el('code','clip',before,el('mark','',d.source.slice(hit.start,Math.min(hit.start+128,hit.end))),after))
+        item.append(small(String(line+1)),el('code','clip',before,el('mark','',matchText),after))
         folder.append(item)
       }
-    }catch(e){if(!stale())message(errorText(e))}
+      list.scrollTop=0
+    }catch(e){fail(r,e)}
+    finally{r.loading=false;if(!obsolete(r))updatePreview(r)}
   }
   for(const input of [query,replace,filter]){
     input.oninput=schedule
