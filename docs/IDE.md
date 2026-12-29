@@ -94,6 +94,14 @@ Open a trusted project at its root. Select a source or build file, then **Run â†
 
 Use the run configuration to choose the build system, a task such as `:app:run`, a test filter or offline mode. The Gradle wrapper is preferred when enabled and available. Offline mode needs locally available tools and dependencies. The bundled Gradle starter uses a Java application and a self-contained verification task. For builds that emit JUnit XML, Impulse also reads the test report. **Debug** uses the selected Gradle `JavaExec` task's main class and runtime classpath.
 
+### Work with a large build
+
+If the status bar says **Partial index**, open **JVM tools and tasks** to see how many files Impulse could index. It indexes up to 1,800 JVM files with a size budget of about 8 MB, preferring the active file and root build scripts. A truncated folder listing also makes the index partial.
+
+On Mac, open the saved build root and choose **Gradle** in **Configure**. You can discover tasks, sync modules, compile, test, run and debug. Gradle reads its own source sets from disk, including files outside the editor index. Save changes before launching. Navigation, diagnostics and breakpoint locations can be incomplete for unindexed files.
+
+For project renames, Java call resolution or direct JDK and Kotlin compilation, open a smaller source root with a complete index. If a file failed to load, check **Problems** and refresh the folder before trying to build again.
+
 ### Resolve Java overloads and debug across modules
 
 1. Open the build root containing `settings.gradle` or `settings.gradle.kts`. In **Configure**, choose **Gradle** and enter a task path such as `:app:run`. A library without a runnable task can still sync.

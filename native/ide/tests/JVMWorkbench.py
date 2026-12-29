@@ -34,6 +34,29 @@ def check(app):
                         '-framework','Cocoa','-framework','WebKit','-o',exe], check=True)
         subprocess.run(['/usr/bin/xattr', '-cr', bundle], check=True)
         subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',bundle], check=True)
+        # Exercise the actual index threshold. The entry point references a
+        # class beyond it, so compiling the editor's subset cannot pass.
+        large = root / 'Large'
+        large.mkdir()
+        (large / "settings.gradle").write_text("rootProject.name = 'large'\n")
+        (large / "build.gradle").write_text("""plugins { id 'application' }
+application { mainClass = 'First' }
+sourceSets.main.java { srcDirs = ['.']; exclude 'build/**' }
+""")
+        (large / 'First.java').write_text("""public class First {
+    public static int onlyLarge() { return Last.value(); }
+    public static void main(String[] args) { System.out.println("Whole build " + onlyLarge()); }
+}
+""")
+        for i in range(2000):
+            (large / f'Item{i}.java').write_text(f'class Item{i} {{}}\n')
+        (large / 'Last.java').write_text("class Last { static int value() { return 2002; } }\n")
+        result = subprocess.run([exe,'--check-window',large/'First.java'],capture_output=True,text=True,timeout=45)
+        print(result.stdout.strip())
+        if result.returncode or 'LARGE GRADLE PASS' not in result.stdout:
+            raise RuntimeError(result.stderr[-800:] or 'Large Gradle fixture failed.')
+        assert (large / 'build/classes/java/main/Last.class').is_file()
+        assert not (large / 'First.class').exists()
         java = project / 'examples/IDE/JVM/Java'
         demo = root / 'Demo'
         shutil.copytree(java / 'src/relay', demo)

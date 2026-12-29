@@ -142,7 +142,18 @@ enum JVMFixtures {
             try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
             try text.write(to:url,atomically:true,encoding:.utf8)
         }
-        let sync = try run(files,["engine":"gradle","action":"sync","task":"classes"],root:root.path)
+        let workspace = try Workspace(selection: root)
+        let versions = try Dictionary(uniqueKeysWithValues: files.keys.map { key in
+            (key, try workspace.read(key).string("version"))
+        })
+        var stale = versions
+        stale[core] = "earlier"
+        let rejected = try run(files, ["engine":"gradle","action":"sync","task":"classes","versions":stale],root:root.path)
+        try expect(rejected, false, "Stop stale sync before Gradle starts",
+                   rejected.output.contains("Source changed on disk") && rejected.symbols.isEmpty && rejected.model.isEmpty)
+        let missing = try run(files, ["engine":"gradle","action":"sync","task":"classes"],root:root.path)
+        try expect(missing, false, "Require saved versions for source sync", missing.output.contains("Source changed on disk"))
+        let sync = try run(files,["engine":"gradle","action":"sync","task":"classes","versions":versions],root:root.path)
         let modules = sync.model["modules"] as? [Payload] ?? []
         let links = modules.first(where: { $0["name"] as? String == ":app" })?["links"] as? [String] ?? []
         try expect(sync,true,"Gradle module graph and source sets", modules.count == 2 && links == [":core"])
@@ -165,6 +176,11 @@ enum JVMFixtures {
         try expect(debug,true,"Gradle JavaExec launch with subproject JAR, argument and dependency breakpoint",
                    debug.stops.count == 1 && top?["line"] as? Int == 4 && debug.output.contains("speed 12.8") &&
                    libs.contains("core.jar") && debug.model["main"] as? String == "app.Entry")
+        let partial = try run(files,["engine":"gradle","action":"sync","task":"classes","partialIndex":true,
+                                     "paths":["settings.gradle"]],root:root.path)
+        try expect(partial,true,"Sync modules without publishing partial Java results",
+                   (partial.model["modules"] as? [Payload])?.count == 2 && partial.symbols.isEmpty &&
+                   partial.output.contains("Module sync complete."))
         let invalid = try run(files,["engine":"gradle","action":"debug","task":":app:build"],root:root.path)
         try expect(invalid,false,"Reject a non-JavaExec Gradle task",invalid.output.contains("Choose a JavaExec task"))
     }
@@ -189,6 +205,8 @@ enum JVMFixtures {
         }
         try expect(stopped,false,"Stop running JVM",stopped.code == 130)
         try expect(run(["../Bad.java":"class Bad {}"]),false,"Reject paths outside the root")
+        try expect(run(java,["partialIndex":true]),false,"Block direct compilation of a partial index")
+        try expect(run(["build.gradle":""],["engine":"gradle","task":"test","partialIndex":true]),false,"Block partial in-memory Gradle builds")
         try expect(run(java,["entry":"-version"]),false,"Reject launcher flags")
         try expect(run(java,["engine":"gradle","task":"--init-script"]),false,"Reject build flags")
         try debug(java,kotlin:false)

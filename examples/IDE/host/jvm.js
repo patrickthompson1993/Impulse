@@ -3,7 +3,7 @@
 const jvm=(()=>{
   const none=()=>jvmIndex.combine(new Map())
   let db=none(),job=null,last=null,paused=null,model=null,semantic=null,config={},tools=null,version=0
-  let nativeErrors=[],verified=-1,tasks=[],testResults=[],skipped=0
+  let nativeErrors=[],verified=-1,tasks=[],testResults=[],skipped=0,readFailed=false
   const watched=new Set()
   let inline=new Map(),previous=new Map()
   function selectFrame(index){
@@ -25,7 +25,8 @@ const jvm=(()=>{
   const debugCommands=['runToCursor','stepOver','stepOut','stepInto','stepBack','stop']
   const commands=['run','check','test','configure','debug','build','rename','format','liveValues','types','arrows','extractVariable','inlineConstant','extractFunction','eval',...debugCommands]
   const handles=id=>['jvm','jvmSetup','jvmSync','jvmTasks','jvmTrace'].includes(id)||!!job&&(id==='stop'||job.debug&&(id==='debug'||debugCommands.includes(id)))||isJvm(activePath())&&commands.includes(id)
-  const status=()=>job?'Running…':verified===S.generation?'Compiled':skipped?'Partial index':'Indexed'
+  const partial=()=>!!(skipped||S.space?.truncated)
+  const status=()=>job?'Running…':partial()?'Partial index':verified===S.generation?'Compiled':'Indexed'
   const location=d=>({path:d.path,start:d.start,end:d.start+d.word.length,line:d.line})
   const selected=()=>db.symbols.find(d=>d.name===S.selected&&d.runnable)||db.entries[0]
   const configId=()=>S.space.id+'|jvm'
@@ -38,16 +39,22 @@ const jvm=(()=>{
   async function unmount(){
     if(job)await host.request('jvmCommand',{id:job.id,command:'stop'}).catch(()=>{})
     watched.clear();inline.clear();previous.clear()
-    db=none();job=null;last=null;paused=null;model=null;semantic=null;config={};nativeErrors=[];verified=-1;tasks=[];testResults=[];skipped=0
+    db=none();job=null;last=null;paused=null;model=null;semantic=null;config={};nativeErrors=[];verified=-1;tasks=[];testResults=[];skipped=0;readFailed=false
   }
   function connectMethods(){
     const packet=semantic
-    if(!packet||packet.generation!==S.generation||skipped){semantic=null;delete db.javac;return}
+    if(!packet||packet.generation!==S.generation||partial()){semantic=null;delete db.javac;return}
     jvmIndex.bindMethods(db,packet,()=>packet===semantic&&packet.generation===S.generation)
   }
   async function check(ticket,path,started){
     const space=S.space,files=new Map()
-    const paths=[path,...Array.from(space.docs.keys()).filter(p=>isJvm(p)&&p!==path)]
+    // Find the build before filling the index with sources in early subprojects.
+    const roots=[],remaining=[]
+    for(const p of space.docs.keys())if(p!==path&&isJvm(p)){
+      if(/^(settings|build)\.gradle(\.kts)?$/.test(p))roots.push(p)
+      else remaining.push(p)
+    }
+    const paths=[path,...roots,...remaining]
     let bytes=0,lastYield=started,omitted=0
     const failed=[]
     for(const p of paths){
@@ -71,7 +78,7 @@ const jvm=(()=>{
       S.debugger?.sync({symbols:[],revision:null,files:{}})
       S.lastGood=null;S.repl=[];S.replKey=null;S.result=null;S.trace=null;S.usages=[];pinnedRun=null
     }
-    db=jvmIndex.combine(files);version++;skipped=omitted+failed.length;connectMethods()
+    db=jvmIndex.combine(files);version++;skipped=omitted+failed.length;readFailed=!!failed.length;connectMethods()
     const sources=Object.fromEntries([...files.keys()].map(p=>[p,space.docs.get(p).source]))
     S.context={path,key:configId(),byName:{},byPath:{},files:{},sources,generation:S.generation,language:'jvm'}
     S.symbols=db.symbols
@@ -116,7 +123,7 @@ const jvm=(()=>{
       return
     }
     if(id==='rename'){
-      if(skipped)throw Error('Open a smaller project before applying a project-wide rename.')
+      if(partial())throw Error('The project index is incomplete. Open a smaller source root before renaming.')
       if(!['variable','method','parameter'].includes(target.kind)||target.runnable||target.junit)
         throw Error('Choose a local variable, parameter or non-entry method. Rename types and files together in the project tree.')
       if(!sites.length||!sites.some(s=>s.path===file.path&&s.start===word.start))throw Error('This reference is ambiguous. Rename from its declaration.')
@@ -301,9 +308,17 @@ const jvm=(()=>{
     if(job)throw Error('Stop the current JVM process before starting another.')
     if(!isJvm(activePath()))return setup()
     if(S.pending)await checkProject()
-    if(skipped)throw Error('Open a smaller source root for a complete build index.')
     if(action==='tasks'&&!db.gradle)throw Error('Open a project with build.gradle or build.gradle.kts.')
     const target=selected(),spec=plan(action,target,task)
+    if(partial()){
+      if(readFailed)throw Error('A source could not be read. Check Problems and refresh the project before building.')
+      if(!cr('jvm.canBuildPartial',spec.engine,!!spec.root,readFailed))
+        throw Error('Open a smaller source root or use Gradle in a saved project. Direct compilation needs a complete index.')
+      spec.partialIndex=true
+      // Gradle reads its own source sets. Only send the build paths in a
+      // partial project, never a misleading subset of Java source files.
+      spec.paths=spec.paths.filter(p=>/(^|\/)(settings|build)\.gradle(\.kts)?$/.test(p))
+    }
     if(spec.engine!=='gradle'){
       if(['run','debug'].includes(action)&&!spec.entry)throw Error('Define a Java or Kotlin main function to start the program.')
       if(action==='test'&&!spec.tests.length)throw Error('Add a test main in a test folder or use a Gradle test task for JUnit.')
@@ -314,7 +329,7 @@ const jvm=(()=>{
       if(!await confirmDialog('Save before building?','The JVM tools read this project from disk. Save changes to run this revision.','Save and continue'))return
       if(!await saveDocs(dirty())||dirty().length)return
     }
-    if(action==='sync'&&spec.root)spec.versions=Object.fromEntries(spec.paths.map(p=>[p,space.docs.get(p).version]))
+    if(action==='sync'&&spec.root&&!spec.partialIndex)spec.versions=Object.fromEntries(spec.paths.map(p=>[p,space.docs.get(p).version]))
     if(!spec.root){
       spec.files=Object.fromEntries([...db.files.keys()].map(p=>[p,space.docs.get(p).source]))
     }
@@ -601,6 +616,9 @@ const jvm=(()=>{
       wrap.append(actions)
     }
     if(!supportsHost('jvm'))wrap.append(small((windows?'Windows':'Browser')+' · local source index. Choose an action for its command preview, or open this project in Impulse for Mac.'))
+    if(partial())wrap.append(small(readFailed?'Source read failed. Check Problems before building.':
+      gradle()&&root()?'Partial index · Gradle uses the full saved build. Java call resolution and project rename are unavailable.':
+      'Partial index · Open a smaller source root to build or rename.'))
     if(db.javac?.current())wrap.append(small('javac · '+db.javac.byMethod.size+' methods linked to source'))
     if(model&&model.generation===S.generation){
       const {modules,jars,entries,main}=model

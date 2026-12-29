@@ -236,10 +236,14 @@ async function compareDisk(doc){
 }
 async function mergeListing(space,payload){
   if(!payload||space!==S.space||space.root!==payload.root)return false
-  if(payload.truncated)return false
+  if(payload.truncated){
+    if(!space.truncated){space.truncated=true;S.generation++;if(isJvm(activePath()))await checkProject()}
+    return false
+  }
   const next=nativeSpace(payload)
   const open=new Set(S.panes.flatMap(p=>p.tabs))
-  let changed=false
+  let changed=!!space.truncated
+  space.truncated=false
   for(const [p,doc] of space.docs){
     if(next.docs.has(p)){next.docs.set(p,doc);continue}
     if(doc.fresh)next.docs.set(p,doc)

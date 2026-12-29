@@ -39,7 +39,7 @@ function nativeSpace(data) {
     docs.set(path,buffer)
   }
   if(data.truncated)notify('This folder exceeded the file limit. Open a smaller subfolder for complete results.')
-  return {id:(windows?'windows:':'mac:')+data.root,kind:'native',name:data.name,path:data.path,root:data.root,docs,folders:new Set(data.folders||[])}
+  return {id:(windows?'windows:':'mac:')+data.root,kind:'native',name:data.name,path:data.path,root:data.root,docs,truncated:!!data.truncated,folders:new Set(data.folders||[])}
 }
 const stamp=f=>f.lastModified+':'+f.size
 async function readDisk(space,path) {

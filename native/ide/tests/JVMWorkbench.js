@@ -14,6 +14,28 @@
   try{
     await until(()=>window.fixtureWorkbench?.ready,'load')
     const call=window.fixtureWorkbench.dispatch
+    const active=find('.ink')
+    if(active?.value.includes('onlyLarge()')){
+      await call('jvm')
+      await until(()=>find('#dock')?.textContent.includes('204 not indexed'),'partial status')
+      const needle=active.value.indexOf('onlyLarge()')
+      active.focus();active.setSelectionRange(needle+1,needle+1)
+      await call('rename')
+      if(!find('#notice')?.textContent.includes('index is incomplete')||find('dialog[open]'))throw Error('Partial rename allowed')
+      await call('configure')
+      find('dialog [aria-label="Offline"]').checked=true
+      find('dialog .modalFoot .primary').click()
+      await call('run')
+      await until(()=>log.includes('end:0'),'whole Gradle run',18000)
+      if(!log.join('').includes('Whole build 2002')||!log.join('').includes('Partial index.'))throw Error('Missed a source')
+      await call('configure')
+      find('dialog [aria-label="Build system"]').value='direct'
+      find('dialog .modalFoot .primary').click()
+      await call('check')
+      if(!find('#notice')?.textContent.includes('complete index'))throw Error('Direct compiler used partial sources')
+      document.title='LARGE GRADLE PASS · 2002 sources, omitted dependency, blocked rename and direct build'
+      return
+    }
     const point='button[aria-label="Set breakpoint on line 7"]'
     await until(()=>find(point),'gutter')
     find(point).click()

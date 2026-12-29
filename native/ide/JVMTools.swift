@@ -301,12 +301,21 @@ final class JVMJob: @unchecked Sendable {
         let cwd = root.isEmpty ? base.appendingPathComponent("source") : URL(fileURLWithPath: root, isDirectory: true)
         guard let paths = args["paths"] as? [String], (1...1800).contains(paths.count),
               Set(paths).count == paths.count else { throw IDEError("Choose a JVM source root with up to 1,800 files.") }
+        let partial = args["partialIndex"] as? Bool == true
+        if partial {
+            let builds = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
+            guard !root.isEmpty, engine == "gradle", paths.allSatisfy({ builds.contains(($0 as NSString).lastPathComponent) }) else {
+                throw IDEError("Only Gradle can build a saved workspace with a partial index.")
+            }
+            output("Partial index. Gradle will use the complete saved build.\n")
+        }
         let files = args["files"] as? [String:String] ?? [:]
         if root.isEmpty {
             guard files.count == paths.count else { throw IDEError("Source files changed. Retry the build.") }
             try fm.createDirectory(at: cwd, withIntermediateDirectories: false)
         } else if !files.isEmpty { throw IDEError("Local builds must use the saved project.") }
         let workspace = try Workspace(selection: cwd)
+        let versions = args["versions"] as? [String:String]
         var size = 0
         for path in paths {
             if cancelled { return 130 }
@@ -323,7 +332,14 @@ final class JVMJob: @unchecked Sendable {
                 let url = cwd.appendingPathComponent(path)
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(source.utf8).write(to: url, options: [.withoutOverwriting])
-            } else { _ = try workspace.read(path) }
+            } else {
+                let current = try workspace.read(path)
+                if action == "sync" && !partial {
+                    guard let version = versions?[path], version == (current["version"] as? String) else {
+                        throw IDEError("Source changed on disk. Refresh \(path) and sync again.")
+                    }
+                }
+            }
         }
         try workspace.checkRoot()
         let java = try tools.require("java")
@@ -449,7 +465,13 @@ final class JVMJob: @unchecked Sendable {
         output("Resolved \(modules.count) modules, \(entries.count) classpath entries and \(jars.count) JARs.\n")
         flush()
         event(["event":"model", "modules":modules, "jars":jars, "entries":entries.count, "main":entry])
-        guard debugging else { return try indexJava(cwd,base,paths,classpath) }
+        if !debugging {
+            if args["partialIndex"] as? Bool == true {
+                output("Module sync complete. Open a smaller source root to resolve Java calls.\n")
+                return 0
+            }
+            return try indexJava(cwd,base,paths,classpath)
+        }
         guard valid(entry) else { throw IDEError("Configure mainClass on Gradle task \(task) or select a Direct entry point.") }
         guard classpath.utf8.count <= 128 * 1024 else { throw IDEError("This runtime classpath is too long for the debugger.") }
         return try launch(tools.require("java"), classpath, cwd, entry:entry)

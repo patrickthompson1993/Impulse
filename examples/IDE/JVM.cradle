@@ -69,6 +69,11 @@ const plan = (action: text, gradle: bool, kotlin: bool) -> Plan -> {
     } else { Plan { engine: engine, task: action, label: engine + " · " + action } }
 }
 
+// Gradle discovers sources from a saved build. Direct compiler jobs and
+// disposable examples depend on a complete editor snapshot.
+const canBuildPartial = (engine: text, saved: bool, readFailed: bool) -> bool ->
+    engine == "gradle" && saved && !readFailed
+
 const validTask = (task: text) -> bool ->
     task.length > 0 && task.length < 256 && !task.startsWith("-") &&
     !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
@@ -103,5 +108,8 @@ test "Kotlin vocabulary" { syntax("Kotlin").keywords.includes("suspend") && snip
 test "Gradle tasks" { plan("check", true, true).task == "classes" && plan("test", true, false).task == "test" }
 test "JVM debugger follows the configured build system" { plan("debug", true, false).engine == "gradle" && plan("debug", false, true).engine == "kotlinc" }
 test "Gradle sync builds without running the app" { plan("sync", true, false).task == "classes" && plan("debug", true, true).task == "run" }
+test "let Gradle discover omitted disk sources" { canBuildPartial("gradle", true, false) }
+test "never compile a partial snapshot" { !canBuildPartial("javac", true, false) && !canBuildPartial("kotlinc", true, false) && !canBuildPartial("gradle", false, false) }
+test "read errors require attention" { !canBuildPartial("gradle", true, true) }
 test "only task names" { validTask(":core:test") && !validTask("--daemon") && !validTask("test build") }
 test "file template" { newFile("Java", "Ring").includes("class Ring") }
