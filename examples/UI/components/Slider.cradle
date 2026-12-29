@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Slider -> ui.Slider {
+    label: "Volume", value: state, color: "violet"
+}
+
+const initial = () -> number -> 68
+const update = (state: number, next: number) -> number ->
+    min(100, max(0, next))
+export { initial, view, update }
+
+test "full volume" { view(update(80, 105)).value == 100 }

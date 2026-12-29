@@ -1,0 +1,16 @@
+use library ui
+
+record Deck { at: number, playing: bool }
+const titles = ["Night Glass", "Salt Water", "Thin Air"]
+const view = (state: Deck) -> ui.Transport -> ui.Transport {
+    title: titles[state.at], playing: state.playing, color: "mint"
+}
+const initial = () -> Deck -> Deck { at: 0, playing: false }
+const update = (state: Deck, next: text) -> Deck -> {
+    let step = match next { "prev" -> -1, "next" -> 1, _ -> 0 }
+    let index = (state.at + step + titles.length) % titles.length
+    return Deck { at: index, playing: if step == 0 { !state.playing } else { true } }
+}
+export { initial, view, update }
+
+test "wrap around" { view(update(initial(), "prev")).title == "Thin Air" }

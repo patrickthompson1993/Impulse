@@ -1,0 +1,18 @@
+{
+  "projects": {
+    "navigator": "Navigator.cradle",
+    "debug": "Debugger.cradle",
+    "frame": "Frame.cradle",
+    "workbench": "Workbench.cradle",
+    "editing": "Editing.cradle",
+    "language": "Language.cradle",
+    "projects": "Projects.cradle",
+    "repository": "Repository.cradle",
+    "connections": "Connections.cradle",
+    "refactor": "Refactor.cradle",
+    "values": "Values.cradle",
+    "terminal": "Terminal.cradle",
+    "jvm": "JVM.cradle",
+    "preview": "Preview.cradle"
+  }
+}

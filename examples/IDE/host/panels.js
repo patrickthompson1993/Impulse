@@ -1,0 +1,530 @@
+
+const symbolGlyph=s=>s.kind==='record'||s.kind==='class'?'box':s.kind==='tool'?'spark':s.kind==='node'&&!s.params.length?'dot':'function'
+const row=(...children)=>box('row',...children)
+const label=(...children)=>box('caption',...children)
+const rule=()=>el('hr')
+const token=(value,cls='')=>span('tag '+cls,value)
+const pretty=value=>typeof value==='number'?Number(value.toPrecision(8)).toString():fmt(value)??''
+const elapsed=ms=>ms<.01?'<0.01 ms':ms.toFixed(ms<10?2:1)+' ms'
+const buttonCmd=(id,title='',glyph='',cls='')=>{
+  const entry=actionItem(id)
+  const b=ib((title||entry[0])+(entry[3]?'  '+keys(entry[3]):''),glyph||entry[1],entry[2],cls)
+  b.dataset.command=id
+  return b
+}
+function renderBar(){
+  const top=$('#bar')
+  const chooser=button(S.space.name,switchWorkspace,'workspace','folder')
+  chooser.append(icon('down'))
+  chooser.title=S.space.root||'Switch local project'
+  const search=button('Search everywhere',()=>palette('everywhere'),'globalSearch','search')
+  search.append(grow(),el('kbd','',keys('Mod P')))
+  const nav=box('topLeft',
+    buttonCmd('actions','Main menu','menu','menuBtn'),button('',()=>dispatch('help'),'brand'),chooser,
+    buttonCmd('back','','back','navArrow'),buttonCmd('forward','','forward','navArrow'))
+  nav.firstChild.onclick=e=>mainMenu(e.currentTarget)
+  nav.querySelector('.brand').append(mark(),span('brandText','Impulse'))
+  nav.querySelector('.brand').title='About Impulse for Cradle'
+  const config=button(S.selected||'Select target',e=>{
+    const items=(S.targets||[]).map(name=>[name,name===S.selected?'check':'function',()=>{
+      S.selected=name;renderBar();renderRight()
+    }])
+    menu(e.currentTarget,[['Run configuration…','knobs',()=>dispatch('configure')],null,...items])
+  },'target')
+  config.append(icon('down'));config.title='Run configurations'
+  const run=buttonCmd('run','Run '+(S.selected||'program'),'play','go')
+  const live=buttonCmd('liveValues','','pulse','valuesBtn')
+  live.setAttribute('aria-pressed',String(!!pinnedRun))
+  live.append(span('valuesLabel','Live'))
+  const tools=box('runTools',config,run,buttonCmd('debug','','bug','debugBtn'),buttonCmd('test','','test','testBtn'),isJvm(activePath())?buttonCmd('jvm','JVM tools','box','valuesBtn'):live)
+  if(jvm.running)tools.append(buttonCmd('stop','Stop process','stop','danger'))
+  top.replaceChildren(nav,search,box('topRight',tools,span('topDivide'),buttonCmd('toggleSidebar','','sidebar','layoutBtn'),buttonCmd('toggleBottom','','bottom','layoutBtn'),buttonCmd('settings','','settings')))
+}
+function renderRails(){
+  for(const [selector,key,items] of [['#rail','left',S.views.left],['#tools','right',S.views.right]]){
+    const target=$(selector),active=key==='left'?S.layout.side:S.layout.right
+    target.replaceChildren()
+    for(const item of items){
+      const b=ib(item.label,item.glyph,()=>showPanel(key,item.action),'railItem')
+      b.classList.toggle('active',active===item.action)
+      b.setAttribute('aria-pressed',String(active===item.action));b.dataset.tool=item.action
+      target.append(b)
+    }
+    target.append(grow())
+    if(key==='left')target.append(buttonCmd('terminal','','terminal','railItem'),buttonCmd('help','Shortcuts and help','info','railItem'))
+    else target.append(buttonCmd('zen','Focus mode','expand','railItem'))
+  }
+}
+function showPanel(area,key,force=false){
+  const orig=S.layout
+  S.layout=cr('frame.show',S.layout,area,key,force,innerWidth)
+  if(area==='bottom')S.maximizing=!!S.layout.bottom&&S.maximizing
+  if(S.zen)S.zen=false
+  renderLayout()
+  if(area==='bottom'&&['terminal','repl'].includes(S.layout.bottom))$('#dockBody input, #dockBody .ptyInput')?.focus()
+  if(area==='left'){
+    if(S.layout.side==='search')$('#side input')?.focus()
+    if(S.layout.side==='git'&&orig.side!=='git')refreshGit().catch(fault)
+    if(force&&S.layout.side==='git')$('#side .vc')?.focus()
+  }
+}
+function applySizes(){
+  const root=$('#ide').style,p=S.prefs
+  root.setProperty('--side',bounded(p.sidebar,174,Math.max(174,innerWidth*.43))+'px')
+  root.setProperty('--inspector',bounded(p.inspector,234,Math.max(234,innerWidth*.44))+'px')
+  root.setProperty('--dock',bounded(p.dock,108,Math.max(108,innerHeight-320))+'px')
+  root.setProperty('--outline',bounded(p.outline,65,Math.max(85,innerHeight-340))+'px')
+  root.setProperty('--split',bounded(p.zoom*100,23,77)+'%')
+  root.setProperty('--size',p.font+'px');root.setProperty('--lh',themeMetrics().height+'px')
+  root.setProperty('--indent',p.indent)
+  impulseThemes.apply()
+  document.documentElement.classList.toggle('reduce',p.reduced)
+}
+function installGrip(grip,kind) {
+  const horizontal=grip.classList.contains('horizontal')
+  grip.setAttribute('role','separator');grip.setAttribute('aria-orientation',horizontal?'vertical':'horizontal')
+  grip.setAttribute('aria-label','Resize '+kind)
+  grip.tabIndex=0
+  const delta=(initial,shift)=>{
+    if(kind==='zoom')S.prefs.zoom=bounded(initial+shift/$('#editors').clientWidth,.23,.77)
+    else S.prefs[kind]=bounded(initial+shift*(kind==='sidebar'?1:-1),kind==='sidebar'?174:kind==='inspector'?234:85,horizontal?innerWidth*.44:Math.max(108,innerHeight-300))
+    applySizes()
+  }
+  grip.onpointerdown=e=>{
+    e.preventDefault()
+    const x=e.clientX,y=e.clientY,start=S.prefs[kind]
+    grip.setPointerCapture(e.pointerId)
+    grip.onpointermove=ev=>delta(start,horizontal?ev.clientX-x:ev.clientY-y)
+    grip.onlostpointercapture=()=>{grip.onpointermove=null;storage.set('settings',S.prefs)}
+  }
+  grip.onkeydown=e=>{
+    if(!['ArrowDown','ArrowUp','ArrowLeft','ArrowRight'].includes(e.key))return
+    e.preventDefault();delta(S.prefs[kind],['ArrowDown','ArrowRight'].includes(e.key)?12:-12);storage.set('settings',S.prefs)
+  }
+  grip.ondblclick=()=>{S.prefs[kind]=defaults[kind];applySizes();storage.set('settings',S.prefs)}
+}
+function renderLayout(){
+  const l=S.layout
+  $('#ide').classList.toggle('zen',S.zen)
+  $('#ide').classList.toggle('maximized',S.maximizing)
+  $('#editors').classList.toggle('split',l.split)
+  for(const [name,key] of [['side',l.side],['right',l.right],['dock',l.bottom]]){
+    $('#'+name).hidden=$('#'+name+'Grab').hidden=!key
+  }
+  applySizes();renderBar();renderRails();renderTabs()
+  renderSide();renderDock();renderRight();statusBar()
+}
+function statusPosition(pane,start,end){
+  const item=$('#position')
+  if(!item||!pane.doc)return
+  const row=pane.doc.row(start)
+  item.textContent='Ln '+(row+1)+', Col '+(start-pane.doc.starts[row]+1)+(end>start?'  ('+(end-start)+')':'')
+}
+function statusBar(){
+  if(!S.space)return
+  const problems=S.problems.length
+  const status=$('#status')
+  const pos=button('',()=>dispatch('line'),'pos');pos.id='position'
+  const summary=S.pending?'Checking…':problems?problems+' problem'+(problems===1?'':'s'):isJvm(activePath())?jvm.status():S.checked?.ok?'No problems':'Ready'
+  const branch=S.git?.branch|| (disk()?'Local folder':'Local workspace')
+  const info=S.checked?.report
+  status.replaceChildren(button(branch,()=>dispatch('git'),'workspaceState','branch'),
+    button(summary,()=>dispatch('problems'),problems?'danger':'verified',problems?'error':'check'),
+    info?button(info.passed+'/'+S.tests.length+' tests',()=>showPanel('bottom','test',true),'testStatus','test'):'',
+    grow(),S.zen?button('Exit focus mode',()=>dispatch('zen'),'success','collapse'):'',
+    pos,button('Spaces '+S.prefs.indent,()=>dispatch('settings'),'indent'),
+    span('encoding','UTF-8'),span('encoding',current()?.eol==='\r\n'?'CRLF':'LF'),
+    button(current()?cr('projects.kind',activePath()):'Cradle',()=>dispatch('docs'),'fileKind',fileGlyph(activePath()||'main.cradle')),
+    button(S.checked?.ms!=null?elapsed(S.checked.ms):'Metrics',()=>showMetrics(),'speed','pulse'))
+  if(current()){const {start,end}=S.active.range();statusPosition(S.active,start,end)}
+  document.title=(dirty().length?'● ':'')+(activePath()?fileName(activePath())+' — ':'')+S.space.name+' — Impulse for Cradle'
+}
+function treeContents(){
+  const root=box('tree')
+  const files=[...S.space.docs.keys(),...[...foldersOf(S.space)].map(f=>f+'/')]
+  function tree(prefix,depth){
+    const entries=new Map()
+    for(const path of files)if(path!==prefix&&path.startsWith(prefix)){
+      const rest=path.slice(prefix.length),slash=rest.indexOf('/')
+      entries.set(slash<0?rest:rest.slice(0,slash+1),slash>=0)
+    }
+    for(const [name,dir] of [...entries].sort((a,b)=>Number(b[1])-Number(a[1])||a[0].localeCompare(b[0]))){
+      const path=prefix+name
+      const open=S.expanded.has(path)
+      const b=button('',()=>{
+        if(dir){open?S.expanded.delete(path):S.expanded.add(path);renderSide();return}
+        return openDoc(path).then(()=>{if(innerWidth<740)showPanel('left','')})
+      },'treeEntry '+(dir?'folderRow':'fileRow'))
+      b.style.paddingLeft=(8+depth*15)+'px';b.title=path
+      b.append(dir?icon(open?'down':'right'):span('treeSpace'),icon(dir?open?'folderOpen':'folder':fileGlyph(path)),span('clip',dir?name.slice(0,-1):name))
+      if(dir)b.setAttribute('aria-expanded',String(open))
+      else {
+        b.dataset.doc=path
+        b.classList.toggle('dirty',S.space.docs.get(path)?.dirty)
+        b.classList.toggle('selected',path===activePath())
+        if(S.space.docs.get(path)?.external)b.append(grow(),icon('warning'))
+        else if(S.problems.some(p=>p.path===path))b.append(grow(),icon('error'))
+      }
+      b.oncontextmenu=e=>{e.preventDefault();fileMenu(e,path,dir)}
+      root.append(b)
+      if(dir&&open)tree(path,depth+1)
+    }
+  }
+  const head=button('',()=>{S.expanded.has('')?S.expanded.delete(''):S.expanded.add('');renderSide()},'treeEntry treeRoot')
+  head.append(icon(S.expanded.has('')?'down':'right'),icon('box'),span('clip',S.space.name))
+  head.oncontextmenu=e=>{e.preventDefault();menu(e,['new',...structureOptions(),'saveAll','export'])}
+  root.append(head)
+  if(S.expanded.has(''))tree('',1)
+  return root
+}
+// Use the editor's Cradle viewport math for lists that span many screens.
+// Keep a focused entry mounted when the user scrolls with the trackpad.
+function rowsIn(parent,items,make,name) {
+  if(items.length<=96){
+    for(const item of items)parent.append(make(item))
+    return
+  }
+  const height=28,content=box('rowWindow')
+  content.style.height=(height*items.length)+'px'
+  parent.classList.add('virtualList')
+  parent.setAttribute('aria-label',name)
+  parent.setAttribute('role','group')
+  parent.append(content)
+  const rows=new Map()
+  const update=()=>{
+    const first=kernel.viewportStart(parent.scrollTop,height)
+    const end=kernel.viewportEnd(parent.scrollTop,height,parent.clientHeight||500,items.length)
+    for(const [row,node] of rows){
+      if((row<first||row>=end)&&node!==document.activeElement){node.remove();rows.delete(row)}
+    }
+    let next=null
+    for(let i=end-1;i>=first;i--){
+      let node=rows.get(i)
+      if(!node){
+        node=make(items[i])
+        node.dataset.rank=i
+        node.style.top=(i*height)+'px'
+        content.insertBefore(node,next)
+        rows.set(i,node)
+      }
+      next=node
+    }
+  }
+  parent.onkeydown=e=>{
+    const index=Number(e.target.dataset.rank)
+    if(!Number.isInteger(index))return
+    const i=({ArrowDown:index+1,ArrowUp:index-1,Home:0,End:items.length-1})[e.key]
+    if(i===undefined||i<0||i>=items.length)return
+    e.preventDefault()
+    const top=i*height
+    if(top<parent.scrollTop)parent.scrollTop=top
+    else if(top+height>parent.scrollTop+parent.clientHeight)parent.scrollTop=top+height-parent.clientHeight
+    update()
+    rows.get(i).focus({preventScroll:true})
+  }
+  parent.onscroll=update
+  const resize=new ResizeObserver(()=>{
+    if(!parent.isConnected)resize.disconnect()
+    else update()
+  })
+  resize.observe(parent)
+  update()
+}
+function outline(){
+  const defs=S.symbols.filter(d=>d.path===activePath()).sort((a,b)=>a.start-b.start)
+  const content=box('outline',box('subhead',icon('outline'),'Structure',grow(),buttonCmd('symbol','','search')))
+  const scroll=box('outlineScroll')
+  rowsIn(scroll,defs,s=>{
+    const item=button(shortName(s.name),()=>navigate(s),'symbolEntry',symbolGlyph(s))
+    item.append(grow(),small(showType(s.type||s.kind)))
+    item.title=s.signature
+    return item
+  },'File structure')
+  if(!defs.length)scroll.append(small('No symbols in this file'))
+  content.append(scroll)
+  return content
+}
+function renderSide(quiet=false){
+  const side=$('#side'),key=S.layout.side
+  if(!key)return
+  if(quiet&&['search','git'].includes(key)&&side.querySelector('input:focus,textarea:focus'))return
+  const old=side.querySelector('.tree')?.scrollTop
+  const oldOutline=side.querySelector('.outlineScroll')
+  const oldTop=oldOutline?.dataset.path===activePath()?oldOutline.scrollTop:0
+  const oldTests=side.querySelector('.testChoices')?.scrollTop||0
+  const head=box('panelHead',el('strong','',cr('frame.heading','left',key)),grow())
+  if(key==='explorer')head.append(buttonCmd('new','New file','addFile'),ib('Project options','more',e=>menu(e.currentTarget,['openFile','openFolder','newProject','switch','saveAll','export',null,...structureOptions(),null,['Collapse folders','collapse',()=>{S.expanded=new Set(['']);renderSide()}]])))
+  head.append(ib('Hide tool window','minus',()=>showPanel('left','')))
+  side.replaceChildren(head)
+  if(key==='explorer'){
+    const tree=treeContents(),handle=box('grab vertical')
+    installGrip(handle,'outline')
+    side.append(tree,handle,outline());tree.scrollTop=old||0
+    const scroll=side.querySelector('.outlineScroll')
+    scroll.dataset.path=activePath();scroll.scrollTop=oldTop
+  }else if(key==='targets'){
+    const list=box('sideScroll stack')
+    list.append(button('Run configuration',()=>dispatch('configure'),'soft','knobs'))
+    for(const name of S.targets||[]){
+      const sym=symbolNamed(name),item=button(name,()=>runNamed(name),'choice','play')
+      item.title='Run '+(sym?.signature||name);list.append(item)
+    }
+    list.append(label('Breakpoints'))
+    for(const b of breakpoints()){
+      const item=button(fileName(b.path)+' · '+b.line,()=>navigate(b),'choice','dot')
+      list.append(row(item,ib('Edit breakpoint','edit',e=>pointMenu(e,b.path,b.line))))
+    }
+    if(!breakpoints().length)list.append(small('Click the gutter or press F9.'))
+    side.append(list)
+  }else if(key==='tests'){
+    side.append(testList(true))
+    const tests=side.querySelector('.testChoices')
+    if(tests)tests.scrollTop=oldTests
+  }
+  else if(key==='search')side.append(projectSearch())
+  else if(key==='history')side.append(localHistory())
+  else if(key==='git')side.append(versionControl())
+}
+function testList(compact=false){
+  if(isJvm(activePath()))return jvm.testList(compact)
+  const list=box('testList'+(compact?' compact':''))
+  if(!S.checked?.ok)return blank('Check the program first','Fix any compiler errors to run its tests.',button('Check',()=>dispatch('check'),'soft','check'))
+  const report=S.checked.report
+  const count=report.passed+' of '+S.tests.length+' passed'
+  list.append(box('summaryLine',span(report.ok?'success':'danger',count),grow(),!compact&&small(report.executed+' executed · '+report.reused+' reused'),buttonCmd('test','Rerun tests','refresh')))
+  const choices=box('testChoices')
+  list.append(choices)
+  rowsIn(choices,S.tests,t=>{
+    const b=button(t.name,()=>navigate(t),'testRow '+(t.passed?'passed':'failed'),t.passed?'check':'error')
+    if(!compact)b.append(grow(),small(fileName(t.path)+' · '+t.line))
+    b.title=t.full
+    b.oncontextmenu=e=>{e.preventDefault();menu(e,[['Show live values','pulse',()=>chooseLiveRun({name:t.full,test:true})],['Go to test','test',()=>navigate(t)]])}
+    return b
+  },'Test results')
+  return list
+}
+function renderDock(quiet=false) {
+  const key=S.layout.bottom,tabs=$('#dockTabs'),body=$('#dockBody')
+  if(!key)return
+  const controls=S.views.bottom.map(view=>{
+    const b=button(view.label,()=>showPanel('bottom',view.action,true),'toolTab'+(view.action===key?' active':''),view.glyph)
+    b.dataset.panel=view.action
+    if(view.action==='problems'&&S.problems.length)b.append(token(S.problems.length,'danger'))
+    return b
+  })
+  tabs.replaceChildren(box('tabstrip',...controls),grow(),
+    ib('More panels','more',e=>menu(e.currentTarget,S.views.bottom.map(v=>[v.label,v.glyph,()=>showPanel('bottom',v.action,true)]))),
+    ib(S.maximizing?'Restore panel':'Maximize panel',S.maximizing?'collapse':'expand',()=>{S.maximizing=!S.maximizing;renderLayout()}),
+    ib('Hide results','x',()=>showPanel('bottom','')))
+  if(quiet&&['terminal','repl'].includes(key)&&body.dataset.tool===key)return
+  const testTop=body.querySelector('.testChoices')?.scrollTop||0
+  body.dataset.tool=key
+  body.replaceChildren()
+  if(key==='jvm'||key==='debug'&&(isJvm(activePath())||jvm.debugging))return jvm.panel(body,key)
+  if(key==='debug')body.append(S.debugHost)
+  if(key==='test'){
+    body.append(testList())
+    const list=body.querySelector('.testChoices')
+    if(list)list.scrollTop=testTop
+  }
+  if(key==='output'&&isJvm(activePath())&&!S.logs.length)return jvm.panel(body,key)
+  if(key==='output')body.append(outputList())
+  if(key==='problems'){
+    if(!S.problems.length)body.append(blank('No problems','Diagnostics appear here as you type.'))
+    for(const issue of S.problems){
+      const title=button(issue.code+'  '+issue.message,()=>navigate(issue),'problem','error')
+      title.append(grow(),small(fileName(issue.path)+' · '+issue.line))
+      body.append(box('issue',title,issue.hint&&small(issue.hint),issue.replacement&&button('Review fix',()=>quickFix(issue),'soft','bulb')))
+    }
+  }
+  if(key==='usages'){
+    if(!S.usages.length)body.append(blank('Find usages','Select a name and press Shift F12.'))
+    for(const site of S.usages){
+      const b=button(fileName(site.path)+' · '+site.line,()=>navigate(site),'usage','link')
+      b.append(code(S.space.docs.get(site.path).line(site.line-1).trim()));body.append(b)
+    }
+  }
+  if(key==='terminal'||key==='repl')body.append(consolePanel(key))
+}
+function outputList(){
+  if(!S.logs.length)return blank('Run a function','Choose a target in the toolbar or use the gutter.',button('Run',()=>dispatch('run'),'primary','play'))
+  const list=box('outputList')
+  for(const item of [...S.logs].reverse()){
+    const entry=box('runEntry')
+    entry.append(box('runHeading',icon(item.kind==='bad'?'error':'play'),code(item.title),
+      small(item.at.toLocaleTimeString()),grow(),item.ms!=null&&token(elapsed(item.ms)),
+      ib('Copy output','copy',()=>copyText(fmt(item.value))),ib('Clear output','trash',()=>{S.logs=[];renderDock()})))
+    if(Array.isArray(item.value)&&item.value.length&&item.value[0]?.constructor===Object)
+      entry.append(recordsTable(item.value,item))
+    else entry.append(el('pre','runResult '+(item.kind==='bad'?'danger':''),pretty(item.value)))
+    if(item.kind==='ok'){
+      const tests=S.checked?.report
+      entry.append(box('runFoot',icon('check'),'Completed',span('dotSep','·'),item.generation!==S.generation?'Source has changed':tests?.ok?tests.passed+' tests passed':'Check tests',grow(),item.name&&item.context===S.context?.key&&button('Live values',()=>chooseLiveRun(item),'textBtn','eye'),button('Trace Impulse',()=>showPanel('right','trace',true),'textBtn','pulse')))
+    }
+    list.append(entry)
+  }
+  return list
+}
+
+let sculpture=null,sculptureHost=null,inspectorTicket=0
+const currentSymbol=()=>{
+  const doc=current(),offset=S.active?.range().start??0
+  return S.symbols.find(s=>s.path===doc?.path&&offset>=s.start&&offset<=s.end)||symbolNamed(S.selected)
+}
+function symbolButton(name,extra=''){
+  const def=symbolNamed(name)
+  if(!def)return code(name)
+  const b=button(name,()=>navigate(def),'symbolEntry',symbolGlyph(def))
+  if(extra)b.append(grow(),small(extra))
+  b.title=def.signature
+  return b
+}
+let mountedPreview
+function updateRightPreview(){
+  const preview=mountedPreview
+  if(!preview)return
+  Promise.resolve(preview.surface.sync()).catch(error=>{
+    if(mountedPreview===preview)fault(error)
+  })
+}
+function renderRight(strike=false){
+  const right=$('#right'),key=S.layout.right,ticket=++inspectorTicket
+  if(!key||key!=='trace'){
+    sculpture?.destroy();sculpture=null;sculptureHost=null
+  }
+  const visual=key==='preview'||key==='site'
+  if(mountedPreview){
+    if(mountedPreview.key===key&&mountedPreview.space===S.space){
+      updateRightPreview()
+      return
+    }
+    mountedPreview.surface.destroy()
+    mountedPreview=null
+  }
+  right.classList.toggle('visualInspector',visual)
+  if(!key)return
+  const head=box('panelHead',icon(S.views.right.find(v=>v.action===key)?.glyph),el('strong','',cr('frame.heading','right',key)),grow(),
+    ib('Hide inspector','minus',()=>showPanel('right','')))
+  const body=box('rightBody')
+  right.replaceChildren(head,body)
+  if(visual){
+    body.className='previewBody'
+    body.setAttribute('aria-label',cr('frame.heading','right',key))
+    const create=key==='site'?(typeof createSitePreview==='function'&&createSitePreview):(typeof createLivePreview==='function'&&createLivePreview)
+    if(create){
+      mountedPreview={key,space:S.space,surface:create(body)}
+      updateRightPreview()
+    }else body.append(blank('Preview unavailable','Rebuild Impulse to include this tool.'))
+    return
+  }
+  if(isJvm(activePath()))return jvm.inspector(body,key)
+  if(key==='trace'){
+    if(!sculptureHost){
+      sculptureHost=box('sculpture')
+      if(typeof createSculpture==='function')sculpture=createSculpture(sculptureHost)
+    }
+    body.append(sculptureHost)
+    const pin=pinnedRun,trace=pin?pin.trace:S.trace
+    const events=trace?.events||trace?.steps||[]
+    const run=pin||S.result
+    if(strike)sculpture?.strike(typeof run?.value==='number'?run.value:2)
+    if(pin&&!events.length){
+      body.append(box('traceTitle',span(pin.error?'danger':'dim',pin.summary)))
+      return
+    }
+    if(!events.length){
+      body.append(blank('Trace a run','Inspect the values that pass between functions.',button('Run and trace',()=>dispatch('run'),'primary','play')))
+      return
+    }
+    const scalar=!!trace?.events,steps=events.slice(0,150)
+    const spread=scalar?steps.reduce((n,s)=>Math.max(n,s.ownOperations),1):1
+    const result=pin?.test?(pin.failed?'Failed':'Passed'):scalar?pretty(trace.result):events.length+' steps'
+    const titleText=pin?(pin.test?'Live test':'Live run'):'Result'
+    const summary=box('traceValue'+(pin?.failed?' failedLive':''),box('traceTitle',span('dim',titleText),grow(),small(elapsed(run.elapsed))),row(el('strong','',result),grow(),code(pin?.label||run.name)))
+    summary.title=pin?.label||run.name
+    body.append(summary)
+    const title=box('subhead',icon('nodes'),scalar?'Call path':'Operations',grow(),token(events.length))
+    body.append(title)
+    const path=box('tracePath')
+    for(const [index,s] of steps.entries()){
+      const def=symbolNamed(s.symbol)||S.tests.find(t=>t.full===s.symbol)
+      const str=scalar?pretty(s.value):s.value
+      const b=button('',()=>def&&navigate(def),'traceStep')
+      const dot=span('stepDot',String(index+1))
+      const name=scalar?shortName(s.symbol):typeof s.op==='string'?s.op:s.op?.call||Object.keys(s.op||{})[0]||'value'
+      b.append(dot,box('stepBody',row(code(name),grow(),span('stepValue clip',String(str).slice(0,32))),
+        row(small(scalar?s.project||'local':s.symbol),grow(),small(scalar?s.ownOperations+' ops':showType(s.type)))))
+      b.title=s.symbol+(scalar?' · '+s.sourceBytes+' source bytes':'')
+      if(scalar)b.style.setProperty('--cost',Math.max(.02,s.ownOperations/spread)*100+'%')
+      path.append(b)
+    }
+    body.append(path)
+    if(events.length>150)body.append(small('Showing the first 150 events'))
+    const source=scalar?[...new Map(events.map(s=>[s.symbol,s.sourceBytes])).values()].reduce((a,b)=>a+b,0):enc.encode(JSON.stringify(S.context.files)).length
+    body.append(box('traceCost',icon('code'),small('Source context'),grow(),code(humanSize(source))),
+      pin?.test?button('Inspect live values',inspectValues,'soft','eye'):button('Debug this run',()=>runTarget(run.name,run.args,true,true),'soft','bug'))
+  }else if(key==='map'){
+    body.append(label('Connected files'))
+    for(const [name,path] of Object.entries(S.context?.byName||{})){
+      body.append(button(name||fileName(path),()=>openDoc(path),'choice','box'))
+      for(const link of S.checked?.links||[])if(link.from===name){
+        const item=button(link.to,()=>openDoc(S.context.byName[link.to]),'connection','forward')
+        item.append(grow(),token(link.kind));body.append(item)
+      }
+    }
+    body.append(rule(),label('Symbols'))
+    for(const s of S.symbols)body.append(symbolButton(s.name,s.uses?.length?s.uses.length+' calls':''))
+  }else if(!S.checked?.ok){
+    body.append(blank('No checked source','Open a Cradle file and resolve any errors.'))
+  }else{
+    inspector(key,body,ticket).catch(fault)
+  }
+}
+async function inspector(key,body,ticket){
+  const sym=currentSymbol()
+  if(key==='assistant'){
+    const workspace={revision:S.checked.revision,modules:S.context.files,links:S.checked.links,
+      definitions:S.symbols.map(s=>({name:s.name,signature:s.signature,kind:s.kind,uses:s.uses,callers:s.callers,effects:s.effects})),
+      tests:S.tests.map(t=>({name:t.full,passed:t.passed}))}
+    const json=JSON.stringify(workspace)
+    body.append(label('Connected source'),small('All linked Cradle modules. Export stays on this device until you share it.'))
+    for(const [name,src] of Object.entries(workspace.modules)){
+      const d=button(name||S.context.path,()=>openDoc(S.context.byName[name]),'choice','cradle')
+      d.append(grow(),small(humanSize(enc.encode(src).length)));body.append(d)
+    }
+    body.append(rule(),label('MCP access'))
+    const exposed=S.symbols.filter(s=>s.kind==='tool')
+    if(!exposed.length)body.append(small('No tools exported'))
+    for(const t of exposed)body.append(symbolButton(t.name,'tool'))
+    body.append(el('p','','Start a local stdio server from the saved project directory.'),el('pre','fragment','cradle mcp '+JSON.stringify(S.context.path)),label('Context · '+humanSize(enc.encode(json).length)),
+      button('Copy context',()=>copyText(json),'soft','copy'),button('Export context',()=>saveFile('context.json',json,'application/json'),'soft','download'))
+    return
+  }
+  if(key==='docs'){
+    body.append(label('Project reference'),button('Save Markdown',()=>dispatch('exportDocs'),'soft','download'),
+      button('Language guide',()=>guide(),'soft','book'))
+    for(const s of S.symbols){
+      const section=el('details','docEntry',el('summary','',s.name))
+      section.append(highlighted(s.signature),small([s.kind,...(s.effects||[])].join(' · ')),
+        button('Go to source',()=>navigate(s),'textBtn','file'))
+      if(s.uses?.length)section.append(label('Calls'),...s.uses.map(name=>symbolButton(name)))
+      if(s===sym)section.open=true
+      body.append(section)
+    }
+    return
+  }
+  if(!sym)return body.append(blank('Choose a declaration'))
+  const picker=dropdown('Inspect symbol',S.symbols.map(d=>d.name),sym.name,async name=>{await navigate(symbolNamed(name));renderRight()})
+  body.append(picker,highlighted(sym.signature))
+  if(!sym.data&&sym.runnable){
+    const out=await ask({method:'xray',symbol:sym.name})
+    if(ticket!==inspectorTicket)return
+    if(!out.error)body.append(label('Native lowering'),highlighted(out.nativeSource||''),small('Operations ≤ '+out.bound+' · '+out.sourceBytes+' source bytes'))
+  } else body.append(label('Typed source'),highlighted(S.context.sources[sym.path].slice(sym.start,sym.end)))
+  body.append(label('Effects'),small(sym.effects?.join(', ')||'Pure'),label('Called by'))
+  for(const caller of sym.callers||[])body.append(symbolButton(caller))
+  if(!sym.callers?.length)body.append(small('No direct callers'))
+  body.append(label('Dependencies'))
+  for(const used of sym.uses||[])body.append(symbolButton(used))
+  if(!sym.uses?.length)body.append(small('No direct dependencies'))
+}

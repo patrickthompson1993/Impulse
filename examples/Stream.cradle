@@ -1,0 +1,18 @@
+// One pure element calculation, two ways to apply it to a buffer.
+@level 1.6 -> gain
+@boost const amplify = (x: number) -> number -> x × gain
+@clip const clip = (x: number) -> number -> min(1, max(-1, x))
+
+@mix realtime tool batch process(samples) {
+    samples -> map(amplify) -> map(clip) -> output
+}
+@loop realtime batch explicit(samples) {
+    for sample in samples {
+        clip(amplify(sample)) -> output
+    }
+}
+
+test "boost small values" { process(0.25) == 0.4 }
+test "bound loud input" { process(3) == 1 }
+test "two views agree" { explicit(-0.25) == process(-0.25) }
+budget process(0.25) < 1 us

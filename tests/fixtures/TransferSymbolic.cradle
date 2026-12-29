@@ -1,0 +1,8 @@
+@steel 0.96 → rebound
+
+@hit const transfer = (speed: number): number => abs(speed) × rebound
+
+expose { transfer }
+
+test "at rest" { transfer(0) == 0 }
+test "from the left" { transfer(-2) == 1.92 }

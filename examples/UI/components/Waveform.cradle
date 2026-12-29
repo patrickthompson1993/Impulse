@@ -1,0 +1,14 @@
+use library ui
+
+const peaks = [12, 32, 24, 58, 84, 45, 66, 26, 17, 50, 28, 79,
+    92, 44, 69, 73, 27, 31, 59, 88, 41, 12, 50, 25]
+const view = (state: number) -> ui.Waveform -> ui.Waveform {
+    duration: 180, position: state,
+    levels: peaks.concat(peaks.reverse()), color: "violet"
+}
+const initial = () -> number -> 63
+const update = (state: number, next: number) -> number ->
+    min(180, max(0, next))
+export { initial, view, update }
+
+test "seek inside the track" { update(63, 200) == 180 }

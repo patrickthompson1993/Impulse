@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Artwork -> ui.Artwork {
+    title: "Low Orbit", artist: "Aster Lane",
+    variant: state, color: "violet"
+}
+const initial = () -> number -> 0
+const update = (state: number, next: number) -> number ->
+    floor(max(0, next)) % 4
+export { initial, view, update }
+
+test "rotate" { update(3, 4) == 0 }

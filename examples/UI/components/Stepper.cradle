@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Stepper -> ui.Stepper {
+    label: "Replicas", value: state, color: "sky"
+}
+
+const initial = () -> number -> 3
+const update = (state: number, next: number) -> number ->
+    max(0, floor(next))
+export { initial, view, update }
+
+test "whole units" { view(update(2, 3.5)).value == 3 }

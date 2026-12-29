@@ -1,0 +1,7 @@
+// Pure library with an internal coefficient.
+@surface 0.96 -> restitution
+@elastic const transfer = (speed: number) -> number -> { speed × restitution }
+
+export { transfer }
+
+test "steel loses some energy" { transfer(2) > 1 && transfer(2) < 2 }

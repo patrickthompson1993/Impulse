@@ -1,0 +1,13 @@
+use library ui
+const colors: text[] = [
+    "mint", "sky", "violet", "rose", "coral", "amber"
+]
+const view = (state: number) -> ui.Swatches -> ui.Swatches {
+    options: colors, selected: state
+}
+const initial = () -> number -> 2
+const update = (state: number, next: number) -> number ->
+    min(colors.length - 1, max(0, floor(next)))
+export { initial, view, update }
+
+test "first color" { view(update(1, 0)).selected == 0 }

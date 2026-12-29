@@ -1,0 +1,78 @@
+.ccConsole {
+  container-type:inline-size;
+  display:grid;
+  grid-template-rows:29px minmax(0,1fr) 33px;
+  height:100%;
+  width:100%;
+  min-width:0;
+  min-height:0;
+  overflow:hidden;
+  background:var(--bg);
+  color:var(--ink);
+  font:12px/1.55 var(--mono);
+  text-align:left;
+}
+.ccConsole *{box-sizing:border-box}
+.ccConsole .ccTools,.ccConsole .ccLine,.ccConsole .ccEntry{display:flex;align-items:center;gap:7px;min-width:0}
+.ccConsole .ccTools{
+  padding:0 8px 0 13px;
+  border-bottom:1px solid var(--line);
+  background:var(--panel);
+  font:11px/1.2 system-ui,sans-serif;
+}
+.ccConsole .ccLamp{flex:0 0 6px;width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent-bg)}
+.ccConsole.ccBusy .ccLamp{background:var(--gold)}
+.ccConsole .ccTitle,.ccConsole .ccHint,.ccConsole .ccPrompt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ccConsole .ccTitle{flex:0 1 auto;font-weight:600;color:var(--ink)}
+.ccConsole .ccTools .grow{flex:1}
+.ccConsole .ccHint{font-size:10.5px;flex:0 3 auto;color:var(--muted)}
+.ccConsole .ccAction,.ccConsole .ib {
+  cursor:pointer;
+  border:0;
+  background:transparent;
+  display:inline-flex;
+  justify-content:center;
+  align-items:center;
+  flex:none;
+  font:inherit;
+  border-radius:4px;
+  color:var(--muted);
+  padding:0 5px;
+  height:22px;
+}
+.ccConsole .ib{width:23px;padding:0}
+.ccConsole .ib svg{width:14px;height:14px}
+.ccConsole button:is(:hover,:focus-visible){background:var(--raised);color:var(--ink)}
+.ccConsole button:disabled{cursor:wait;opacity:.6}
+.ccConsole .ccLog{padding:7px 13px;min-height:0;overflow:auto;overscroll-behavior:contain;user-select:text;-webkit-user-select:text;cursor:text}
+.ccConsole .ccEntry{gap:10px;align-items:baseline;padding-bottom:1px}
+.ccConsole .ccEntry pre{
+  margin:0;padding:0;min-width:min-content;max-width:none;overflow:visible;
+  background:transparent;color:inherit;border:0;font:inherit;white-space:pre;tab-size:2;
+}
+.ccConsole.ccWrap .ccEntry pre{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ccConsole .ccType{font-size:10px;flex:none;color:var(--muted)}
+.ccConsole .ccEntry.ok,.ccConsole .ccPrompt{color:var(--accent)}
+.ccConsole .ccEntry.bad{color:var(--red)}
+.ccConsole .ccEntry.note{color:var(--gold)}
+.ccConsole .ccEntry.intro{color:var(--muted)}
+.ccConsole .ccEntry.request{color:var(--violet);padding-top:3px}
+.ccConsole .ccLine{background:var(--panel);padding:0 9px 0 13px;border-top:1px solid var(--line)}
+.ccConsole .ccLine:focus-within{border-top-color:var(--accent)}
+.ccConsole .ccPrompt{max-width:30%;font-weight:600}
+.ccConsole .ccLine input{
+  height:100%;flex:1;min-width:0;padding:0;margin:0;border:0;border-radius:0;
+  background:transparent;outline:none;box-shadow:none;color:var(--ink);font:inherit;caret-color:var(--accent);
+}
+.ccConsole .ccLine input::placeholder{color:var(--muted);font:inherit}
+.ccConsole .ccLine .ib{color:var(--accent);background:var(--accent-bg)}
+@container (max-width:515px) {
+  .ccConsole .ccHint{display:none}
+  .ccConsole .ccTools{gap:2px;padding:0 4px 0 8px}
+  .ccConsole .ccTitle{margin-left:4px}
+  .ccConsole .ccLog,.ccConsole .ccLine{padding-inline:8px}
+}
+@container (max-width:360px) {
+  .ccConsole .ccTools button:nth-of-type(3){display:none}
+  .ccConsole .ccAction{padding:0 3px}
+}

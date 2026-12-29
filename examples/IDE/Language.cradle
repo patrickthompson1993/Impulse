@@ -1,0 +1,59 @@
+// A color role describes syntax, never a particular theme.
+record Vocabulary {
+    keywords: text[]
+    types: text[]
+    literals: text[]
+    builtins: text[]
+    verbs: text[]
+}
+record Template { label: text, detail: text, body: text }
+record Candidate { name: text, kind: text, arguments: number, project: text }
+
+const words = () -> Vocabulary -> Vocabulary {
+    keywords: ("const let var return if else match use library service budget repeat next while map for in of " +
+        "export expose realtime async join parallel simulation state step result def defn ns require refer " +
+        "class constructor this interface implements extends override private public init self mut share new " +
+        "shared static as record web responses rails spring version profile port faults login model migrate " +
+        "create add seed repository client local env timeout controller inject resources at logic scope then " +
+        "expect required unique oneof default references test fn pub function tool").split(" "),
+    types: ["number", "bool", "text", "List", "f64", "void", "integer", "boolean"],
+    literals: ["true", "false", "pi", "null", "on", "off"],
+    builtins: ("abs sin cos tan sqrt floor ceil round pow min max clamp exp log log10 trunc fma hypot atan2 " +
+        "latch wasm view json call proxy relay summary traces trace otlp list find update delete redirect " +
+        "principal health ping metrics matches header contains count status").split(" "),
+    verbs: ["GET", "POST", "PUT", "PATCH", "DELETE"]
+}
+
+const snippets = () -> Template[] -> [
+    { label: "const", detail: "Typed function", body: "const transform = (value: number) -> number -> value * 2" },
+    { label: "test", detail: "Test block", body: "test \"expected result\" {\n    main() == 42\n}" },
+    { label: "record", detail: "Record type", body: "record Point { x: number, y: number }" },
+    { label: "class", detail: "Class with a private field", body: "class Monitor(private limit: number) {\n    healthy = () -> bool -> this.limit > 0\n}" },
+    { label: "match", detail: "Pattern matching", body: "match value {\n    0 -> 1,\n    _ -> 0,\n}" },
+    { label: "use library", detail: "Import library", body: "use library math" },
+    { label: "use service", detail: "Import service", body: "use service motion" },
+    { label: "main", detail: "Application entry", body: "const main = () -> number -> 42\nexport { main }" }
+]
+
+const priority = (fnItem: Candidate, project: text) -> number -> {
+    let entry = fnItem.name == "main" || fnItem.name.endsWith(".main")
+    let local = if fnItem.project == project { 5 } else { 0 }
+    let simple = if fnItem.arguments == 0 { 20 } else { 0 }
+    let entryScore = if entry { 100 } else { 0 }
+    return entryScore + local + simple + if fnItem.kind == "tool" { 10 } else { 0 }
+}
+const targets = (definitions: Candidate[], project: text) -> text[] ->
+    definitions.filter(item -> item.kind != "record" && item.kind != "class")
+        .sortByDescending(item -> priority(item, project)).map(item -> item.name)
+const smallType = (kind: text) -> text -> if kind == "f64" { "number" } else { kind }
+const callSignature = (name: text, inputs: text[], output: text) -> text ->
+    name + "(" + inputs.join(", ") + ") -> " + smallType(output)
+
+export { words, snippets, targets, smallType, callSignature }
+test "keyword palette" { words().keywords.includes("const") && words().types.includes("number") }
+test "entry outranks a local helper" {
+    let options = [Candidate { name: "kit.sum", kind: "tool", arguments: 0, project: "kit" },
+                   Candidate { name: "app.main", kind: "pub", arguments: 0, project: "app" }]
+    targets(options, "kit")[0] == "app.main"
+}
+test "show user types" { callSignature("gain", ["x: number"], "f64") == "gain(x: number) -> number" }

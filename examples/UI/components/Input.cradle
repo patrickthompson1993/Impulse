@@ -1,0 +1,13 @@
+use library ui
+
+const view = (state: text) -> ui.Input -> ui.Input {
+    label: "Project name",
+    placeholder: "Aurora",
+    value: state
+}
+
+const initial = () -> text -> ""
+const update = (state: text, next: text) -> text -> next
+export { initial, view, update }
+
+test "typing" { view(update("", "Luna")).value == "Luna" }

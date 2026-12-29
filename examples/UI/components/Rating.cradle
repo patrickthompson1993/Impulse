@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Rating -> ui.Rating {
+    label: "Rating", stars: state, color: "amber"
+}
+
+const initial = () -> number -> 4
+const update = (state: number, next: number) -> number ->
+    min(5, max(0, floor(next)))
+export { initial, view, update }
+
+test "five stars" { view(update(4, 6)).stars == 5 }

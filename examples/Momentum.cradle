@@ -1,0 +1,68 @@
+// Angles are in radians. Time is in seconds.
+const gravity = 9.81
+const length = 0.52
+const damping = 0.036
+const rebound = 0.993
+const radiance = 0.81
+
+const tension = gravity / length
+const loss = 1 - rebound
+const glow = radiance * (1 - loss)
+
+const acceleration = (angle: number, speed: number) -> number -> {
+    let pull = -tension * sin(angle)
+    return pull - damping * speed
+}
+
+const impulse = (closing: number, weight: number) -> number -> {
+    if (closing > 0 && weight > 0) {
+        return (1 + rebound) * closing / weight
+    } else {
+        return 0
+    }
+}
+
+const brightness = (energy: number) -> number -> min(1, max(0, glow * energy))
+
+expose { acceleration, impulse }
+export { brightness }
+realtime { impulse, brightness }
+
+test "suspension has a positive length" { length > 0.1 && length <= 2 }
+test "gravity points down" { gravity > 0 && gravity <= 40 }
+test "a hanging ball stays at rest" { acceleration(0, 0) == 0 }
+test "gravity pulls inward" { acceleration(0.5, 0) < 0 && acceleration(-0.5, 0) > 0 }
+test "drag never adds energy" { damping >= 0 && acceleration(0, 1) <= 0 }
+test "contact never creates energy" { rebound >= 0 && rebound <= 1 }
+test "separating balls do not collide" { impulse(-1, 2) == 0 }
+test "equal masses transfer momentum" { abs(impulse(2, 2) - (1 + rebound)) < 1e-9 }
+test "the glow stays bounded" { brightness(0) == 0 && brightness(8) <= 1 && glow > 0 }
+
+// A missed time budget triggers a warning.
+budget impulse(2, 2) < 1 us
+budget brightness(0.75) < 1 us
+
+// A Latch holds the left Relay at a negative angle or the right at a
+// positive angle. Zero releases it. Try hold(-0.65) in the Studio REPL.
+const catchAngle = latch(0, withinReach)
+
+const withinReach = (angle: number) -> bool -> abs(angle) <= 0.74
+const held = () -> number -> catchAngle.read()
+
+let hold = (angle: number) -> number -> catchAngle.reset(angle)
+let release = () -> number -> catchAngle.reset(0)
+
+export { held, hold, release }
+
+test "a catch holds until released" {
+    let caught = hold(-0.65)
+    let angle = held()
+    let free = release()
+    caught == -0.65 && angle == caught && free == 0 && held() == 0
+}
+
+test "the catch rejects a pull beyond its reach" {
+    let caught = hold(0.52)
+    let kept = hold(3)
+    kept == caught && held() == 0.52
+}

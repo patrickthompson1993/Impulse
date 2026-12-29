@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number[]) -> ui.Equalizer -> ui.Equalizer {
+    bands: state, labels: ["60", "250", "1k", "4k", "12k"],
+    color: "coral"
+}
+const initial = () -> number[] -> [3, 1, -2, 0, 4]
+const update = (state: number[], next: number[]) -> number[] ->
+    next.map(db -> min(12, max(-12, db)))
+export { initial, view, update }
+
+test "cap gain" { update(initial(), [15, -14]) == [12, -12] }

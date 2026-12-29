@@ -1,0 +1,29 @@
+// Turn a service response into a light level in the dashboard.
+const signal = (status: number) -> number -> match status {
+    200..=299 -> 1,
+    304 -> 0.75,
+    404 | 410 -> 0.25,
+    500..600 -> 0.1,
+    _ -> 0,
+}
+
+const light = (status: number, online: bool) -> number -> {
+    return if online { signal(status) } else { 0 }
+}
+
+const fault = (status: number) -> bool -> match status {
+    408 | 429 -> true,
+    500..600 -> true,
+    _ -> false,
+}
+
+expose { signal, light, fault }
+realtime { signal, light, fault }
+
+test "successful response" { signal(200) == 1 && signal(299) == 1 }
+test "cached response" { light(304, true) == 0.75 }
+test "missing or removed" { signal(404) == signal(410) && signal(410) == 0.25 }
+test "upper limit excluded" { signal(599) == 0.1 && signal(600) == 0 }
+test "offline" { light(200, false) == 0 }
+test "faults" { fault(429) && fault(502) && !fault(204) }
+test "unknown status" { signal(-1) == 0 }

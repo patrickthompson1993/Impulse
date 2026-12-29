@@ -1,0 +1,57 @@
+// Try changing Catalog's budget from 120 to 140 ms in main().
+// The Website preview updates after all tests pass.
+record Service {
+    name: text
+    p95: number
+    budget: number
+    over: bool
+    load: number
+    note: text
+}
+record Dashboard {
+    title: text
+    services: Service[]
+    hot: number
+    history: number[]
+    peak: number
+}
+
+const measure = (name: text, p95: number, budget: number, note: text) -> Service ->
+    Service {
+        name: name, p95: p95, budget: budget, over: p95 > budget,
+        load: if budget > 0 { min(100, 100 * p95 / budget) } else { 100 },
+        note: note
+    }
+
+const overview = (services: Service[], history: number[]) -> Dashboard ->
+    Dashboard {
+        title: "Service health",
+        services: services,
+        hot: services.filter(row -> row.over).length,
+        history: history,
+        peak: history.sortByDescending(ms -> ms).at(0, 0)
+    }
+
+const main = () -> Dashboard -> overview([
+    measure("Gateway", 48, 100, "Entry point for requests from the web app."),
+    measure("Catalog", 132, 120, "Check the search index before raising the budget."),
+    measure("Playback", 64, 100, "Time to return a playable stream URL.")
+], [40, 56, 43, 55, 69, 81, 65, 57, 93, 79, 42, 49, 69, 63, 79, 88, 68, 72, 98, 117, 86, 132, 97, 83])
+
+export { main, measure, overview }
+
+test "meeting a budget exactly is healthy" {
+    !measure("Search", 50, 50, "").over
+}
+test "the indicator stops at the edge of the bar" {
+    let row = measure("Search", 60, 50, "")
+    row.over && row.load == 100
+}
+test "the dashboard counts one slow service" {
+    let rows = [measure("API", 48, 50, ""), measure("Search", 60, 50, "")]
+    let report = overview(rows, [48, 60, 32])
+    report.hot == 1 && report.peak == 60
+}
+test "no samples means no peak" {
+    overview([], []).peak == 0
+}

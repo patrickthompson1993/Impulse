@@ -1,0 +1,13 @@
+const input = 6
+const gain = 7
+const output = input * gain
+
+const main = () -> number -> output
+
+const multiply = (value: number) -> number -> value * gain
+
+export { main }
+expose { multiply }
+
+test "main follows the patch" { main() == multiply(input) }
+test "zero stays quiet" { multiply(0) == 0 }

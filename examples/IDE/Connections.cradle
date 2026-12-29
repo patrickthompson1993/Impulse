@@ -1,0 +1,92 @@
+// The two hosts share the same policy for checkpointing, diagnostics and
+// tracing downstream impact. Disks and network access belong to the host.
+record Edge { from: text, to: text, kind: text }
+record Route { caller: text, dependency: text, evidence: text }
+record Check { state: text, passed: number, failed: number }
+record Health { label: text, tone: text }
+
+const routes = (edges: Edge[], project: text) -> Route[] ->
+    edges.filter(edge -> project == "" || edge.from == project || edge.to == project)
+        .map(edge -> Route {
+            caller: edge.from, dependency: edge.to,
+            evidence: if edge.kind == "declared" { "Declared" }
+                else if edge.kind == "service" { "Service" } else { "Library" }
+        })
+
+// Missing tests and unavailable runners must never produce a green badge.
+const health = (checks: Check[], missing: number) -> Health -> {
+    return if missing > 0 { Health { label: "Missing source", tone: "danger" } }
+        else if checks.some(item -> item.state == "error") { Health { label: "Check failed", tone: "danger" } }
+        else if checks.some(item -> item.failed > 0 || item.state == "failed") { Health { label: "Failing tests", tone: "danger" } }
+        else if checks.length == 0 || checks.every(item -> item.state == "unavailable") { Health { label: "Source only", tone: "muted" } }
+        else if checks.some(item -> item.passed == 0) { Health { label: "Partial coverage", tone: "warn" } }
+        else { Health { label: "Tests passed", tone: "success" } }
+}
+
+// A green preview must cover the change. A deleted test is a lost check,
+// even when the remaining tests all pass.
+const outgoing = (checks: Check[], missing: number, outside: number, gaps: number, lost: number) -> Health -> {
+    let result = health(checks, missing)
+    return if result.tone == "danger" { result }
+        else if lost > 0 { Health { label: "Tests removed", tone: "warn" } }
+        else if checks.length == 0 { Health { label: "No connected changes", tone: "muted" } }
+        else if outside > 0 || gaps > 0 { Health { label: "Partial coverage", tone: "warn" } }
+        else { result }
+}
+
+const checkpointBlock = (name: text, known: text[], count: number, problem: text) -> text -> {
+    return if problem != "" { problem }
+        else if count == 0 { "Connect a project first." }
+        else if name.trim() == "" { "Name this checkpoint." }
+        else if name.length > 64 || name.trim() != name || name.lower() == "live" || name.lower() == "head" {
+            "Use a short name other than live or head."
+        } else if known.some(item -> item == name) { "That checkpoint already exists." }
+        else { "" }
+}
+
+const worktreeBlock = (names: text[]) -> text -> {
+    return if names.length < 2 || names.length > 10 { "Enter 2 to 10 agent names." }
+        else if names.some(name -> name.lower() == "base") { "The base folder is reserved." }
+        else if names.some(name -> names.filter(other -> name.lower() == other.lower()).length > 1) {
+            "Choose a different name for each agent."
+        } else { "" }
+}
+
+// Never infer consent from a preview. A region counts only after a choice
+// or an explicit edit. The store also checks the pinned revisions and paths.
+const resolveBlock = (total: number, decided: number, name: text) -> text -> {
+    let remaining = total - decided
+    return if total < 1 || remaining < 0 { "Review these versions again." }
+        else if remaining == 1 { "1 conflict left" }
+        else if remaining > 1 { text(remaining) + " conflicts left" }
+        else if name.trim() == "" { "Name the combined checkpoint." }
+        else { "" }
+}
+
+const delta = (before: text, after: text) -> text ->
+    if before == "" { "Added" } else if after == "" { "Removed" }
+    else if before == after { "Unchanged" } else { "Updated" }
+
+export { health, outgoing, routes, checkpointBlock, worktreeBlock, resolveBlock, delta }
+
+test "follow both sides of one relay" {
+    let data = [Edge { from: "web", to: "catalog", kind: "service" }, Edge { from: "catalog", to: "score", kind: "library" }]
+    routes(data, "catalog").length == 2 && routes(data, "web")[0].dependency == "catalog"
+}
+test "reserve live" { checkpointBlock("live", [], 1, "") != "" && checkpointBlock("before", [], 1, "") == "" }
+test "immutable labels" { checkpointBlock("before", ["before"], 1, "") != "" }
+test "show incomplete evidence" { health([Check { state: "passed", passed: 0, failed: 0 }], 0).tone == "warn" }
+test "failed connections stand out" { health([Check { state: "failed", passed: 1, failed: 2 }], 0).tone == "danger" }
+test "missing source wins" { health([Check { state: "passed", passed: 1, failed: 0 }], 1).tone == "danger" }
+test "do not claim coverage beyond the selected sources" {
+    let good = [Check { state: "passed", passed: 3, failed: 0 }]
+    outgoing(good, 0, 1, 0, 0).tone == "warn" && outgoing(good, 0, 0, 0, 1).label == "Tests removed"
+}
+test "a broken build wins over missing coverage" {
+    outgoing([Check { state: "error", passed: 0, failed: 0 }], 0, 4, 1, 2).tone == "danger"
+}
+test "branch a group" { worktreeBlock(["physics", "ui"]) == "" && worktreeBlock(["solo"]) != "" }
+test "unique agent folders" { worktreeBlock(["UI", "ui"]) != "" && worktreeBlock(["Base", "ui"]) != "" }
+test "review every conflict" { resolveBlock(3, 1, "joined") == "2 conflicts left" && resolveBlock(1, 0, "joined") == "1 conflict left" }
+test "require a named result" { resolveBlock(2, 2, "") != "" && resolveBlock(2, 2, "joined") == "" }
+test "classify source" { delta("a", "b") == "Updated" && delta("", "b") == "Added" }

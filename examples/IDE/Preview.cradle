@@ -1,0 +1,85 @@
+// Impulse renders the programmer's typed view. Layout, gestures, replay
+// policy, differences and generated regression tests live in Cradle.
+record Slot { key: text, kind: text }
+record Surface { key: text, kind: text, renderer: text, height: number }
+record Request { name: text, value: text }
+record Change { field: text, before: text, after: text }
+record Tool { name: text, icon: text, hint: text }
+
+const tools = () -> Tool[] -> [
+    { name: "Record", icon: "dot", hint: "Record interactions for replay" },
+    { name: "Compare", icon: "split", hint: "Pin this version and compare the same inputs" },
+    { name: "Inspect", icon: "target", hint: "Pick a control to reveal its code and properties" }
+]
+
+const renderer = (kind: text) -> text -> match kind {
+    "Cradle" | "Spring" -> "kinetic",
+    "Chart" | "Bars" | "Meter" | "Progress" | "Status" | "Toast" -> "display",
+    "Waveform" | "Transport" | "Track" | "Favorite" | "Artist" | "Genres"
+    | "Queue" | "Volume" | "Equalizer" | "Playlist" | "Ticket" | "Artwork" -> "music",
+    "Button" | "Slider" | "Stepper" | "Switch" | "Tabs" | "Input" | "Swatches" | "Rating" -> "control",
+    _ -> "unknown"
+}
+
+const height = (kind: text) -> number -> match kind {
+    "Artwork" -> 224, "Cradle" -> 212, "Chart" | "Bars" -> 175,
+    "Equalizer" | "Meter" -> 206, "Queue" | "Toast" | "Genres" -> 150,
+    "Transport" | "Waveform" | "Slider" | "Input" | "Volume" | "Rating" -> 88,
+    _ -> 72
+}
+
+const layout = (slots: Slot[]) -> Surface[] ->
+    slots.map(slot -> Surface {
+        key: slot.key, kind: slot.kind, renderer: renderer(slot.kind),
+        height: height(slot.kind)
+    })
+
+const resume = (sameView: bool, compatible: bool, recording: bool,
+                sameInitial: bool, actions: number) -> text -> {
+    if !sameView { "fresh" }
+    else if !compatible { "reset" }
+    else if recording && actions > 0 { "replay" }
+    else if !sameInitial { "reset" }
+    else { "keep" }
+}
+
+const differences = (fields: Change[]) -> Change[] ->
+    fields.filter(field -> field.before != field.after)
+
+const statement = (action: Request, previous: text, index: number) -> text ->
+    "    let step" + text(index) + " = " + action.name + "(" + previous + ", " + action.value + ")"
+
+// A screen can contain private types from different projects. Compare
+// individual fields through view() so the test stays valid in its own file.
+const snapshot = (start: text, steps: Request[], state: text, checks: text[]) -> text -> {
+    let rows = steps.map((action, i) -> statement(action,
+        if i == 0 { start } else { "step" + text(i) }, i + 1))
+    let last = if steps.length == 0 { start } else { "step" + text(steps.length) }
+    let expected = if state == "" { checks } else { [last + " == " + state].concat(checks) }
+    return rows.concat(["    let screen = view(" + last + ")",
+        "    " + expected.join(" &&\n        ")]).join("\n")
+}
+
+export { tools, renderer, layout, resume, differences, snapshot }
+test "capture the screen of a stateless view" {
+    snapshot("", [], "", ["screen.value == 2"]) == "    let screen = view()\n    screen.value == 2"
+}
+test "an interactive screen has one renderer per field" {
+    let slots = [Slot { key: "song", kind: "Track" }, Slot { key: "active", kind: "Switch" }]
+    layout(slots).map(item -> item.renderer) == ["music", "control"]
+}
+test "unknown records stay inert" { renderer("Header") == "unknown" }
+test "edits can replay the same interactions against a new initial state" {
+    resume(true, true, true, false, 3) == "replay"
+}
+test "unrelated screens never share state" { resume(false, true, true, true, 2) == "fresh" }
+test "changing a record type requires new state" { resume(true, false, true, true, 2) == "reset" }
+test "compatible edits retain interaction state" { resume(true, true, false, true, 2) == "keep" }
+test "compare only reports visible changes" {
+    differences([Change { field: "level", before: "3", after: "3" }]).length == 0
+}
+test "a captured gesture becomes readable source" {
+    let events = [Request { name: "update", value: "3" }]
+    snapshot("initial()", events, "6", ["screen.value == 6"]) ==
+        "    let step1 = update(initial(), 3)\n    let screen = view(step1)\n    step1 == 6 &&\n        screen.value == 6"
+}

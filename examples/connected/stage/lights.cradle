@@ -1,0 +1,9 @@
+use service motion
+@beam const light = (speed: number) -> number -> {
+    min(1, motion.collision(speed) × 0.5)
+}
+
+expose { light }
+
+test "lamp is dark at rest" { light(0) == 0 }
+test "lamp cannot overdrive" { light(100) == 1 }

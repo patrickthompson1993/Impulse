@@ -1,0 +1,51 @@
+// A read-only interface for both local and remote monitors.
+interface Probe {
+    healthy = () -> bool
+    latency = () -> number
+}
+
+class Monitor(private limit: number) implements Probe {
+    private elapsed: number = 0
+
+    mut record = (ms: number) -> void -> {
+        this.elapsed = max(0, ms)
+    }
+
+    latency = () -> number -> this.elapsed
+    withinLimit = () -> bool -> this.latency() <= this.limit
+    healthy = () -> bool -> this.withinLimit()
+}
+
+class Remote(limit: number, private online: bool) extends Monitor(limit) {
+    override healthy = () -> bool -> this.online && this.withinLimit()
+}
+
+const healthy = (ms: number, online: bool) -> bool -> {
+    let service = new Remote(25, online)
+    const observer: Probe = share service
+    service.record(ms)
+    return observer.healthy()
+}
+
+const difference = (ms: number) -> number -> {
+    let owner = new Monitor(25)
+    owner.record(4)
+    const live: Probe = share owner
+    const snapshot = owner
+    owner.record(ms)
+    return live.latency() - snapshot.latency()
+}
+
+const choose = (remote: bool) -> bool -> {
+    const probe: Probe = if remote { new Remote(25, false) } else { new Monitor(25) }
+    return probe.healthy()
+}
+
+expose { healthy, difference, choose }
+realtime { healthy, difference, choose }
+
+test "within budget" { healthy(18, true) }
+test "missed budget" { !healthy(35, true) }
+test "offline overrides the base result" { !healthy(2, false) }
+test "one writer and two different reads" { difference(15) == 11 }
+test "the runtime chooses the implementation" { choose(false) && !choose(true) }

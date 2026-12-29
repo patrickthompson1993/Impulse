@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Meter -> ui.Meter {
+    label: "CPU load", value: state, color: "amber"
+}
+
+const initial = () -> number -> 74
+const update = (state: number, next: number) -> number ->
+    min(100, max(0, next))
+export { initial, view, update }
+
+test "zero floor" { view(update(12, -1)).value == 0 }

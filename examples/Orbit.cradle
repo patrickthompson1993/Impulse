@@ -1,0 +1,80 @@
+// Five bodies, ten pairwise forces. Distances are AU and time is in years.
+// Initial data from clbg-kernels/nbody, blood-benchmarks at 0e90979.
+// The array order is Sun, Jupiter, Saturn, Uranus, Neptune.
+@mass 4 × π × π -> sun
+@calendar 365.24 -> days
+@stride 0.01 -> dt
+
+@distance const squared = (a: number, b: number, c: number) -> number -> a*a + b*b + c*c
+
+@orbit simulation orbit(steps) {
+    let mass = [sun, 9.54791938424326609e-4 * sun, 2.85885980666130812e-4 * sun,
+                4.36624404335156298e-5 * sun, 5.15138902046611451e-5 * sun]
+    state x = [0, 4.84143144246472090, 8.34336671824457987,
+               12.8943695621391310, 15.3796971148509165]
+    state y = [0, -1.16032004402742839, 4.12479856412430479,
+               -15.1111514016986312, -25.9193146099879641]
+    state z = [0, -0.103622044471123109, -0.403523417114321381,
+               -0.223307578892655734, 0.179258772950371181]
+    state vx = [0, 1.66007664274403694e-3 * days, -2.76742510726862411e-3 * days,
+                2.96460137564761618e-3 * days, 2.68067772490389322e-3 * days]
+    state vy = [0, 7.69901118419740425e-3 * days, 4.99852801234917238e-3 * days,
+                2.37847173959480950e-3 * days, 1.62824170038242295e-3 * days]
+    state vz = [0, -6.90460016972063023e-5 * days, 2.30417297573763929e-5 * days,
+                -2.96589568540237556e-5 * days, -9.51592254519715870e-5 * days]
+
+    // Balance the initial momentum by giving the Sun a small velocity.
+    for i in 1..5 {
+        vx[0] += vx[i] * mass[i]
+        vy[0] += vy[i] * mass[i]
+        vz[0] += vz[i] * mass[i]
+    }
+    vx[0] = -vx[0] / sun
+    vy[0] = -vy[0] / sun
+    vz[0] = -vz[0] / sun
+
+    step {
+        for i in 0..4 {
+            for j in i+1..5 {
+                let dx = x[i] - x[j]
+                let dy = y[i] - y[j]
+                let dz = z[i] - z[j]
+                let r2 = squared(dx, dy, dz)
+                let pull = dt / (r2 * sqrt(r2))
+                let towardJ = mass[j] * pull
+                let towardI = mass[i] * pull
+                vx[i] -= dx * towardJ
+                vy[i] -= dy * towardJ
+                vz[i] -= dz * towardJ
+                vx[j] += dx * towardI
+                vy[j] += dy * towardI
+                vz[j] += dz * towardI
+            }
+        }
+        // Symplectic Euler uses the new velocities for the drift.
+        for i in 0..5 {
+            x[i] += dt * vx[i]
+            y[i] += dt * vy[i]
+            z[i] += dt * vz[i]
+        }
+    }
+
+    state energy = 0
+    for i in 0..5 {
+        energy += 0.5 * mass[i] * squared(vx[i], vy[i], vz[i])
+        for j in i+1..5 {
+            let r = sqrt(squared(x[i]-x[j], y[i]-y[j], z[i]-z[j]))
+            energy -= (mass[i] * mass[j]) / r
+        }
+    }
+    result energy
+}
+
+@sample const energyAfterYear = () -> number -> orbit(100)
+
+expose { energyAfterYear }
+realtime { squared }
+
+test "initial energy" { abs(orbit(0) + 0.169075164) < 0.000000001 }
+test "one year remains bound" { energyAfterYear() < 0 }
+test "energy drift over a year" { abs(energyAfterYear() - orbit(0)) < 0.0001 }

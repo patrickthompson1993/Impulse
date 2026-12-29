@@ -1,0 +1,13 @@
+use library ui
+
+const view = (state: bool) -> ui.Switch -> ui.Switch {
+    label: "Live sync",
+    enabled: state,
+    color: "mint"
+}
+
+const initial = () -> bool -> true
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "turn off" { !view(update(true, false)).enabled }

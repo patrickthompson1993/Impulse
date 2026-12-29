@@ -1,0 +1,13 @@
+use library ui
+
+const view = (state: number) -> ui.Status -> ui.Status {
+    label: ["Online", "Deploying", "Offline"][state],
+    color: ["mint", "amber", "rose"][state]
+}
+
+const initial = () -> number -> 0
+const update = (state: number, next: number) -> number ->
+    max(0, floor(next)) % 3
+export { initial, view, update }
+
+test "cycle" { view(update(2, 3)) == view(0) }

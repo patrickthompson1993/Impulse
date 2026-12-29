@@ -1,0 +1,57 @@
+{
+  "title": "Service health",
+  "hot": 1,
+  "peak": 132,
+  "history": [
+    40,
+    56,
+    43,
+    55,
+    69,
+    81,
+    65,
+    57,
+    93,
+    79,
+    42,
+    49,
+    69,
+    63,
+    79,
+    88,
+    68,
+    72,
+    98,
+    117,
+    86,
+    132,
+    97,
+    83
+  ],
+  "services": [
+    {
+      "budget": 100,
+      "load": 48,
+      "name": "Gateway",
+      "note": "Entry point for requests from the web app.",
+      "over": false,
+      "p95": 48
+    },
+    {
+      "budget": 120,
+      "load": 100,
+      "name": "Catalog",
+      "note": "Check the search index before raising the budget.",
+      "over": true,
+      "p95": 132
+    },
+    {
+      "budget": 100,
+      "load": 64,
+      "name": "Playback",
+      "note": "Time to return a playable stream URL.",
+      "over": false,
+      "p95": 64
+    }
+  ]
+}

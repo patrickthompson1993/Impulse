@@ -1,0 +1,18 @@
+.jvmPanel,.jvmInfo,.jvmTests{display:flex;flex-direction:column;gap:9px;padding:12px 15px;min-width:0}
+.jvmBar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.jvmPanel .soft,.jvmPanel .primary,.jvmTests .soft{font-size:12px;min-height:26px;padding:4px 9px}
+.jvmPanel button:disabled{opacity:.48;cursor:default}
+.jvmLog{font:12px/1.6 var(--mono);background:var(--bg);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;margin:0;max-height:44vh;overflow:auto;user-select:text;-webkit-user-select:text}
+.jvmInfo code,.jvmInfo .choice,.jvmTests .testRow{white-space:normal;overflow-wrap:anywhere;text-align:left;justify-content:flex-start}
+.jvmSplit{display:grid;grid-template-columns:minmax(144px,1fr) minmax(220px,2fr);gap:14px;overflow:auto}
+.jvmFrames,.jvmLocals{max-height:30vh;min-width:0;overflow:auto}
+.jvmFrames .selected{background:var(--accent-bg);color:var(--accent)}
+.jvmLocals .row{border-bottom:1px solid var(--line);padding:4px 6px}
+.jvmLocals code{white-space:pre-wrap;overflow-wrap:anywhere}
+.jvmLocals .jvmMember{padding-left:25px}
+.jvmTasks summary{cursor:pointer;padding:6px 0;font-weight:600}
+.jvmTaskList{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:4px;max-height:26vh;overflow:auto;margin-top:8px}
+.jvmTaskList button{overflow:hidden;justify-content:flex-start}
+.jvmTaskList small{overflow:hidden;text-overflow:ellipsis}
+.jvmTaskList .choice{font-family:var(--mono);font-size:12px}
+@media(max-width:660px){.jvmPanel{padding:8px}.jvmPanel .soft,.jvmPanel .primary{padding:4px 6px}.jvmSplit{display:flex;flex-direction:column}}

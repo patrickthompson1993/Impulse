@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: number) -> ui.Progress -> ui.Progress {
+    label: "Upload", value: state, color: "sky"
+}
+
+const initial = () -> number -> 42
+const update = (state: number, next: number) -> number ->
+    min(100, max(0, next))
+export { initial, view, update }
+
+test "finish" { view(update(99, 100)).value == 100 }

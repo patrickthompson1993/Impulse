@@ -1,0 +1,8 @@
+use library material
+@contact const collision = (speed: number) -> number -> {
+    material.transfer(abs(speed))
+}
+
+expose { collision }
+
+test "direction does not affect intensity" { collision(-2) == collision(2) }

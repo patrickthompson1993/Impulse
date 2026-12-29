@@ -1,0 +1,75 @@
+// Press Play or drag the waveform in Live UI.
+// Change a color while you play. Your place stays put.
+use library ui
+
+record Player {
+    track: number, playing: bool, position: number, level: number
+}
+
+record Screen {
+    cover: ui.Artwork,
+    transport: ui.Transport,
+    seek: ui.Waveform,
+    level: ui.Volume
+}
+
+const names = ["Night Glass", "Thin Air", "Quiet Hours"]
+const colors = ["violet", "coral", "sky"]
+const peaks = [12, 26, 19, 48, 72, 45, 61, 30, 17, 55,
+    29, 79, 92, 51, 69, 28, 48, 35, 13, 65, 80, 32, 20]
+
+const initial = () -> Player -> Player {
+    track: 0, playing: false, position: 52, level: 68
+}
+
+const view = (state: Player) -> Screen -> {
+    let color = colors[state.track]
+    let title = names[state.track]
+    return Screen {
+        cover: ui.Artwork {
+            title, artist: "Aster Lane", variant: state.track, color
+        },
+        transport: ui.Transport { title, playing: state.playing, color },
+        seek: ui.Waveform {
+            duration: 180, position: state.position,
+            levels: peaks.concat(peaks.reverse()), color
+        },
+        level: ui.Volume { label: "Volume", value: state.level, color }
+    }
+}
+
+const selectTrack = (s: Player, track: number) -> Player ->
+    Player { track: track % names.length, playing: true, position: 0, level: s.level }
+
+const onCover = (s: Player, next: number) -> Player -> selectTrack(s, next)
+
+const onTransport = (s: Player, action: text) -> Player -> match action {
+    "prev" -> selectTrack(s, s.track + names.length - 1),
+    "next" -> selectTrack(s, s.track + 1),
+    _ -> Player {
+        track: s.track, playing: !s.playing, position: s.position, level: s.level
+    }
+}
+
+const onSeek = (s: Player, seconds: number) -> Player -> Player {
+    track: s.track, playing: s.playing,
+    position: max(0, min(180, seconds)), level: s.level
+}
+
+const onLevel = (s: Player, next: number) -> Player -> Player {
+    track: s.track, playing: s.playing,
+    position: s.position, level: max(0, min(100, next))
+}
+
+export { initial, view, onCover, onTransport, onSeek, onLevel }
+
+test "loop back to the final track" {
+    view(onTransport(initial(), "prev")).cover.title == "Quiet Hours"
+}
+test "changing track preserves volume" {
+    let quiet = onLevel(initial(), 25)
+    view(onCover(quiet, 1)).level.value == 25
+}
+test "seeking never exceeds the track" {
+    view(onSeek(initial(), 265)).seek.position == 180
+}

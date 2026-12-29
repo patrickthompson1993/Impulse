@@ -1,0 +1,30 @@
+Impulse for Cradle | Windows preview
+
+Extract the whole ZIP to a writable local folder. Open Impulse.exe.
+Open Welcome\Hello.cradle and choose Test, then Run. Press Ctrl+Space
+for completions, Ctrl+S to save or Ctrl+Shift+P for the command palette.
+
+Use the build matching your processor. This portable preview is unsigned.
+It needs Windows 10 or 11 and Microsoft Edge WebView2 Runtime.
+https://developer.microsoft.com/microsoft-edge/webview2/
+Keep the support files together. For the separate offline browser edition
+open IDE.html in a current browser.
+
+The desktop editor uses local files and runs Cradle inside a WebAssembly
+worker. Open a project from the File menu, or drop a folder or file onto
+Impulse.exe in Explorer. Files moved into Recovery are stored under
+%LOCALAPPDATA%\Impulse\Recovery. Undo immediately after moving a file there.
+The editor keeps its user data locally. Save your changes before closing.
+The Windows command-line compiler is beside the app. In PowerShell, run
+.\cradle.exe test .\Welcome\Hello.cradle
+
+This build includes Java, Kotlin and Gradle editing and command previews.
+Native JVM execution, terminal sessions, Git and Relay integration are
+available in the Mac edition. Use your terminal for these tools on Windows.
+
+Before changing the sample, run .\SmokeTest.ps1 from PowerShell if the local
+script policy allows it. This checks the extracted files, runs the Cradle
+tests and opens and closes only the sample window. It never changes policy.
+
+The IDE is Apache-2.0. The Cradle binaries have their own terms in
+compiler\LICENSE. See NOTICE and WINDOWS-NOTICES.txt for attributions.

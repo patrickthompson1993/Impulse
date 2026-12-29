@@ -1,0 +1,13 @@
+use library ui
+
+const view = (state: bool) -> ui.Button -> ui.Button {
+    label: if state { "Launched" } else { "Launch" },
+    icon: if state { "check" } else { "arrow" },
+    color: "mint"
+}
+
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "launch" { view(update(false, true)) != view(false) }

@@ -1,0 +1,336 @@
+/* The preview itself, not the viewport, determines all six display sizes. */
+.ud-display {
+  container-type: size;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  place-self: stretch;
+  min-width: 0;
+  min-height: 0;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+  --ud-tone: var(--tone, var(--accent));
+  --ud-read: var(--ud-tone);
+  --ud-muted: color-mix(in srgb, var(--quiet) 88%, var(--ink));
+  --ud-track: color-mix(in srgb, var(--ink) 12%, transparent);
+  --ud-outline: color-mix(in srgb, var(--ud-tone) 32%, var(--edge));
+}
+body.light .ud-display {
+  --ud-tone: color-mix(in srgb, var(--tone, var(--accent)) 84%, var(--ink));
+  --ud-read: color-mix(in srgb, var(--ud-tone) 51%, var(--ink));
+  --ud-track: color-mix(in srgb, var(--ink) 15%, transparent);
+}
+.ud-display [hidden] { display: none !important }
+.ud-focus { min-width: 0; outline-offset: 5px; border-radius: 8px }
+.ud-focus:focus-visible { outline: 2px solid var(--ud-read) }
+.ud-display button { cursor: pointer; color: inherit }
+.ud-icon {
+  display: block;
+  flex: none;
+  width: 1.25em;
+  height: 1.25em;
+  stroke: currentColor;
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-width: 1.8;
+}
+.ud-header {
+  display: flex;
+  align-items: center;
+  gap: clamp(5px, 2.5cqw, 10px);
+  font-size: clamp(12px, 5.6cqw, 18px);
+  font-weight: 550;
+  line-height: 1.2;
+}
+.ud-header .ud-icon { color: var(--ud-read) }
+.ud-header .ud-cap, .ud-badge .ud-cap, .ud-note strong, .ud-day {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ud-header .ud-cap { margin-right: auto }
+.ud-header .ud-value {
+  color: var(--ink);
+  font-weight: 650;
+  letter-spacing: -.04em;
+  font-size: clamp(17px, 8cqw, 29px);
+  line-height: 1;
+}
+
+/* The 60 radial blades, tick ring and cursor share a polar scale. */
+.ud-dial {
+  width: min(93cqw, 136cqh);
+  height: min(63.6cqw, 93cqh);
+  cursor: grab;
+  touch-action: none;
+  border-radius: 50% 50% 15% 15% / 68% 68% 14% 14%;
+}
+.ud-dial:active { cursor: grabbing }
+.ud-dial svg { display: block; width: 100%; height: 100%; overflow: visible }
+.ud-dial path { fill: none }
+.ud-dial text { fill: var(--ink); text-anchor: middle }
+.ud-dial .ud-orbit, .ud-dial .ud-ticks {
+  stroke: color-mix(in srgb, var(--ink) 21%, transparent);
+  stroke-width: .8;
+}
+.ud-blades, .ud-lit { stroke-width: 2.95 }
+.ud-blades { stroke: var(--ud-track) }
+.ud-lit { stroke: var(--ud-tone); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--ud-tone) 25%, transparent)) }
+.ud-tip { fill: var(--ud-tone); stroke: var(--ground); stroke-width: 1; transition: r .14s ease }
+.ud-dial:is(:hover, :focus-visible) .ud-tip { r: 4.5px }
+.ud-dial .ud-value { letter-spacing: -.045em; font-weight: 660 }
+.ud-percent { font-size: 18px; letter-spacing: 0; fill: var(--ud-read) }
+.ud-dial .ud-cap { font-weight: 540; fill: var(--ud-muted) }
+.ud-dial .ud-limit { fill: var(--ud-muted); font: 10px var(--mono) }
+
+/* Trace and selection guides use percentages so marks stay round on resize. */
+.ud-trend, .ud-columns, .ud-upload { width: min(82cqw, 448px) }
+.ud-trend, .ud-columns { touch-action: pan-y; cursor: crosshair }
+.ud-trend {
+  height: min(76cqh, 194px);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: clamp(7px, 6cqh, 18px);
+}
+.ud-trend .ud-value { color: var(--ud-read) }
+.ud-index { color: var(--ud-muted); font: clamp(10px, 4cqw, 13px) var(--mono) }
+.ud-plot { position: relative; min-height: 0; color: var(--ud-tone) }
+.ud-plot > svg { width: 100%; height: 100%; display: block; overflow: visible }
+.ud-plot .ud-grid, .ud-plot .ud-curve { fill: none; vector-effect: non-scaling-stroke }
+.ud-grid { stroke: var(--ud-track); stroke-dasharray: 3 4 }
+.ud-curve {
+  stroke: currentColor;
+  stroke-width: clamp(2px, .8cqw, 3px);
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.ud-guide, .ud-point, .ud-reading {
+  position: absolute;
+  left: var(--ud-x);
+  top: var(--ud-y);
+  pointer-events: none;
+}
+.ud-guide {
+  width: 1px;
+  bottom: 0;
+  background: linear-gradient(currentColor, transparent);
+  opacity: .48;
+}
+.ud-point {
+  width: clamp(9px, 4cqw, 13px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 2px solid var(--panel);
+  background: currentColor;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 17%, transparent);
+}
+.ud-trend:is(:hover, :focus-visible) .ud-guide { opacity: .85 }
+.ud-plot.ud-empty > * { display: none }
+.ud-plot.ud-empty::after {
+  content: "No values";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ud-muted);
+  font-size: 12px;
+}
+
+/* A shared baseline accommodates positive and negative data. */
+.ud-columns {
+  height: min(82cqh, 215px);
+  padding-block: clamp(22px, 18cqh, 34px) clamp(18px, 16cqh, 28px);
+}
+.ud-columns .ud-plot, .ud-series { height: 100% }
+.ud-series {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  box-shadow: 0 1px var(--ud-track);
+}
+.ud-column { position: relative }
+.ud-bar {
+  position: absolute;
+  left: 18%;
+  width: 64%;
+  min-height: 1px;
+  border-radius: clamp(3px, 1.7cqw, 7px) clamp(3px, 1.7cqw, 7px) 1px 1px;
+  background: linear-gradient(to bottom, var(--ud-tone), color-mix(in srgb, var(--ud-tone) 61%, transparent));
+  opacity: .49;
+  transition: opacity .15s;
+}
+.ud-day {
+  position: absolute;
+  top: calc(100% + clamp(4px, 4cqh, 9px));
+  width: 100%;
+  text-align: center;
+  font-size: clamp(10px, 4.7cqw, 14px);
+  font-weight: 540;
+  line-height: 1;
+  color: var(--ud-muted);
+}
+.ud-current .ud-day { color: var(--ink) }
+.ud-current .ud-bar {
+  opacity: 1;
+  box-shadow: 0 0 15px color-mix(in srgb, var(--ud-tone) 17%, transparent);
+}
+.ud-reading {
+  left: clamp(12px, var(--ud-x), calc(100% - 12px));
+  transform: translate(-50%, calc(-100% - 4px));
+  font-size: clamp(12px, 5.5cqw, 18px);
+  font-weight: 660;
+  line-height: 1.15;
+  color: var(--ud-read);
+}
+
+/* The upload track doubles as the pointer target. */
+.ud-upload { cursor: ew-resize; touch-action: pan-y; padding-block: 6px }
+.ud-track {
+  height: clamp(9px, 6cqw, 17px);
+  margin-top: clamp(12px, 9cqh, 22px);
+  background: var(--ud-track);
+  border-radius: 100px;
+}
+.ud-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: repeating-linear-gradient(118deg, transparent 0 6px, #fff3 6px 9px), var(--ud-tone);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--ud-tone) 20%, transparent);
+}
+.ud-scale {
+  height: clamp(4px, 3cqh, 6px);
+  margin-top: 6px;
+  color: color-mix(in srgb, var(--ink) 27%, transparent);
+  background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 5%);
+  border-right: 1px solid currentColor;
+}
+
+/* Toast and status share focus colors but retain distinct silhouettes. */
+.ud-note, .ud-reopen, .ud-badge {
+  display: flex;
+  align-items: center;
+  gap: clamp(7px, 3.5cqw, 15px);
+  max-width: 94cqw;
+}
+.ud-note {
+  width: min(94cqw, 368px);
+  padding: clamp(11px, 5.4cqw, 20px) clamp(5px, 2.3cqw, 11px) clamp(11px, 5.4cqw, 20px) clamp(9px, 4.6cqw, 17px);
+  background: linear-gradient(110deg, color-mix(in srgb, var(--ud-tone) 6%, transparent), transparent 65%), var(--panel);
+  border: 1px solid color-mix(in srgb, var(--ink) 9%, var(--edge));
+  border-radius: clamp(12px, 6cqw, 19px);
+  box-shadow: 0 7px 18px #0002, inset 0 1px #ffffff08;
+  animation: ud-in .23s ease-out;
+}
+.ud-check {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: clamp(23px, 11.4cqw, 39px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  color: var(--ud-read);
+  background: color-mix(in srgb, var(--ud-tone) 14%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ud-outline);
+}
+.ud-check .ud-icon { width: 66%; height: 66%; stroke-width: 2.6 }
+.ud-note [role="status"] { min-width: 0; flex: 1 }
+.ud-note strong {
+  display: block;
+  font-size: clamp(12px, 5.9cqw, 18px);
+  font-weight: 650;
+  letter-spacing: -.02em;
+  line-height: 1.25;
+}
+.ud-note [role="status"] span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  margin-top: 3px;
+  color: var(--ud-muted);
+  font-size: clamp(10.5px, 4.7cqw, 14px);
+  line-height: 1.33;
+}
+.ud-display .ud-dismiss {
+  display: grid;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  width: clamp(25px, 12cqw, 38px);
+  aspect-ratio: 1;
+  color: var(--ud-muted);
+  font-size: clamp(12px, 6cqw, 16px);
+  outline-offset: 0;
+}
+.ud-display .ud-dismiss:hover { background: var(--ud-track); color: var(--ink) }
+.ud-reopen, .ud-badge {
+  border-radius: 100px;
+  padding: .72em 1.1em;
+  font-weight: 600;
+  line-height: 1.1;
+  transition: background .16s, box-shadow .16s;
+}
+.ud-reopen {
+  font-size: clamp(12px, 5.5cqw, 16px);
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+.ud-reopen .ud-icon { color: var(--ud-read) }
+.ud-badge {
+  font-size: clamp(14px, 6.6cqw, 23px);
+  letter-spacing: -.025em;
+  background: color-mix(in srgb, var(--ud-tone) 9%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ud-outline);
+}
+.ud-badge .ud-cap { color: var(--ud-read) }
+.ud-badge .ud-icon {
+  color: var(--ud-read);
+  opacity: .7;
+  width: .95em;
+  height: .95em;
+  transition: transform .24s;
+}
+.ud-badge:hover .ud-icon { transform: rotate(50deg) }
+.ud-badge:hover, .ud-reopen:hover { background: color-mix(in srgb, var(--ud-tone) 15%, var(--panel)) }
+.ud-indicator {
+  position: relative;
+  width: .62em;
+  height: .62em;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ud-tone);
+  box-shadow: 0 0 0 .26em color-mix(in srgb, var(--ud-tone) 12%, transparent), 0 0 .75em var(--ud-outline);
+}
+.ud-badge[data-status="1"] .ud-indicator, .ud-badge[data-status="2"] .ud-indicator {
+  width: .86em;
+  height: .86em;
+  background: transparent;
+  box-shadow: none;
+  border: 2px solid var(--ud-read);
+}
+.ud-badge[data-status="1"] .ud-indicator {
+  border-top-color: transparent;
+  animation: ud-turn 1s linear infinite;
+}
+.ud-badge[data-status="2"] .ud-indicator::before {
+  content: "";
+  position: absolute;
+  inset: calc(50% - 1px) 18%;
+  background: var(--ud-read);
+}
+.ud-compact .ud-header { font-size: clamp(12px, 5.6cqw, 14px) }
+.ud-compact .ud-header .ud-value { font-size: clamp(17px, 8cqw, 22px) }
+.ud-compact .ud-note strong { font-size: clamp(12px, 5.9cqw, 15px) }
+.ud-compact .ud-note [role="status"] span { font-size: clamp(10.5px, 4.7cqw, 12px) }
+.ud-compact .ud-badge { font-size: clamp(14px, 6.6cqw, 16px) }
+@keyframes ud-in { from { opacity: 0; transform: translateY(5px) scale(.98) } }
+@keyframes ud-turn { to { transform: rotate(1turn) } }
+@media (prefers-reduced-motion: reduce) {
+  .ud-display * { animation: none !important; transition: none !important }
+}

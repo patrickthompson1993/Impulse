@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: bool) -> ui.Track -> ui.Track {
+    title: "Night Glass", artist: "Aster Lane",
+    length: "3:42", playing: state, color: "violet"
+}
+
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "pause" { !view(update(true, false)).playing }

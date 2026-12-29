@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "material": "material/steel.cradle",
+    "motion": "motion/collision.cradle",
+    "stage": "stage/lights.cradle"
+  }
+}

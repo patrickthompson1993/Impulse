@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><title>Local service</title>
+<body>
+  <img src="../assets/mark.svg" alt="" width="22" height="22">
+  <h1 id="online">{{ profile }}</h1>
+  <form action="/send" method="post">
+    <select id="fault"><option>None</option><option>Catalog</option></select>
+    <button id="launch" type="submit"><svg width="16" height="16" viewBox="0 0 8 8"><path d="M0 0L8 4 0 8Z"/></svg>Run</button>
+  </form>
+  <script>throw Error('Scripts must not run')</script>
+</body></html>

@@ -1,0 +1,18 @@
+{
+  "name": "impulse-for-cradle",
+  "version": "0.1.0",
+  "private": true,
+  "license": "SEE LICENSE IN NOTICE",
+  "description": "Build and test the Impulse editor locally",
+  "scripts": {
+    "build": "python3 -B tools/ide.py",
+    "build:windows": "python -X utf8 -B tools/build-windows.py",
+    "test:windows": "cargo test --locked --manifest-path native/windows/Cargo.toml && node tests/windows-bridge.mjs",
+    "test": "bash tools/test.sh",
+    "test:mac": "bash tools/build-ide-mac.sh --test",
+    "test:jvm": "bash tools/test-jvm.sh",
+    "bench": "node bench/ide.mjs"
+  },
+  "engines": { "node": ">=22.14" },
+  "devDependencies": { "playwright": "1.66.1" }
+}

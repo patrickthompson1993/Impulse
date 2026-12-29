@@ -1,0 +1,290 @@
+/* The player can set --ua-width, --ua-wave-height, --ua-play-size and
+   --ua-eq-height on its host. Hiding the caption, title or times leaves no gap. */
+.ua-control {
+  --ua-tone:var(--tone,var(--accent));
+  --ua-read:color-mix(in srgb,var(--ua-tone) 89%,var(--ink));
+  --ua-line:color-mix(in srgb,var(--ink) 18%,transparent);
+  --ua-muted:color-mix(in srgb,var(--quiet) 88%,var(--ink));
+  --ua-glow:color-mix(in srgb,var(--ua-tone) 23%,transparent);
+  --ua-type:var(--mono,ui-monospace,monospace);
+  container-type:inline-size;
+  width:100%;
+  min-width:0;
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  place-items:center;
+  color:var(--ink);
+  font-variant-numeric:tabular-nums;
+  line-height:1.25;
+  user-select:none;
+  -webkit-user-select:none;
+}
+body.light .ua-control {
+  --ua-tone:color-mix(in srgb,var(--tone,var(--accent)) 83%,var(--ink));
+  --ua-read:color-mix(in srgb,var(--ua-tone) 49%,var(--ink));
+  --ua-line:color-mix(in srgb,var(--ink) 17%,transparent);
+}
+.ua-wrap {
+  width:min(100%,var(--ua-width,min(87%,420px)));
+  min-width:0;
+  font-size:clamp(13px,5cqw,17px);
+}
+.ua-compact .ua-wrap {font-size:clamp(12px,5.5cqw,14px)}
+.ua-control :is(button,input) {
+  min-width:0;
+  padding:0;
+  margin:0;
+  border:0;
+  color:inherit;
+  background:none;
+  font:inherit;
+  cursor:pointer;
+  -webkit-tap-highlight-color:transparent;
+}
+.ua-control button {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:50%;
+  flex:none;
+  touch-action:manipulation;
+  transition:background .14s,color .14s,box-shadow .14s,transform .14s;
+}
+.ua-control button:active {transform:scale(.94)}
+.ua-control button:focus-visible, .ua-control .ua-fader:focus-visible,
+.ua-wave-track:has(:focus-visible), .ua-eq-track:has(:focus-visible) {
+  outline:2px solid var(--ua-read);
+  outline-offset:3px;
+}
+.ua-control button svg {
+  width:56%;
+  height:56%;
+  fill:currentColor;
+  stroke:currentColor;
+  stroke-width:1.9;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+  display:block;
+  flex:none;
+  pointer-events:none;
+}
+
+/* The native scrubber sits over a pair of aligned peak paths. */
+.ua-wave-track {
+  position:relative;
+  height:var(--ua-wave-height,clamp(46px,23cqw,99px));
+  border-radius:4px;
+  color:var(--ua-tone);
+}
+.ua-compact .ua-wave-track {height:var(--ua-wave-height,clamp(44px,23cqw,64px))}
+.ua-wave-track .ua-peaks {
+  display:block;
+  width:100%;
+  height:100%;
+  fill:none;
+  stroke:color-mix(in srgb,var(--ink) 33%,transparent);
+  stroke-linecap:round;
+  stroke-width:3.1;
+}
+.ua-peaks .ua-played {
+  stroke:var(--ua-tone);
+  clip-path:inset(0 calc(100% - var(--ua-progress)) 0 0);
+}
+.ua-wave-track::after {
+  content:"";
+  position:absolute;
+  top:-2%;
+  height:104%;
+  left:var(--ua-progress);
+  transform:translateX(-50%);
+  width:2px;
+  border-radius:3px;
+  background:var(--ink);
+  box-shadow:0 0 8px var(--ua-glow);
+  pointer-events:none;
+}
+.ua-wave-track:has(:disabled)::after {display:none}
+.ua-times, .ua-caption {
+  display:flex;
+  justify-content:space-between;
+  align-items:baseline;
+  gap:4px;
+}
+.ua-times {
+  margin-top:clamp(7px,3cqw,13px);
+  font:500 clamp(10.5px,4.6cqw,14px)/1.25 var(--ua-type);
+  letter-spacing:-.035em;
+  color:var(--ua-muted);
+}
+.ua-position, .ua-value {color:var(--ua-read)}
+.ua-control :is(.ua-seek,.ua-eq-input) {
+  position:absolute;
+  inset:0;
+  display:block;
+  width:100%;
+  height:100%;
+  opacity:0;
+  appearance:none;
+  cursor:ew-resize;
+  touch-action:pan-y;
+}
+.ua-control .ua-seek:disabled {cursor:default}
+.ua-seek::-webkit-slider-thumb {appearance:none;width:1px;height:100%}
+.ua-seek::-moz-range-thumb {width:1px;border:0}
+
+/* The three buttons keep their hit areas when a player hides the title. */
+.ua-buttons {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:min(4.9cqw,20px);
+}
+.ua-control :is(.ua-prev,.ua-next) {
+  width:min(21cqw,46px);
+  aspect-ratio:1;
+  color:var(--ink);
+}
+.ua-control :is(.ua-prev,.ua-next):hover {
+  color:var(--ua-read);
+  background:color-mix(in srgb,var(--ua-tone) 10%,transparent);
+}
+.ua-control .ua-toggle {
+  width:min(35cqw,var(--ua-play-size,clamp(45px,21cqw,68px)));
+  aspect-ratio:1;
+  color:#101419;
+  background:linear-gradient(160deg,color-mix(in srgb,var(--ua-tone) 78%,white),var(--ua-tone) 75%);
+  box-shadow:inset 0 1px #fff5,0 4px 18px -4px var(--ua-glow);
+}
+.ua-compact .ua-toggle {width:min(35cqw,var(--ua-play-size,48px))}
+.ua-control .ua-toggle:hover {box-shadow:0 0 0 5px var(--ua-glow),inset 0 1px #fff5}
+.ua-control .ua-toggle svg {width:50%;height:50%;stroke-width:1.1}
+.ua-title, .ua-label, .ua-frequency {
+  overflow:hidden;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+}
+.ua-title {
+  margin-top:clamp(8px,3.9cqw,17px);
+  text-align:center;
+  font-weight:580;
+  letter-spacing:-.02em;
+}
+
+/* The fill meets the native thumb center at both ends and in between. */
+.ua-caption {font-weight:570;letter-spacing:-.015em}
+.ua-caption > * {margin-bottom:clamp(6px,3cqw,12px)}
+.ua-value {font:500 .97em/1.25 var(--ua-type);letter-spacing:-.045em}
+.ua-volume-row {display:flex;align-items:center;gap:clamp(4px,3.5cqw,16px)}
+.ua-control .ua-mute {width:min(28cqw,39px);aspect-ratio:1;color:var(--ua-read)}
+.ua-control .ua-mute:hover {background:var(--ua-glow)}
+.ua-control .ua-mute svg {width:69%;height:69%;fill:none}
+.ua-control .ua-mute svg path:first-child {fill:currentColor}
+.ua-control .ua-fader {
+  --ua-thumb:clamp(15px,7cqw,20px);
+  --ua-stop:calc(var(--ua-progress) + var(--ua-thumb) * (0.5 - var(--ua-ratio)));
+  flex:1;
+  width:0;
+  height:38px;
+  appearance:none;
+  border-radius:6px;
+  cursor:ew-resize;
+  touch-action:pan-y;
+  --ua-fill:linear-gradient(90deg,var(--ua-tone) var(--ua-stop),var(--ua-line) var(--ua-stop));
+}
+.ua-fader::-webkit-slider-runnable-track {height:6px;border-radius:8px;background:var(--ua-fill)}
+.ua-fader::-moz-range-track {height:6px;border-radius:8px;background:var(--ua-fill)}
+.ua-fader::-webkit-slider-thumb {
+  appearance:none;
+  width:var(--ua-thumb);
+  height:var(--ua-thumb);
+  margin-top:calc(3px - var(--ua-thumb) / 2);
+  background:var(--ink);
+  box-shadow:0 1px 6px #0004,0 0 0 3px var(--ua-glow);
+  border-radius:50%;
+}
+.ua-fader::-moz-range-thumb {
+  width:var(--ua-thumb);
+  height:var(--ua-thumb);
+  border:0;
+  background:var(--ink);
+  box-shadow:0 1px 6px #0004,0 0 0 3px var(--ua-glow);
+  border-radius:50%;
+}
+
+/* Each EQ fill starts at the zero line. The range runs bottom to top. */
+.ua-equalizer {
+  display:grid;
+  grid-auto-flow:column;
+  grid-auto-columns:minmax(26px,1fr);
+  width:min(100%,var(--ua-width,min(96%,390px)));
+  overflow-x:auto;
+  padding-block:2px;
+  scrollbar-width:thin;
+}
+.ua-band {
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  justify-items:center;
+  gap:clamp(4px,2cqw,8px);
+  color:var(--ua-muted);
+  font:500 clamp(10.5px,4.6cqw,14px)/1.15 var(--ua-type);
+  letter-spacing:-.035em;
+}
+.ua-frequency {max-width:100%}
+.ua-gain {color:var(--ua-read)}
+.ua-eq-track {
+  --ua-handle:clamp(9px,4.8cqw,13px);
+  display:block;
+  position:relative;
+  width:100%;
+  height:var(--ua-eq-height,clamp(67px,32cqw,140px));
+  border-radius:7px;
+  background:linear-gradient(var(--ua-line),var(--ua-line)) center center/100% 1px no-repeat;
+}
+.ua-compact .ua-eq-track {height:var(--ua-eq-height,clamp(64px,30cqw,81px))}
+.ua-eq-track:has(:focus-visible) {outline-offset:-2px}
+.ua-eq-rail {
+  position:absolute;
+  inset:calc(var(--ua-handle) / 2) auto calc(var(--ua-handle) / 2) 50%;
+  width:4px;
+  transform:translateX(-50%);
+  background:var(--ua-line);
+  border-radius:10px;
+}
+.ua-eq-fill {
+  position:absolute;
+  width:100%;
+  bottom:min(50%,var(--ua-gain));
+  top:calc(100% - max(50%,var(--ua-gain)));
+  background:var(--ua-tone);
+}
+.ua-eq-thumb {
+  position:absolute;
+  left:50%;
+  bottom:var(--ua-gain);
+  transform:translate(-50%,50%);
+  width:clamp(16px,8.7cqw,27px);
+  height:var(--ua-handle);
+  background:linear-gradient(color-mix(in srgb,var(--ua-tone) 78%,white),var(--ua-tone));
+  border-radius:4px;
+  box-shadow:0 1px 4px #0004,0 0 9px var(--ua-glow);
+}
+.ua-eq-thumb::after {
+  content:"";
+  position:absolute;
+  height:1px;
+  top:calc(50% - .5px);
+  inset-inline:22%;
+  background:#1b161985;
+}
+.ua-control .ua-eq-input {
+  writing-mode:vertical-lr;
+  direction:rtl;
+  touch-action:pan-x;
+  cursor:ns-resize;
+}
+.ua-eq-input::-webkit-slider-thumb {appearance:none;height:var(--ua-handle);width:100%}
+.ua-eq-input::-moz-range-thumb {height:var(--ua-handle);border:0}
+.ua-band:is(:hover,:focus-within) .ua-frequency {color:var(--ink)}
+.ua-band:is(:hover,:focus-within) .ua-eq-thumb {box-shadow:0 0 0 4px var(--ua-glow)}
+@media(prefers-reduced-motion:reduce){.ua-control *{transition:none!important}}

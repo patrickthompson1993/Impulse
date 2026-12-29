@@ -1,0 +1,11 @@
+use library ui
+
+const view = (state: bool) -> ui.Ticket -> ui.Ticket {
+    title: "Open Air", date: "Fri, Jun 18",
+    attending: state, color: "amber"
+}
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "RSVP" { view(update(false, true)).attending }

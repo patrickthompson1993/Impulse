@@ -1,0 +1,18 @@
+
+#dialog.compareDialog {width:min(940px,94vw)}
+.diffView{display:flex;flex-direction:column;overflow:hidden;min-height:0}
+.diffBar{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);font-family:var(--mono)}
+.diffBar select{max-width:70%;min-width:64px}
+.diffScroll{background:var(--bg);padding:12px 0;min-height:120px;max-height:57dvh;overflow:auto;user-select:text;font:13px/1.7 var(--mono)}
+.diffLine{display:grid;min-width:100%;width:max-content;grid-template-columns:48px 48px 32px auto;align-items:baseline;min-height:1.7em}
+.diffLine>span{text-align:right;color:var(--muted);font-size:11px;user-select:none;padding-right:12px}
+.diffLine>code{white-space:pre;tab-size:4;padding-right:1em;color:var(--soft);font:inherit}
+.diffOmit{background:var(--panel);padding:4px 24px;color:var(--muted);font-size:11px;margin:6px 0}
+.diffLine.plus{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.diffLine.minus{background:color-mix(in srgb,var(--red) 10%,transparent)}
+.diffLine.plus>code,.diffLine.plus>span:nth-child(3){color:var(--accent)}
+.diffLine.minus>code,.diffLine.minus>span:nth-child(3){color:var(--red)}
+.compareDialog .modalFoot>span:first-child{font-size:12px;max-height:66px;overflow:auto;overflow-wrap:anywhere}
+.historyItem{display:grid;gap:5px;padding:10px;text-align:left;border-bottom:1px solid var(--line)}
+.historyItem:hover{background:var(--active)}
+.historyItem>small{font-size:11px}

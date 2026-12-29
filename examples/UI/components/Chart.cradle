@@ -1,0 +1,13 @@
+use library ui
+
+const view = () -> ui.Chart -> ui.Chart {
+    label: "Requests",
+    values: [
+        18, 26, 21, 34, 31, 47, 42, 39, 51, 63,
+        56, 58, 45, 49, 68, 65, 79, 72, 77, 91
+    ],
+    color: "sky"
+}
+
+export { view }
+test "draw a line" { view().values.length >= 2 }

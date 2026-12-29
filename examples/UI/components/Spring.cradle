@@ -1,0 +1,11 @@
+use library ui
+
+const view = () -> ui.Spring -> ui.Spring {
+    label: "Bounce",
+    tension: 170,
+    drag: 14,
+    color: "coral"
+}
+
+export { view }
+test "settles" { view().tension > 0 && view().drag > 0 }

@@ -1,0 +1,32 @@
+// An independent spring trajectory for fast batch simulation.
+@pull 13.25 -> stiffness
+@drag 0.2 -> friction
+const advance = (x: number, v: number, dt: number) -> number -> {
+    let force = -stiffness × x - friction × v
+    v + dt × force
+}
+
+@path const trajectory = (position: number, speed: number, dt: number) -> number -> {
+    state x = position
+    state v = speed
+    repeat 4096 while true {
+        next x = x + dt × v
+        next v = advance(x, v, dt)
+    }
+    x + v
+}
+
+@sweep tool batch simulate(positions) {
+    for start in positions {
+        trajectory(start, 0, 0.005) -> output
+    }
+}
+
+expose { trajectory }
+realtime { advance }
+
+test "stays still at rest" { trajectory(0, 0, 0.005) == 0 }
+test "no time passes" { trajectory(1, 2, 0) == 3 }
+test "damping reduces amplitude" { abs(trajectory(1, 0, 0.005)) < 1 }
+test "a sweep uses the same integrator" { simulate(1) == trajectory(1, 0, 0.005) }
+budget trajectory(1, 0, 0.005) < 100 us

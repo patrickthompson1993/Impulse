@@ -1,0 +1,91 @@
+// Shared by the offline index and the native workbench. No project scripts
+// run during indexing. A build always starts with an explicit action.
+record Syntax { keywords: text[], types: text[], calls: text[] }
+record Example { name: text, detail: text, body: text }
+record Plan { engine: text, task: text, label: text }
+
+const dialect = (file: text) -> text -> {
+    let path = file.lower()
+    return if path.endsWith(".gradle.kts") { "Gradle Kotlin" } else {
+        if path.endsWith(".gradle") { "Gradle Groovy" } else {
+            if path.endsWith(".kt") || path.endsWith(".kts") { "Kotlin" } else {
+                if path.endsWith(".java") { "Java" } else { "" }
+            }
+        }
+    }
+}
+
+const syntax = (language: text) -> Syntax -> {
+    let java = language == "Java"
+    let groovy = language == "Gradle Groovy"
+    let gradle = language.startsWith("Gradle")
+    let common = "abstract break case catch class continue do else enum final finally for if import interface package private protected public return static super this throw try void while "
+    let javaWords = "assert const default extends implements instanceof native new non-sealed permits record sealed strictfp switch synchronized throws transient var volatile yield module opens requires exports provides uses to with"
+    let ktWords = "actual annotation as by companion const constructor crossinline data delegate dynamic expect external field file fun get in infix init inline inner internal is it lateinit noinline object open operator out override param property receiver reified sealed set setparam suspend tailrec typealias typeof val value var vararg when where"
+    let calls = if gradle { "plugins repositories dependencies implementation api compileOnly runtimeOnly testImplementation testRuntimeOnly tasks register named java toolchain application include mavenCentral id version" } else {
+        if java { "println print printf format valueOf equals hashCode toString size length get set add stream map filter collect toList" } else {
+            "println print require check error listOf setOf mapOf mutableListOf arrayOf repeat run with let also apply map flatMap filter forEach sum sumOf sortedBy joinToString toString"
+        }
+    }
+    let types = if java || groovy { "byte short int long float double boolean char Integer Boolean Character Object System " } else {
+        "Any Int Boolean Char Unit Nothing ByteArray IntArray DoubleArray MutableList MutableSet MutableMap Array Pair Triple Result "
+    }
+    return Syntax {
+        keywords: (common + if java { javaWords } else { if groovy { "def as in new extends implements trait" } else { ktWords } }).split(" "),
+        types: (types + "Byte Short Long Float Double Number String StringBuilder List Set Map Collection Iterable Iterator Optional Math Thread Runnable Exception Throwable").split(" "),
+        calls: calls.split(" ")
+    }
+}
+
+const snippets = (language: text) -> Example[] -> {
+    return if language == "Java" {
+        [
+            { name: "psvm", detail: "Java entry point", body: "public static void main(String[] args) {\n    System.out.println(\"Hello, Impulse!\");\n}" },
+            { name: "sout", detail: "Print to standard output", body: "System.out.println(value);" },
+            { name: "fori", detail: "Indexed loop", body: "for (int i = 0; i < count; i++) {\n    \n}" },
+            { name: "test", detail: "JUnit Jupiter test", body: "@Test\nvoid verifiesResult() {\n    assertEquals(42, result());\n}" }
+        ]
+    } else { if language == "Kotlin" {
+        [
+            { name: "main", detail: "Kotlin entry point", body: "fun main() {\n    println(\"Hello, Impulse!\")\n}" },
+            { name: "data", detail: "Kotlin data class", body: "data class Sample(val name: String, val value: Double)" },
+            { name: "test", detail: "Kotlin test", body: "@Test\nfun verifiesResult() {\n    assertEquals(42, result())\n}" }
+        ]
+    } else { [
+        { name: "dependencies", detail: "Gradle dependencies", body: "dependencies {\n    implementation(\"group:artifact:version\")\n}" },
+        { name: "repositories", detail: "Maven Central", body: "repositories {\n    mavenCentral()\n}" }
+    ] } }
+}
+
+const plan = (action: text, gradle: bool, kotlin: bool) -> Plan -> {
+    let task = if action == "check" { "classes" } else {
+        if action == "tasks" { "tasks" } else {
+            if action == "test" { "test" } else { if action == "build" { "build" } else { "run" } }
+        }
+    }
+    let engine = if kotlin { "kotlinc" } else { "javac" }
+    return if gradle && action != "debug" {
+        Plan { engine: "gradle", task: task, label: "Gradle · " + task }
+    } else { Plan { engine: engine, task: action, label: engine + " · " + action } }
+}
+
+const validTask = (task: text) -> bool ->
+    task.length > 0 && task.length < 256 && !task.startsWith("-") &&
+    !task.includes(" ") && !task.includes("/") && !task.includes("\\") && !task.includes("..")
+
+const newFile = (language: text, name: text) -> text -> {
+    return if language == "Java" { "public class " + name + " {\n    public static void main(String[] args) {\n        System.out.println(\"Hello, Impulse!\");\n    }\n}\n" }
+    else { if language == "Kotlin" { "fun main() {\n    println(\"Hello, Impulse!\")\n}\n" }
+    else { "" } }
+}
+
+export { dialect, syntax, snippets, plan, validTask, newFile }
+
+test "DSL before language" { dialect("service/build.gradle.kts") == "Gradle Kotlin" && dialect("settings.gradle") == "Gradle Groovy" }
+test "Java and Kotlin" { dialect("Main.java") == "Java" && dialect("core/Main.kt") == "Kotlin" }
+test "Java snippets" { snippets("Java")[0].name == "psvm" && syntax("Java").keywords.includes("record") }
+test "Kotlin vocabulary" { syntax("Kotlin").keywords.includes("suspend") && snippets("Kotlin")[0].body.includes("fun main") }
+test "Gradle tasks" { plan("check", true, true).task == "classes" && plan("test", true, false).task == "test" }
+test "local JVM debugger" { plan("debug", true, false).engine == "javac" && plan("debug", false, true).engine == "kotlinc" }
+test "only task names" { validTask(":core:test") && !validTask("--daemon") && !validTask("test build") }
+test "file template" { newFile("Java", "Ring").includes("class Ring") }

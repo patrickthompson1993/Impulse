@@ -1,0 +1,264 @@
+/* Gallery controls share the host palette. Their container follows the
+   width of either a catalog tile or the active component's preview. */
+.ucControl {
+  --uc-color: var(--tone,var(--accent));
+  --uc-glint: color-mix(in srgb,var(--uc-color) 88%,white);
+  --uc-signal: var(--uc-glint);
+  --uc-rule: color-mix(in srgb,var(--ink) 15%,transparent);
+  --uc-track: color-mix(in srgb,var(--ink) 16%,var(--panel));
+  --uc-raised: color-mix(in srgb,var(--panel) 84%,var(--ink) 6%);
+  --uc-inset: color-mix(in srgb,var(--ground) 78%,var(--panel));
+  --uc-depth: 0 3px 10px #0002,inset 0 1px #ffffff0b;
+  --uc-label: 16px;
+  --uc-gap: 17px;
+  --uc-radius: 15px;
+  container-type:inline-size;
+  width:100%;min-width:0;max-width:100%;
+  display:grid;grid-template-columns:minmax(0,1fr);place-items:center;
+  color:var(--ink);
+  font-size:var(--uc-label);font-weight:600;line-height:1.25;
+  letter-spacing:-.015em;font-variant-numeric:tabular-nums;
+}
+body.light .ucControl {
+  --uc-signal:color-mix(in srgb,var(--uc-color) 47%,var(--ink));
+  --uc-inset:color-mix(in srgb,var(--panel) 90%,var(--ground));
+  --uc-raised:color-mix(in srgb,var(--panel) 96%,var(--ink));
+  --uc-track:color-mix(in srgb,var(--panel) 74%,var(--ink));
+  --uc-depth:0 3px 10px #14271d0d,inset 0 1px #fff8;
+}
+.ucControl.ucCompact {--uc-label:14px;--uc-gap:12px;--uc-radius:12px}
+.ucControl [hidden]{display:none!important}
+.ucControl :is(button,input){
+  min-width:0;margin:0;border:0;padding:0;background:none;
+  color:inherit;font:inherit;letter-spacing:inherit;touch-action:manipulation;
+}
+.ucControl button{
+  display:inline-flex;align-items:center;justify-content:center;
+  cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;
+  transition:transform .16s ease,color .18s,background-color .18s,box-shadow .18s;
+}
+.ucControl button:focus-visible,.ucControl input[type=range]:focus-visible{
+  outline:2px solid var(--uc-signal);outline-offset:4px;
+}
+.ucControl .ucIcon{
+  width:1.28em;height:1.28em;flex:none;display:block;pointer-events:none;
+  fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;
+}
+.ucControl .ucName,.ucControl .ucTab{
+  min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
+}
+.ucControl .ucCaption{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  width:100%;min-width:0;
+}
+.ucControl .ucReadout{
+  color:var(--uc-signal);white-space:nowrap;
+  font:500 .95em/1.25 var(--mono);letter-spacing:-.05em;
+}
+
+/* The primary action has a shallow lip that closes as the button goes down. */
+.ucControl .ucButton{
+  gap:.62em;max-width:calc(100% - 12px);min-height:3.2em;padding:.78em 1.45em;
+  border-radius:var(--uc-radius);font-weight:700;letter-spacing:-.025em;
+  color:#10141b;background:linear-gradient(165deg,var(--uc-glint),var(--uc-color) 74%);
+  box-shadow:inset 0 1px 0 #fff7,0 2px 0 color-mix(in srgb,var(--uc-color) 65%,#121622),
+    0 6px 22px -7px color-mix(in srgb,var(--uc-color) 55%,transparent);
+}
+.ucControl .ucButton .ucIcon{transition:transform .2s ease}
+.ucControl .ucButton [data-icon=arrow]{order:2}
+.ucControl .ucButton [data-icon=play]{fill:currentColor}
+.ucControl .ucButton [data-icon=check]{stroke-width:2.5}
+.ucControl .ucButton[aria-pressed=true]{
+  color:var(--uc-signal);background:color-mix(in srgb,var(--uc-color) 12%,var(--panel));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--uc-color) 55%,transparent),var(--uc-depth);
+}
+.ucControl .ucButton:active{
+  transform:translateY(2px) scale(.985);box-shadow:inset 0 2px 3px #12191d18;
+}
+
+/* Native range input, with its fill and scale aligned to the thumb center. */
+.ucControl .ucSlider,.ucControl .ucRating,.ucControl .ucField{
+  display:grid;grid-template-columns:minmax(0,1fr);width:min(100% - 14px,332px);
+}
+.ucControl.ucCompact :is(.ucSlider,.ucRating,.ucField){max-width:236px}
+.ucControl .ucSlider{--uc-thumb:23px;--uc-height:8px;cursor:pointer}
+.ucControl.ucCompact .ucSlider{--uc-thumb:19px;--uc-height:6px}
+.ucControl .ucRange{
+  --uc-stop:calc((100% - var(--uc-thumb)) * var(--uc-ratio) + var(--uc-thumb) / 2);
+  --uc-line:linear-gradient(to right,var(--uc-color),var(--uc-glint) var(--uc-stop),var(--uc-track) var(--uc-stop));
+  --uc-halo:0 0 0 4px color-mix(in srgb,var(--uc-color) 13%,transparent),0 2px 5px #0003;
+  width:100%;height:44px;border-radius:8px;cursor:pointer;appearance:none;
+  margin:4px 0 0;accent-color:var(--uc-color);touch-action:pan-y;
+}
+.ucControl .ucRange::-webkit-slider-runnable-track{
+  height:var(--uc-height);border-radius:99px;background:var(--uc-line);
+}
+.ucControl .ucRange::-webkit-slider-thumb{
+  appearance:none;width:var(--uc-thumb);height:var(--uc-thumb);
+  margin-top:calc((var(--uc-height) - var(--uc-thumb)) / 2);
+  background:#fcfbff;border:4px solid var(--uc-color);
+  border-radius:50%;box-shadow:var(--uc-halo);transition:box-shadow .18s ease;
+}
+.ucControl .ucRange::-moz-range-track{
+  height:var(--uc-height);border-radius:99px;background:var(--uc-line);
+}
+.ucControl .ucRange::-moz-range-thumb{
+  box-sizing:border-box;width:var(--uc-thumb);height:var(--uc-thumb);
+  background:#fcfbff;border:4px solid var(--uc-color);
+  border-radius:50%;box-shadow:var(--uc-halo);transition:box-shadow .18s ease;
+}
+.ucControl .ucRange:active{--uc-halo:0 0 0 7px color-mix(in srgb,var(--uc-color) 25%,transparent)}
+.ucControl .ucTicks{display:flex;justify-content:space-between;margin:-3px calc(var(--uc-thumb) / 2) 0;pointer-events:none}
+.ucControl .ucTick{height:4px;width:1px;background:var(--uc-rule)}
+.ucControl .ucMajor{height:8px;background:color-mix(in srgb,var(--ink) 39%,transparent)}
+
+/* Toggle and counter */
+.ucControl .ucSwitch{
+  --uc-width:56px;--uc-height:32px;min-height:44px;
+  gap:clamp(14px,8cqi,35px);max-width:calc(100% - 12px);border-radius:10px;
+}
+.ucControl.ucCompact .ucSwitch{--uc-width:48px;--uc-height:28px}
+.ucControl .ucRail{
+  flex:none;width:var(--uc-width);height:var(--uc-height);
+  padding:4px;display:flex;border-radius:99px;background:var(--uc-track);
+  box-shadow:inset 0 0 0 1px var(--uc-rule);transition:background-color .22s;
+}
+.ucControl .ucKnob{
+  width:calc(var(--uc-height) - 8px);height:100%;display:grid;place-items:center;
+  border-radius:50%;background:#fff;box-shadow:0 1px 4px #0004;
+  transition:transform .22s cubic-bezier(.2,.9,.3,1.2),background-color .2s;
+}
+.ucControl .ucKnob .ucIcon{
+  width:70%;height:70%;stroke-width:3.3;opacity:0;color:var(--uc-color);
+  transition:opacity .22s;
+}
+.ucControl .ucSwitch[aria-checked=true] .ucRail{background:var(--uc-color)}
+.ucControl .ucSwitch[aria-checked=true] .ucKnob{
+  background:#10201d;transform:translateX(calc(var(--uc-width) - var(--uc-height)));
+}
+.ucControl .ucSwitch[aria-checked=true] .ucIcon{opacity:1}
+.ucControl .ucStepper{display:grid;justify-items:center;gap:var(--uc-gap);min-width:0;width:min(100% - 8px,212px)}
+.ucControl .ucSteps{
+  display:flex;align-items:center;justify-content:space-between;
+  width:100%;border-radius:calc(var(--uc-radius) + 3px);
+  background:var(--uc-inset);box-shadow:inset 0 0 0 1px var(--uc-rule);padding:5px;
+}
+.ucControl.ucCompact .ucStepper{max-width:164px}
+.ucControl .ucAdjust{
+  flex:none;aspect-ratio:1;width:44px;
+  border-radius:var(--uc-radius);background:var(--uc-raised);
+  box-shadow:var(--uc-depth),inset 0 0 0 1px var(--uc-rule);
+}
+.ucControl.ucCompact .ucAdjust{width:38px}
+.ucControl .ucAdjust:last-child{
+  color:var(--uc-signal);background:color-mix(in srgb,var(--uc-color) 14%,var(--panel));
+}
+.ucControl .ucAdjust[aria-disabled=true]{opacity:.44;cursor:default;box-shadow:none}
+.ucControl .ucAdjust:not([aria-disabled=true]):active{transform:scale(.92)}
+.ucControl .ucCount{
+  font-size:1.43em;font-weight:600;min-width:0;overflow:auto;scrollbar-width:none;padding:0 5px
+}
+
+/* Field and clearing affordance */
+.ucControl .ucField{position:relative;--uc-height:50px}
+.ucControl.ucCompact .ucField{--uc-height:44px}
+.ucControl .ucInputLabel{display:grid;gap:calc(var(--uc-gap) - 3px)}
+.ucControl .ucInput{
+  width:100%;height:var(--uc-height);border:1px solid var(--uc-rule);
+  border-radius:var(--uc-radius);background:var(--uc-inset);padding:0 40px 0 15px;
+  font-weight:450;caret-color:var(--uc-signal);user-select:text;outline:0;
+  transition:border-color .16s ease,box-shadow .16s ease;
+}
+.ucControl .ucInput::placeholder{color:var(--quiet);opacity:.9}
+.ucControl .ucInput:focus{
+  border-color:var(--uc-signal);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--uc-color) 16%,transparent);
+}
+.ucControl .ucClear{
+  position:absolute;right:4px;bottom:calc((var(--uc-height) - 34px) / 2);
+  width:34px;height:34px;color:var(--quiet);border-radius:50%;
+}
+.ucControl .ucClear .ucIcon{width:16px;height:16px}
+
+/* Segmented tabs, palette and rating all keep one keyboard stop. */
+.ucControl :is(.ucTabs,.ucSwatches){
+  width:min(100% - 6px,344px);min-width:0;
+}
+.ucControl.ucCompact :is(.ucTabs,.ucSwatches){max-width:244px}
+.ucControl .ucTrack{min-width:0;overflow:auto;scrollbar-width:none}
+.ucControl .ucTrack::-webkit-scrollbar{display:none}
+.ucControl .ucChoices{display:grid;align-items:center;position:relative;isolation:isolate}
+.ucControl .ucTabs{
+  padding:5px;border-radius:calc(var(--uc-radius) + 2px);
+  background:var(--uc-inset);box-shadow:inset 0 0 0 1px var(--uc-rule);
+}
+.ucControl .ucTabs .ucChoices{
+  width:100%;min-width:calc(var(--uc-count) * 52px);
+  grid-template-columns:repeat(var(--uc-count),minmax(0,1fr));
+}
+.ucControl .ucCursor{
+  position:absolute;z-index:-1;top:0;left:0;height:100%;width:calc(100% / var(--uc-count));
+  background:color-mix(in srgb,var(--uc-color) 16%,var(--panel));
+  border-radius:var(--uc-radius);pointer-events:none;
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--uc-color) 29%,transparent),var(--uc-depth);
+  transform:translateX(calc(100% * var(--uc-index)));
+  transition:transform .23s cubic-bezier(.18,.8,.33,1);
+}
+.ucControl .ucTab{
+  display:block;position:relative;min-height:44px;padding:0 .35em;
+  color:var(--quiet);border-radius:var(--uc-radius);font-size:clamp(12px,5.9cqi,15px);
+  text-align:center;
+}
+.ucControl.ucCompact .ucTab{min-height:36px;font-size:clamp(12px,6cqi,13.5px)}
+.ucControl .ucTab[aria-selected=true]{color:var(--uc-signal)}
+.ucControl .ucTrack button:focus-visible{outline-offset:-2px}
+.ucControl .ucSwatches{display:grid;gap:6px;justify-items:center}
+.ucControl .ucSwatches .ucTrack{max-width:100%;width:fit-content}
+.ucControl .ucSwatches .ucChoices{grid-auto-flow:column;grid-auto-columns:max-content}
+.ucControl .ucSwatch{
+  position:relative;width:clamp(26px,16cqi,52px);height:clamp(44px,16cqi,52px);
+  border-radius:9px;color:#11151c;
+}
+.ucControl.ucCompact .ucSwatch{max-width:40px;height:44px}
+.ucControl .ucSwatch::before{
+  content:"";position:absolute;width:calc(100% - 10px);aspect-ratio:1;
+  background:linear-gradient(145deg,#ffffff2f,transparent 60%),var(--uc-swatch);
+  border-radius:50%;box-shadow:inset 0 0 0 1px #0001;
+  transition:box-shadow .16s ease,transform .16s ease;
+}
+.ucControl .ucSwatch .ucIcon{
+  position:relative;width:48%;height:auto;stroke-width:2.85;opacity:0;
+  transform:scale(.7);transition:opacity .16s ease,transform .16s ease;
+}
+.ucControl .ucSwatch[aria-checked=true]::before{
+  box-shadow:inset 0 0 0 1px #0001,0 0 0 2px var(--panel),0 0 0 4px var(--uc-swatch)
+}
+.ucControl .ucSwatch[aria-checked=true] .ucIcon{opacity:1;transform:scale(1)}
+.ucControl .ucColorName{
+  color:var(--ink);text-transform:capitalize;
+  font-size:.94em;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.ucControl .ucRating{max-width:250px;gap:calc(var(--uc-gap) - 5px)}
+.ucControl .ucRating .ucChoices{grid-template-columns:repeat(5,minmax(0,1fr))}
+.ucControl .ucStar{min-height:44px;aspect-ratio:1;width:100%;border-radius:10px;color:var(--uc-track)}
+.ucControl .ucStar .ucIcon{
+  width:80%;height:80%;fill:currentColor;stroke-width:.9;
+  transition:color .15s ease,transform .15s ease;stroke:currentColor;
+}
+.ucControl .ucStar.ucFilled{color:var(--uc-color)}
+body.light .ucControl .ucStar.ucFilled .ucIcon{stroke:color-mix(in srgb,var(--uc-color) 74%,var(--ink))}
+.ucControl .ucEmpty{display:block;text-align:center;color:var(--quiet);padding:10px;line-height:1.4}
+.ucControl .ucStar:active .ucIcon{transform:scale(.86)}
+@media (hover:hover) {
+  .ucControl .ucButton:hover:not(:active){transform:translateY(-2px)}
+  .ucControl .ucButton:hover [data-icon=arrow]{transform:translateX(2px)}
+  .ucControl .ucAdjust:not([aria-disabled=true]):hover,.ucControl .ucClear:hover{
+    background:color-mix(in srgb,var(--uc-color) 20%,var(--panel));color:var(--uc-signal)
+  }
+  .ucControl .ucTab:not([aria-selected=true]):hover{color:var(--ink)}
+  .ucControl .ucSwatch:not([aria-checked=true]):hover::before{transform:scale(1.1)}
+  .ucControl .ucStar:hover:not(:active) .ucIcon{transform:scale(1.12)}
+}
+@media (prefers-reduced-motion:reduce) {
+  .ucControl *,.ucControl *::before,.ucControl *::after{transition:none!important}
+}

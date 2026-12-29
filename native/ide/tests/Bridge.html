@@ -1,0 +1,54 @@
+<!doctype html><meta charset="utf-8"><title>Impulse local bridge tests</title>
+<!-- Only loaded inside a private copy of Impulse against a temporary project. -->
+<textarea class=ink></textarea><span></span><script>
+(async () => {
+    const {request}=window.cradleIDE
+    const ensure=(valid, reason)=>{ if(!valid) throw Error(reason) }
+    const rejects=async (op,args)=>{ let bad=false; try { await request(op,args) } catch(e) { bad=e instanceof Error } ensure(bad, op+' error missing') }
+    const state=await request('workspace')
+    ensure(await request('shortcuts',{overrides:{save:'Mod Shift S'},recording:true}),'shortcut recorder')
+    ensure(await request('shortcuts',{overrides:{},recording:false}),'restore menu')
+    await rejects('shortcuts',{overrides:{save:1},recording:false})
+    ensure(state.name==='Sample' && state.files[0].path==='Demo.cradle','workspace')
+    ensure(state.path === 'Demo.cradle', 'selected document')
+    const source=await request('read',{path:state.path})
+    const path='src/round trip.cradle', text=source.text+'// bridge test'
+    const seen = new Promise((ok,fail)=>{
+        const timer = setTimeout(()=> fail(Error('No scoped native event')),4000)
+        addEventListener('cradle-change',e=>{
+            if(e.detail?.root === state.root && e.detail?.changes.includes(path) && e.detail.rescan){
+                clearTimeout(timer)
+                ok()
+            }
+        })
+    })
+    const created=await request('save',{path,text,version:null})
+    await seen
+    ensure(created.version && (await request('read',{path})).text===text,'nested save or read')
+    const revised=await request('save',{path,text:source.text,version:created.version})
+    ensure(revised.version!==created.version,'version stamp')
+    await rejects('save',{path,text,version:created.version})
+    await rejects('save',{path:'../bad.json',text,version:null})
+    await rejects('read',{path:'.git/config'})
+    await rejects('shell',{})
+    for (const op of ['check','test','build']) {
+        const output=await request(op,{path})
+        ensure(output.code===0,op+' '+output.stderr)
+    }
+    await rejects('save',{root:'another project',path:'other.txt',text,version:null})
+    const meta=await request('stat',{path})
+    ensure(meta.version===revised.version && meta.kind==='file','file stat')
+    const made=await request('mkdir',{path:'nested/dest'})
+    ensure(made.folders.includes('nested/dest'),'mkdir')
+    await rejects('move',{path,to:'other.cradle',version:created.version})
+    const shifted=await request('move',{path,to:'nested/dest/changed.cradle',version:meta.version})
+    ensure(shifted.files.some(i=>i.path==='nested/dest/changed.cradle'),'move')
+    await rejects('trash',{path:'nested/dest/changed.cradle',version:'expired'})
+    await rejects('restore',{token:'not accessible'})
+    const empty=await request('forgetWorkspace')
+    ensure(empty.root==='' && empty.files.length===0 && empty.folders.length===0 && empty.truncated===false,'forget workspace')
+    await rejects('read',{path:state.path})
+    document.querySelector('.ink').value=text
+    window.cradleWorkbench={ready:true}
+})().catch(e=>{document.querySelector('span').innerText=String(e)})
+</script>

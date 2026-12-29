@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.wasm binary
+*.ttf binary
+compiler/darwin-arm64/cradle binary
+*.png binary
+
+# Preserve the original formatting of upstream licenses.
+compiler/THIRD_PARTY_NOTICES.txt -whitespace
+web/fonts/OFL.txt -whitespace
+*.exe binary
+*.ico binary
+native/windows/licenses/* -whitespace

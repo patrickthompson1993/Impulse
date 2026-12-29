@@ -1,0 +1,9 @@
+use service motion
+
+test "opposite pushes have equal magnitude" {
+    motion.impulse(-2, 2) == motion.impulse(2, 2)
+}
+
+test "zero mass carries no momentum" {
+    motion.impulse(4, 0) == 0
+}

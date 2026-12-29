@@ -1,0 +1,25 @@
+Impulse for Cradle
+Copyright 2026 Patrick Thompson
+
+Original Impulse source code and examples are licensed under the Apache
+License, Version 2.0. See LICENSE.
+
+The Cradle compiler binaries, including the compiler embedded in IDE.html,
+are separately licensed under the Cradle Compiler Binary License. See
+compiler/LICENSE, compiler/SHA256SUMS and compiler/THIRD_PARTY_NOTICES.txt.
+The compiler source is private.
+
+Space Grotesk is copyright 2020 The Space Grotesk Project Authors and is
+distributed under the SIL Open Font License 1.1. See web/fonts/OFL.txt.
+
+The file glyphs in web/icons/files.json come from Material Icon Theme
+5.41.0 by Material Extensions, under the MIT license in web/icons/LICENSE.
+Source: https://github.com/material-extensions/vscode-material-icon-theme
+Original SVG paths and colors are embedded. The editor adjusts brightness
+for the active theme. The Cradle file marks are original Impulse designs.
+The marks identify file types and do not imply sponsorship.
+
+The Windows host uses WebView2, webview2-rs and Rust dependencies. See
+native/windows/licenses for the SDK, bindings and toolchain terms, and
+WINDOWS-NOTICES.txt in each Windows distribution for dependency notices.
+The WebView2 Runtime is installed separately.

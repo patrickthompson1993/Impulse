@@ -1,0 +1,58 @@
+// Only included in the disposable workbench fixture.
+;(async()=>{
+  const find=s=>document.querySelector(s)
+  const log=[]
+  window.addEventListener('impulse-jvm',({detail:e})=>log.push(e.event==='output'?e.text:e.event+':'+(e.code??e.message??'')))
+  const until=async(test,label,timeout=4000)=>{
+    const end=Date.now()+timeout
+    while(!test()){
+      if(Date.now()>end)throw Error('Timeout waiting for '+label)
+      await new Promise(resolve=>setTimeout(resolve,40))
+    }
+  }
+  const sample=s=>[...document.querySelectorAll('.liveSample')].some(x=>x.textContent.includes(s))
+  try{
+    await until(()=>window.fixtureWorkbench?.ready,'load')
+    const call=window.fixtureWorkbench.dispatch
+    const point='button[aria-label="Set breakpoint on line 7"]'
+    await until(()=>find(point),'gutter')
+    find(point).click()
+    await until(()=>find('.point.set'),'breakpoint')
+    await call('debug')
+    await until(()=>find('.jvmLocals')&&sample('speed = 12.0'),'transfer and inline values',11000)
+    await call('stepOver')
+    await until(()=>sample('impulse = 11'),'next line')
+    await call('stepOut')
+    await until(()=>find('.jvmLocals')?.textContent.includes('main')&&sample('incoming = 12'),'caller')
+    await call('debug')
+    await until(()=>log.includes('end:0')&&log.join('').includes('Outgoing speed: 11'),'process exit')
+    await call('test')
+    await until(()=>find('.jvmTests .testRow.passed'),'test result')
+    await call('newShell')
+    const tty=()=>find('.ptyView')?.textContent||''
+    const input=()=>find('.ptyInput')
+    const press=(key,props={})=>input().dispatchEvent(new KeyboardEvent('keydown',{key,...props,bubbles:true,cancelable:true}))
+    const command=text=>{
+      input().value=text
+      input().dispatchEvent(new InputEvent('input',{data:text,inputType:'insertText',bubbles:true}))
+      press('Enter')
+    }
+    await until(()=>input()&&tty().includes('Demo'),'project prompt')
+    command("printf '\\033[32m%s%s\\033[0m\\n' 'local' '✓'; command -v cradle")
+    await until(()=>tty().includes('local✓')&&tty().replace(/\s/g,'').includes('Helpers/cradle'),'colored output and bundled tool')
+    await call('newShell')
+    await until(()=>find('.ptyTabs')?.children.length===2&&tty().includes('Demo'),'second shell')
+    if(tty().includes('local✓'))throw Error('Shell output crossed sessions')
+    command('exit 5')
+    await until(()=>find('.ptyStatus')?.textContent.includes('code 5'),'exit status')
+    find('.ptyTabs button').click()
+    await until(()=>tty().includes('local✓'),'initial shell')
+    command('exit 0')
+    await until(()=>find('.ptyStatus')?.textContent.includes('code 0'),'shell close')
+    document.title='JVM WORKBENCH PASS · PTY PASS'
+  }catch(e){
+    document.title='JVM WORKBENCH FAIL '+e.message+' '+(find('#notice')?.textContent||'')+' '+log.join(' ').slice(-300)+' '+(find('#dock')?.textContent||'').slice(-200)
+  }finally{
+    window.cradleWorkbench=window.fixtureWorkbench||{ready:true}
+  }
+})()

@@ -1,0 +1,105 @@
+// A trace gives each call two independent ordinals. On entry, all but
+// 'depth' of the previously entered calls have returned. At return the
+// reverse holds. This recovers execution order without running user code.
+record Frame { entry: number, index: number, depth: number }
+record Point { frame: number, depth: number, phase: text, position: number }
+
+const timeline = (calls: Frame[]) -> Point[] -> {
+    let entries = calls.map(call -> Point {
+        frame: call.index, depth: call.depth, phase: "enter",
+        position: call.entry * 2 - call.depth
+    })
+    let returns = calls.map(call -> Point {
+        frame: call.index, depth: call.depth, phase: "return",
+        position: call.index * 2 + call.depth + 1
+    })
+    return entries.concat(returns).sortBy(point -> point.position)
+}
+
+// Distinguish a call's return (same depth) from leaving the frame. The
+// expression trace uses the same stepping policy for nested subexpressions.
+const seek = (depths: number[], cursor: number, mode: text, hits: number[]) -> number -> {
+    let last = max(0, depths.length - 1)
+    let index = max(0, min(cursor, last))
+    let depth = depths.at(index, 0)
+    let positions = depths.map((item, i) -> i)
+    return if mode == "first" { 0 }
+    else if mode == "last" { last }
+    else if mode == "back" { max(0, index - 1) }
+    else if mode == "previous" { hits.filter(i -> i < index).sortByDescending(i -> i).first(0) }
+    else if mode == "continue" { hits.filter(i -> i > cursor).sortBy(i -> i).first(last) }
+    else if mode == "over" { positions.filter(i -> i > index && depths[i] <= depth).first(last) }
+    else if mode == "out" { positions.filter(i -> i > index && depths[i] < depth).first(last) }
+    else { min(last, index + 1) }
+}
+
+// The host resolves paths using only recorded own properties. Comparisons
+// stay typed. A missing operand is never a match, even for inequality.
+record Atom { kind: text, numeric: number, literal: text }
+record Predicate { left: Atom, relation: text, right: Atom }
+const compare = (query: Predicate) -> bool -> {
+    let a = query.left
+    let b = query.right
+    let op = query.relation
+    let same = if a.kind == "number" { a.numeric == b.numeric } else { a.literal == b.literal }
+    return if a.kind == "missing" || a.kind != b.kind { false }
+    else if op == "==" { same }
+    else if op == "!=" { !same }
+    else if a.kind != "number" { false }
+    else if op == "<" { a.numeric < b.numeric }
+    else if op == "<=" { a.numeric <= b.numeric }
+    else if op == ">" { a.numeric > b.numeric }
+    else if op == ">=" { a.numeric >= b.numeric }
+    else { false }
+}
+const matches = (queries: Predicate[]) -> bool[] -> queries.map(query -> compare(query))
+
+record Work { name: text, operations: number }
+record Cost { name: text, count: number, total: number }
+const costs = (names: text[], work: Work[]) -> Cost[] ->
+    names.map(name -> {
+        let visits = work.filter(item -> item.name == name)
+        return Cost { name, count: visits.length, total: visits.reduce((sum, item) -> sum + item.operations, 0) }
+    }).sortByDescending(row -> row.total)
+
+export { timeline, seek, matches, costs }
+
+test "nested calls and siblings retain real execution order" {
+    let points = timeline([
+        Frame { entry: 1, index: 0, depth: 1 },
+        Frame { entry: 3, index: 1, depth: 2 },
+        Frame { entry: 2, index: 2, depth: 1 },
+        Frame { entry: 0, index: 3, depth: 0 }
+    ])
+    points.map(point -> point.frame) == [3, 0, 0, 2, 1, 1, 2, 3] &&
+        points.map(point -> point.position) == [0, 1, 2, 3, 4, 5, 6, 7]
+}
+test "step over, out and back" {
+    let depth = [0, 1, 2, 2, 1, 0]
+    seek(depth, 1, "over", []) == 4 && seek(depth, 2, "out", []) == 4 &&
+        seek(depth, 0, "out", []) == 5 && seek(depth, 0, "back", []) == 0 &&
+        seek(depth, 5, "into", []) == 5 && seek([], 0, "into", []) == 0
+}
+test "continue visits only matching stops in either direction" {
+    let depth = [0, 1, 2, 2, 1, 0]
+    let hits = [4, 0, 2]
+    seek(depth, -1, "continue", hits) == 0 && seek(depth, 0, "continue", hits) == 2 &&
+        seek(depth, 4, "previous", hits) == 2 && seek(depth, 4, "continue", hits) == 5
+}
+test "condition types and missing operands" {
+    let value = Atom { kind: "number", numeric: 2, literal: "" }
+    let textValue = Atom { kind: "text", numeric: 0, literal: "2" }
+    let absent = Atom { kind: "missing", numeric: 0, literal: "" }
+    matches([
+        Predicate { left: value, relation: ">=", right: value },
+        Predicate { left: value, relation: "<", right: value },
+        Predicate { left: value, relation: "==", right: textValue },
+        Predicate { left: absent, relation: "!=", right: value }
+    ]) == [true, false, false, false]
+}
+test "work excludes child costs" {
+    let rows = costs(["a", "b"], [
+        Work { name: "a", operations: 5 }, Work { name: "b", operations: 7 }, Work { name: "a", operations: 4 }
+    ])
+    rows[0].name == "a" && rows[0].total == 9 && rows[0].count == 2
+}

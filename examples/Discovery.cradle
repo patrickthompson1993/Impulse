@@ -1,0 +1,105 @@
+// The player sends the base and model scores from the linked scoring library.
+// Try find("bass") or click a row to trace the order back to its input.
+record Release {
+    index: number
+    title: text
+    artist: text
+    genres: text[]
+    reason: number
+    base: number
+    adjusted: number
+}
+
+record Pick {
+    title: text
+    artist: text
+    score: number
+    reason: text
+    index: number
+}
+
+const describe = (code: number) -> text -> match code {
+    1 -> "Recent release",
+    2 -> "Smaller audience",
+    3 -> "Genre match",
+    4 -> "Highly rated",
+    5 -> "Taste mix",
+    _ -> "Custom model"
+}
+
+const matches = (row: Release, term: text) -> bool -> {
+    term == "" || row.title.lower().includes(term)
+        || row.artist.lower().includes(term)
+        || row.genres.some(genre -> genre.lower().includes(term))
+}
+
+const queue = (rows: Release[], useModel: bool, query: text) -> Pick[] -> {
+    let term = query.trim().lower()
+    return rows
+        .filter(row -> matches(row, term))
+        .map(row -> Pick {
+            title: row.title,
+            artist: row.artist,
+            score: if useModel { row.adjusted } else { row.base },
+            reason: describe(row.reason),
+            index: row.index
+        })
+        .sortByDescending(pick -> pick.score)
+}
+
+const find = (query: text) -> Pick[] -> queue(catalog, false, query)
+const main = () -> Pick[] -> find("")
+expose { queue, find }
+export { main }
+
+test "genre, artist and title searches ignore case" {
+    find("  bass  ").some(pick -> pick.title == "Thin Air")
+        && find("Orra")[0].title == "Thin Air"
+        && find("NIGHT")[0].title == "Night Glass"
+}
+test "an empty result is a typed list" { find("not in the catalog") == [] }
+test "tied scores keep input order" {
+    let first = Release { index: 3, title: "One", artist: "A", genres: [], reason: 5, base: 1, adjusted: 1 }
+    let second = Release { index: 1, title: "Two", artist: "B", genres: [], reason: 5, base: 1, adjusted: 1 }
+    queue([first, second], false, "").map(pick -> pick.index) == [3, 1]
+}
+test "the model changes the score" { queue(catalog, true, "")[0].score > main()[0].score }
+test "the original queue stays in order" {
+    main().map(pick -> pick.title) == [
+        "Thin Air", "Quiet Hours", "Salt Water", "Ember Room", "Night Glass", "Daybreak FM"
+    ]
+}
+
+// Invented releases at the example's initial taste settings.
+const catalog: Release[] = [
+    Release {
+        index: 0, title: "Thin Air", artist: "Orra",
+        genres: ["Bass", "Ambient"], reason: 1,
+        base: 0.9803793103448275, adjusted: 1.050267483529489
+    },
+    Release {
+        index: 1, title: "Daybreak FM", artist: "Palm Drive",
+        genres: ["House", "Indie"], reason: 4,
+        base: 0.5348747663551402, adjusted: 0.5771429306314172
+    },
+    Release {
+        index: 2, title: "Quiet Hours", artist: "Etch Coast",
+        genres: ["Ambient", "Bass"], reason: 2,
+        base: 0.8937767441860466, adjusted: 0.9418084696647397
+    },
+    Release {
+        index: 3, title: "Salt Water", artist: "Alma Grey",
+        genres: ["Indie", "Ambient"], reason: 1,
+        base: 0.810980198019802, adjusted: 0.8905886810410863
+    },
+    Release {
+        index: 4, title: "Night Glass", artist: "Iona Park",
+        genres: ["House", "Bass"], reason: 2,
+        base: 0.6944571428571428, adjusted: 0.7325175429632419
+    },
+    Release {
+        index: 5, title: "Ember Room", artist: "Noctil",
+        genres: ["Bass", "House"], reason: 3,
+        base: 0.795975, adjusted: 0.8698043029615523
+    }
+]

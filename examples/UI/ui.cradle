@@ -1,0 +1,36 @@
+// Public component shapes. Views return immutable records, with no HTML in the program.
+record Cradle { relays: number, bounce: number, color: text }
+record Button { label: text, icon: text, color: text }
+record Slider { label: text, value: number, color: text }
+record Switch { label: text, enabled: bool, color: text }
+record Meter { label: text, value: number, color: text }
+record Chart { label: text, values: number[], color: text }
+record Stepper { label: text, value: number, color: text }
+record Tabs { items: text[], selected: number, color: text }
+record Input { label: text, placeholder: text, value: text }
+record Swatches { options: text[], selected: number }
+record Toast { title: text, message: text, color: text, open: bool }
+record Status { label: text, color: text }
+record Progress { label: text, value: number, color: text }
+record Rating { label: text, stars: number, color: text }
+record Bars { values: number[], labels: text[], color: text }
+record Spring { label: text, tension: number, drag: number, color: text }
+
+// Music and collection views. The host only reports interaction intent.
+record Waveform { duration: number, position: number, levels: number[], color: text }
+record Transport { title: text, playing: bool, color: text }
+record Track { title: text, artist: text, length: text, playing: bool, color: text }
+record Favorite { label: text, count: number, active: bool, color: text }
+record Artist { name: text, detail: text, following: bool, color: text }
+record Genres { options: text[], selected: text[], color: text }
+record Queue { titles: text[], color: text }
+record Volume { label: text, value: number, color: text }
+record Equalizer { bands: number[], labels: text[], color: text }
+record Playlist { name: text, count: number, added: bool, color: text }
+record Ticket { title: text, date: text, attending: bool, color: text }
+record Artwork { title: text, artist: text, variant: number, color: text }
+
+export { Cradle, Button, Slider, Switch, Meter, Chart, Stepper, Tabs, Input,
+    Swatches, Toast, Status, Progress, Rating, Bars, Spring,
+    Waveform, Transport, Track, Favorite, Artist, Genres,
+    Queue, Volume, Equalizer, Playlist, Ticket, Artwork }

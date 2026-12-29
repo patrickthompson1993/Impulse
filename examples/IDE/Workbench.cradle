@@ -1,0 +1,171 @@
+// Menus, actions, shortcut dispatch and search share this command table.
+record Command { id: text, title: text, group: text, keys: text, icon: text }
+record Match { id: text, title: text, detail: text, recent: number }
+record Tabs { paths: text[], active: text }
+
+const commands: Command[] = [
+    Command { id: "new", title: "New file", group: "Project", keys: "Mod N", icon: "plus" },
+    Command { id: "newFolder", title: "Create folder", group: "Project", keys: "", icon: "folder" },
+    Command { id: "restoreFile", title: "Restore last removal", group: "Project", keys: "", icon: "clock" },
+    Command { id: "newProject", title: "New Cradle project", group: "Project", keys: "", icon: "folder" },
+    Command { id: "openFile", title: "Open file", group: "Project", keys: "Mod O", icon: "file" },
+    Command { id: "openFolder", title: "Open folder", group: "Project", keys: "Mod Shift O", icon: "folder" },
+    Command { id: "quick", title: "Go to file", group: "Project", keys: "Mod P", icon: "search" },
+    Command { id: "switch", title: "Switch workspace", group: "Project", keys: "", icon: "layers" },
+    Command { id: "save", title: "Save", group: "Project", keys: "Mod S", icon: "save" },
+    Command { id: "saveAs", title: "Save a copy", group: "Project", keys: "Mod Shift S", icon: "copy" },
+    Command { id: "saveAll", title: "Save all", group: "Project", keys: "Mod Alt S", icon: "save" },
+    Command { id: "export", title: "Export project ZIP", group: "Project", keys: "", icon: "download" },
+    Command { id: "close", title: "Close tab", group: "Project", keys: "Mod W", icon: "x" },
+    Command { id: "reopen", title: "Reopen closed tab", group: "Project", keys: "Mod Shift T", icon: "clock" },
+    Command { id: "closeOthers", title: "Close other tabs", group: "Project", keys: "", icon: "x" },
+    Command { id: "history", title: "Local history", group: "Project", keys: "", icon: "clock" },
+    Command { id: "undo", title: "Undo", group: "Edit", keys: "Mod Z", icon: "back" },
+    Command { id: "redo", title: "Redo", group: "Edit", keys: "Mod Shift Z", icon: "forward" },
+    Command { id: "find", title: "Find", group: "Edit", keys: "Mod F", icon: "search" },
+    Command { id: "replace", title: "Replace", group: "Edit", keys: "Mod Alt F", icon: "swap" },
+    Command { id: "search", title: "Find in files", group: "Edit", keys: "Mod Shift F", icon: "search" },
+    Command { id: "replaceAll", title: "Replace in files", group: "Edit", keys: "Mod Shift H", icon: "swap" },
+    Command { id: "selectNext", title: "Select next occurrence", group: "Edit", keys: "Mod D", icon: "text" },
+    Command { id: "selectAllMatches", title: "Select all occurrences", group: "Edit", keys: "Mod Shift L", icon: "text" },
+    Command { id: "duplicate", title: "Duplicate lines", group: "Edit", keys: "Alt Shift ArrowDown", icon: "copy" },
+    Command { id: "moveUp", title: "Move line up", group: "Edit", keys: "Alt ArrowUp", icon: "up" },
+    Command { id: "moveDown", title: "Move line down", group: "Edit", keys: "Alt ArrowDown", icon: "down" },
+    Command { id: "removeLine", title: "Delete line", group: "Edit", keys: "Mod Shift K", icon: "trash" },
+    Command { id: "comment", title: "Toggle line comment", group: "Edit", keys: "Mod /", icon: "code" },
+    Command { id: "indent", title: "Indent", group: "Edit", keys: "Mod ]", icon: "right" },
+    Command { id: "outdent", title: "Outdent", group: "Edit", keys: "Mod [", icon: "left" },
+    Command { id: "fold", title: "Fold or unfold region", group: "Edit", keys: "Mod Alt [", icon: "fold" },
+    Command { id: "unfoldAll", title: "Unfold all", group: "Edit", keys: "Mod Alt ]", icon: "unfold" },
+    Command { id: "complete", title: "Complete code", group: "Code", keys: "Ctrl Space", icon: "spark" },
+    Command { id: "signature", title: "Parameter info", group: "Code", keys: "Mod Shift Space", icon: "info" },
+    Command { id: "quickFix", title: "Show intention actions", group: "Code", keys: "Alt Enter", icon: "bulb" },
+    Command { id: "rename", title: "Rename symbol", group: "Code", keys: "F2", icon: "edit" },
+    Command { id: "extractVariable", title: "Extract variable", group: "Code", keys: "Mod Alt V", icon: "box" },
+    Command { id: "extractFunction", title: "Extract function", group: "Code", keys: "Mod Alt M", icon: "function" },
+    Command { id: "inlineConstant", title: "Inline constant", group: "Code", keys: "Mod Alt N", icon: "code" },
+    Command { id: "format", title: "Reformat code", group: "Code", keys: "Alt Shift F", icon: "lines" },
+    Command { id: "arrows", title: "Convert project to -> arrows", group: "Code", keys: "", icon: "code" },
+    Command { id: "types", title: "Insert inferred types", group: "Code", keys: "", icon: "type" },
+    Command { id: "actions", title: "Find action", group: "Navigate", keys: "Mod Shift P", icon: "command" },
+    Command { id: "everywhere", title: "Search everywhere", group: "Navigate", keys: "", icon: "search" },
+    Command { id: "symbol", title: "Go to symbol", group: "Navigate", keys: "Mod Alt O", icon: "function" },
+    Command { id: "line", title: "Go to line", group: "Navigate", keys: "Ctrl G", icon: "hash" },
+    Command { id: "definition", title: "Go to definition", group: "Navigate", keys: "Mod B", icon: "target" },
+    Command { id: "references", title: "Find usages", group: "Navigate", keys: "Shift F12", icon: "link" },
+    Command { id: "peek", title: "Peek definition", group: "Navigate", keys: "Alt F12", icon: "eye" },
+    Command { id: "documentation", title: "Quick documentation", group: "Navigate", keys: "F1", icon: "book" },
+    Command { id: "back", title: "Navigate back", group: "Navigate", keys: "Ctrl -", icon: "back" },
+    Command { id: "forward", title: "Navigate forward", group: "Navigate", keys: "Ctrl Shift -", icon: "forward" },
+    Command { id: "nextProblem", title: "Next problem", group: "Navigate", keys: "F8", icon: "warning" },
+    Command { id: "bookmark", title: "Toggle bookmark", group: "Navigate", keys: "Mod F3", icon: "bookmark" },
+    Command { id: "bookmarks", title: "Go to bookmark", group: "Navigate", keys: "Mod Shift F3", icon: "bookmark" },
+    Command { id: "run", title: "Run configuration", group: "Run", keys: "Mod Enter", icon: "play" },
+    Command { id: "configure", title: "Edit run configurations", group: "Run", keys: "", icon: "knobs" },
+    Command { id: "liveValues", title: "Live values", group: "Run", keys: "Mod Shift I", icon: "pulse" },
+    Command { id: "test", title: "Run all tests", group: "Run", keys: "Mod Shift Enter", icon: "test" },
+    Command { id: "check", title: "Check project", group: "Run", keys: "Mod Shift B", icon: "check" },
+    Command { id: "jvm", title: "JVM tools and tasks", group: "Run", keys: "Mod Alt J", icon: "box" },
+    Command { id: "jvmTasks", title: "Discover Gradle tasks", group: "Run", keys: "", icon: "list" },
+    Command { id: "jvmSetup", title: "JDK, Kotlin and Gradle toolchains", group: "Run", keys: "", icon: "knobs" },
+    Command { id: "build", title: "Build WebAssembly", group: "Run", keys: "", icon: "box" },
+    Command { id: "debug", title: "Debug with Trace Impulse", group: "Run", keys: "F5", icon: "bug" },
+    Command { id: "stepOver", title: "Step over", group: "Run", keys: "F10", icon: "right" },
+    Command { id: "stepInto", title: "Step into", group: "Run", keys: "F11", icon: "down" },
+    Command { id: "stepOut", title: "Step out", group: "Run", keys: "Shift F11", icon: "up" },
+    Command { id: "stepBack", title: "Step back", group: "Run", keys: "Shift F10", icon: "back" },
+    Command { id: "stop", title: "Stop debugging", group: "Run", keys: "Shift F5", icon: "stop" },
+    Command { id: "breakpoint", title: "Toggle breakpoint", group: "Run", keys: "F9", icon: "dot" },
+    Command { id: "eval", title: "Evaluate selection", group: "Run", keys: "Shift Enter", icon: "terminal" },
+    Command { id: "restart", title: "Restart compiler worker", group: "Run", keys: "", icon: "refresh" },
+    Command { id: "explorer", title: "Project files", group: "View", keys: "Mod 1", icon: "files" },
+    Command { id: "repository", title: "Git repository", group: "Git", keys: "", icon: "branch" },
+    Command { id: "remotes", title: "Remotes, fetch and push", group: "Git", keys: "", icon: "branch" },
+    Command { id: "github", title: "GitHub pull requests", group: "Git", keys: "", icon: "compare" },
+    Command { id: "conflicts", title: "Resolve conflicts", group: "Git", keys: "", icon: "compare" },
+    Command { id: "connections", title: "Impulse Relay", group: "Git", keys: "", icon: "pulse" },
+    Command { id: "git", title: "Source control", group: "View", keys: "Mod 9", icon: "branch" },
+    Command { id: "problems", title: "Problems", group: "View", keys: "Mod Shift M", icon: "warning" },
+    Command { id: "newShell", title: "Open Mac shell", group: "Run", keys: "", icon: "terminal" },
+    Command { id: "terminal", title: "Terminal", group: "View", keys: "Ctrl Backquote", icon: "terminal" },
+    Command { id: "repl", title: "Open REPL", group: "View", keys: "Mod J", icon: "terminal" },
+    Command { id: "output", title: "Run output", group: "View", keys: "Mod 4", icon: "play" },
+    Command { id: "trace", title: "Trace Impulse", group: "View", keys: "", icon: "pulse" },
+    Command { id: "preview", title: "Live UI", group: "View", keys: "Mod Alt U", icon: "display" },
+    Command { id: "site", title: "Website preview", group: "View", keys: "", icon: "globe" },
+    Command { id: "inspector", title: "Toggle inspector", group: "View", keys: "Mod Alt I", icon: "eye" },
+    Command { id: "map", title: "Connected projects", group: "View", keys: "", icon: "nodes" },
+    Command { id: "xray", title: "X-ray generated code", group: "View", keys: "", icon: "code" },
+    Command { id: "docs", title: "Project documentation", group: "View", keys: "", icon: "book" },
+    Command { id: "exportDocs", title: "Export generated reference", group: "View", keys: "", icon: "download" },
+    Command { id: "split", title: "Toggle split editor", group: "View", keys: "Mod Backslash", icon: "split" },
+    Command { id: "toggleSidebar", title: "Toggle tool window", group: "View", keys: "Mod Shift E", icon: "sidebar" },
+    Command { id: "toggleBottom", title: "Toggle bottom panel", group: "View", keys: "Mod Shift J", icon: "bottom" },
+    Command { id: "zen", title: "Distraction-free mode", group: "View", keys: "Mod Alt Z", icon: "expand" },
+    Command { id: "zoomIn", title: "Increase editor font", group: "View", keys: "Mod =", icon: "plus" },
+    Command { id: "zoomOut", title: "Decrease editor font", group: "View", keys: "Mod -", icon: "minus" },
+    Command { id: "zoomReset", title: "Reset editor font", group: "View", keys: "Mod 0", icon: "refresh" },
+    Command { id: "themes", title: "Color themes", group: "View", keys: "Mod Alt T", icon: "spark" },
+    Command { id: "settings", title: "Preferences", group: "View", keys: "Mod ,", icon: "settings" },
+    Command { id: "keys", title: "Keyboard shortcuts", group: "View", keys: "Mod K", icon: "command" },
+    Command { id: "performance", title: "Performance metrics", group: "View", keys: "", icon: "pulse" },
+    Command { id: "guide", title: "Cradle language guide", group: "View", keys: "", icon: "book" },
+    Command { id: "help", title: "Impulse for Cradle help", group: "View", keys: "", icon: "book" }
+]
+
+const menu = (section: text) -> Command[] ->
+    commands.filter(item -> section == "" || section == item.group)
+
+const score = (label: text, detail: text, search: text) -> number -> {
+    let key = search.trim().lower()
+    let name = label.lower()
+    let words = key.split(" ").filter(word -> word != "")
+    let haystack = name + " " + detail.lower()
+    return if name == key { 100 } else {
+        if name.startsWith(key) { 80 } else {
+            if name.includes(key) { 60 } else {
+                if words.every(word -> haystack.includes(word)) { 40 } else { 0 }
+            }
+        }
+    }
+}
+
+const palette = (entries: Match[], query: text) -> Match[] ->
+    entries.filter(row -> score(row.title, row.detail, query) > 0)
+        .sortByDescending(row -> score(row.title, row.detail, query) * 1000 + row.recent)
+        .take(150)
+
+const actions = (query: text) -> Command[] ->
+    commands.filter(item -> score(item.title, item.group + " " + item.id, query) > 0)
+        .sortByDescending(item -> score(item.title, item.group, query))
+
+const open = (paths: text[], path: text) -> Tabs -> Tabs {
+    paths: if paths.includes(path) { paths } else { paths.concat([path]) }, active: path
+}
+const close = (paths: text[], active: text, path: text) -> Tabs -> {
+    let kept = paths.filter(name -> name != path)
+    let index = paths.map((item, i) -> if item == path { i } else { 0 }).sum()
+    let focus = kept.at(index, kept.last(""))
+    return Tabs { paths: kept, active: if path == active { focus } else { active } }
+}
+const cycle = (paths: text[], active: text, direction: number) -> text -> {
+    let index = paths.map((item, i) -> if item == active { i } else { 0 }).sum()
+    return if direction > 0 { paths.at(index + 1, paths.first("")) } else {
+        if index > 0 { paths.at(index - 1, "") } else { paths.last("") }
+    }
+}
+
+export { menu, actions, palette, open, close, cycle }
+
+test "menu groups and commands" { menu("").length == 107 && menu("Project")[0].id == "new" }
+test "search does not depend on the order of words" { actions("file new")[0].id == "new" }
+test "an unsupported action has no results" { actions("nothing-here") == [] }
+test "exact matches outrank partial ones" {
+    let options = [Match { id: "1", title: "Files", detail: "", recent: 90 },
+                   Match { id: "2", title: "File", detail: "", recent: 0 }]
+    palette(options, "FILE")[0].id == "2"
+}
+test "open a tab only once" { open(["a"], "a").paths == ["a"] }
+test "close the middle tab" { close(["a","b","c"], "b", "b").active == "c" }
+test "close the last tab" { close(["a"], "a", "a").active == "" }
+test "wrap tabs" { cycle(["a","b"], "a", -1) == "b" && cycle(["a","b"], "b", 1) == "a" }

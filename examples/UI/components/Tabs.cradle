@@ -1,0 +1,13 @@
+use library ui
+const tabs: text[] = ["Code", "Preview", "Tests"]
+
+const view = (state: number) -> ui.Tabs -> ui.Tabs {
+    items: tabs, selected: state, color: "violet"
+}
+
+const initial = () -> number -> 1
+const update = (state: number, next: number) -> number ->
+    min(tabs.length - 1, max(0, floor(next)))
+export { initial, view, update }
+
+test "valid tab" { update(0, tabs.length) < tabs.length }

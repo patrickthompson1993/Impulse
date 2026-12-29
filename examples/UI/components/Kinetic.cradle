@@ -1,0 +1,13 @@
+use library ui
+
+const view = () -> ui.Cradle -> ui.Cradle {
+    relays: 5,
+    bounce: 0.98,
+    color: "mint"
+}
+
+export { view }
+
+test "energy stays bounded" {
+    view().bounce >= 0 && view().bounce <= 1
+}

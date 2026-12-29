@@ -1,0 +1,167 @@
+// UI is data. Views declare controls and event targets. The two host editions
+// map these values to keyboard-accessible platform widgets.
+record Control { action: text, label: text, glyph: text }
+record Layout { side: text, right: text, bottom: text, split: bool }
+record Palette { bg: text, panel: text, top: text, raised: text, hover: text, line: text, ink: text, muted: text, soft: text, accent: text, accentBg: text, red: text, gold: text, violet: text, blue: text, keyword: text, type: text, functionName: text, method: text, param: text, string: text, numberLiteral: text, comment: text, operator: text, punctuation: text }
+record Theme { id: text, name: text, light: bool, colors: Palette }
+
+const activity = () -> Control[] -> [
+    { action: "explorer", label: "Project", glyph: "files" },
+    { action: "search", label: "Find in files", glyph: "search" },
+    { action: "git", label: "Version control", glyph: "branch" },
+    { action: "targets", label: "Run and debug", glyph: "bug" },
+    { action: "tests", label: "Tests", glyph: "test" },
+    { action: "history", label: "Local history", glyph: "clock" }
+]
+const inspectors = () -> Control[] -> [
+    { action: "trace", label: "Trace Impulse", glyph: "pulse" },
+    { action: "preview", label: "Live UI", glyph: "display" },
+    { action: "site", label: "Website preview", glyph: "globe" },
+    { action: "map", label: "Connections", glyph: "nodes" },
+    { action: "xray", label: "X-ray", glyph: "code" },
+    { action: "docs", label: "Documentation", glyph: "book" },
+    { action: "assistant", label: "AI context", glyph: "spark" }
+]
+const results = () -> Control[] -> [
+    { action: "output", label: "Run", glyph: "play" },
+    { action: "debug", label: "Debug", glyph: "bug" },
+    { action: "test", label: "Tests", glyph: "test" },
+    { action: "problems", label: "Problems", glyph: "warning" },
+    { action: "terminal", label: "Terminal", glyph: "terminal" },
+    { action: "repl", label: "REPL", glyph: "cradle" },
+    { action: "jvm", label: "JVM", glyph: "box" },
+    { action: "usages", label: "Usages", glyph: "link" }
+]
+// One set of color roles drives the editor, previews, debugger and native shell.
+const themes = () -> Theme[] -> [
+    Theme {
+        id: "carbon", name: "Carbon", light: false,
+        colors: Palette {
+            bg: "#101216", panel: "#15171c", top: "#181b21", raised: "#20242d", hover: "#252931", line: "#2b3039",
+            ink: "#e3e8f0", muted: "#9aa5b6", soft: "#8993a7", accent: "#61e5be", accentBg: "#1d3834",
+            red: "#ff808c", gold: "#eab96f", violet: "#b6a0ff", blue: "#79b9ff",
+            keyword: "#c59bff", type: "#68d5ca", functionName: "#89bfff", method: "#fb93b6", param: "#f4cdaa",
+            string: "#b9dc87", numberLiteral: "#ffb680", comment: "#8f9bb0", operator: "#b5a7ff", punctuation: "#a8b5c5"
+        }
+    },
+    Theme {
+        id: "orbit", name: "Orbit", light: false,
+        colors: Palette {
+            bg: "#121222", panel: "#18192d", top: "#1c1e36", raised: "#272943", hover: "#2e304f", line: "#3a3c5c",
+            ink: "#edf0ff", muted: "#b1b5d3", soft: "#959aba", accent: "#bda9ff", accentBg: "#382f58",
+            red: "#ff879b", gold: "#fbd388", violet: "#d6aefb", blue: "#87c9fc",
+            keyword: "#f2a5d0", type: "#7ddcf4", functionName: "#c5afff", method: "#fba6a4", param: "#bed0ff",
+            string: "#b8edc9", numberLiteral: "#fbd384", comment: "#989bcc", operator: "#b7b4ff", punctuation: "#c7cce6"
+        }
+    },
+    Theme {
+        id: "ember", name: "Ember", light: false,
+        colors: Palette {
+            bg: "#191414", panel: "#211b1b", top: "#251e1e", raised: "#302627", hover: "#3b2c2b", line: "#473231",
+            ink: "#f6e6df", muted: "#c9ada2", soft: "#ac9187", accent: "#ff956d", accentBg: "#4f3027",
+            red: "#ff8395", gold: "#ffc784", violet: "#f3aaea", blue: "#9dcada",
+            keyword: "#ff9477", type: "#98dfcc", functionName: "#fdd18a", method: "#fda1c2", param: "#ebd0bc",
+            string: "#d1e7a1", numberLiteral: "#f7bede", comment: "#b69d98", operator: "#fdb490", punctuation: "#cfaeaa"
+        }
+    },
+    Theme {
+        id: "fjord", name: "Fjord", light: false,
+        colors: Palette {
+            bg: "#081921", panel: "#0b212b", top: "#102931", raised: "#143542", hover: "#194554", line: "#245262",
+            ink: "#dbf4fb", muted: "#9fc6ce", soft: "#83adb8", accent: "#65d7ff", accentBg: "#143b50",
+            red: "#ff8a9b", gold: "#ffd58f", violet: "#b5b0ff", blue: "#79c0ff",
+            keyword: "#73e2d8", type: "#9ebcff", functionName: "#72d8ff", method: "#fab5ce", param: "#c2d8ed",
+            string: "#c3eba3", numberLiteral: "#fcc084", comment: "#89aab6", operator: "#b4c8ff", punctuation: "#98c1cf"
+        }
+    },
+    Theme {
+        id: "light", name: "Light", light: true,
+        colors: Palette {
+            bg: "#ffffff", panel: "#f7f8fa", top: "#f2f4f7", raised: "#ffffff", hover: "#e8edf4", line: "#d3dbe4",
+            ink: "#1c2232", muted: "#536278", soft: "#596882", accent: "#036f57", accentBg: "#ddf3eb",
+            red: "#ad163b", gold: "#89570f", violet: "#6642b8", blue: "#19599c",
+            keyword: "#823fc8", type: "#08685f", functionName: "#115cbc", method: "#b02861", param: "#934218",
+            string: "#446917", numberLiteral: "#a34504", comment: "#626f82", operator: "#6642b8", punctuation: "#59677d"
+        }
+    },
+    Theme {
+        id: "dune", name: "Dune", light: true,
+        colors: Palette {
+            bg: "#fcf6e9", panel: "#f5eddd", top: "#f1e7d6", raised: "#fffaf0", hover: "#eee2ce", line: "#d7c9b4",
+            ink: "#392e2b", muted: "#695a50", soft: "#75634f", accent: "#90410a", accentBg: "#f6e3c5",
+            red: "#ac2f39", gold: "#765100", violet: "#814389", blue: "#175e83",
+            keyword: "#933b18", type: "#166358", functionName: "#155c80", method: "#903456", param: "#703e26",
+            string: "#506118", numberLiteral: "#853d71", comment: "#736346", operator: "#905122", punctuation: "#62584d"
+        }
+    },
+    Theme {
+        id: "bloom", name: "Bloom", light: true,
+        colors: Palette {
+            bg: "#fbf8ff", panel: "#f4effa", top: "#efe8fa", raised: "#fffcff", hover: "#eee4fa", line: "#dacedf",
+            ink: "#322640", muted: "#645475", soft: "#70627d", accent: "#7334ae", accentBg: "#ecdffb",
+            red: "#b82349", gold: "#805601", violet: "#6834ae", blue: "#2d55a7",
+            keyword: "#a82566", type: "#066863", functionName: "#6235ac", method: "#b02a56", param: "#533686",
+            string: "#37631a", numberLiteral: "#954119", comment: "#73637d", operator: "#684592", punctuation: "#654d71"
+        }
+    },
+    Theme {
+        id: "contrast", name: "Contrast", light: false,
+        colors: Palette {
+            bg: "#000000", panel: "#070707", top: "#0c0c0c", raised: "#171717", hover: "#242424", line: "#959595",
+            ink: "#ffffff", muted: "#e6e6e6", soft: "#d3d3d3", accent: "#74ffe4", accentBg: "#004936",
+            red: "#ff9eac", gold: "#ffe46f", violet: "#d4bbff", blue: "#94d9ff",
+            keyword: "#f1bcff", type: "#87ffed", functionName: "#89deff", method: "#ffacd6", param: "#ffe3c7",
+            string: "#b6ff95", numberLiteral: "#ffd267", comment: "#c9c9c9", operator: "#f0dcff", punctuation: "#f0f0f0"
+        }
+    }
+]
+const resolveTheme = (choice: text, prefersDark: bool, day: text, night: text) -> text ->
+    if choice != "system" { choice } else { if prefersDark { night } else { day } }
+const available = (side: text, item: text) -> bool -> {
+    let choices = if side == "left" { activity() } else {
+        if side == "right" { inspectors() } else { results() }
+    }
+    return item == "" || choices.some(option -> option.action == item)
+}
+const initial = (width: number, height: number) -> Layout -> Layout {
+    side: if width >= 760 { "explorer" } else { "" },
+    right: if width >= 1270 { "trace" } else { "" },
+    bottom: if height >= 650 { "output" } else { "" },
+    split: false
+}
+const toggle = (old: text, key: text, force: bool) -> text ->
+    if old == key && !force { "" } else { key }
+const show = (current: Layout, area: text, key: text, force: bool, width: number) -> Layout -> {
+    let left = if area == "left" { toggle(current.side, key, force) } else { current.side }
+    let right = if area == "right" { toggle(current.right, key, force) } else { current.right }
+    let bottom = if area == "bottom" { toggle(current.bottom, key, force) } else { current.bottom }
+    let draw = width < 1100 && area == "right" && right != ""
+    let conceal = width < 1100 && area == "left" && left != ""
+    return Layout {
+        side: if draw { "" } else { left }, right: if conceal { "" } else { right },
+        bottom, split: if area == "split" { !current.split } else { current.split }
+    }
+}
+const heading = (area: text, key: text) -> text ->
+    activity().concat(inspectors()).concat(results())
+        .filter(item -> item.action == key).map(item -> item.label).first(area)
+
+export { activity, inspectors, results, themes, resolveTheme, initial, show, heading, available }
+test "switch inspector without hiding files" {
+    let next = show(initial(1500, 900), "right", "map", false, 1500)
+    next.side == "explorer" && next.right == "map"
+}
+test "narrow windows keep the editor visible" {
+    let next = show(initial(850, 640), "right", "trace", false, 850)
+    next.side == "" && next.right == "trace" && next.bottom == ""
+}
+test "select twice to dismiss" { show(initial(1440, 900), "right", "trace", false, 1440).right == "" }
+test "keyboard command reveals an open tool" { show(initial(1440, 900), "left", "explorer", true, 1440).side == "explorer" }
+test "only existing tools resolve" { available("bottom", "output") && !available("right", "terminal") }
+test "tool labels come from the visible control" { heading("right", "trace") == "Trace Impulse" }
+test "manual theme wins over system" { resolveTheme("carbon", false, "dune", "orbit") == "carbon" }
+test "follow appearance" {
+    resolveTheme("system", false, "bloom", "fjord") == "bloom" &&
+    resolveTheme("system", true, "light", "orbit") == "orbit"
+}
+test "complete palettes" { themes().filter(item -> item.light).length == 3 }

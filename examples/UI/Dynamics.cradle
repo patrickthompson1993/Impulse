@@ -1,0 +1,23 @@
+// Fixed-step dynamics for the kinetic preview. Coordinates are radians,
+// seconds and ball radii. The host fits this coordinate system to a canvas.
+const acceleration = (angle: number, velocity: number) -> number ->
+    -15.4 * sin(angle) - 0.023 * velocity
+
+const impulse = (closing: number, bounce: number, normalMass: number) -> number -> {
+    if closing > 0 && normalMass > 0 { (1 + bounce) * closing / normalMass } else { 0 }
+}
+
+const spring = (position: number, target: number, velocity: number,
+                tension: number, drag: number) -> number ->
+    (target - position) * tension - velocity * drag
+
+const glow = (speed: number) -> number -> min(1, abs(speed) / 3)
+
+export { acceleration, impulse, spring, glow }
+realtime { impulse, spring, glow }
+
+test "the hanging relay rests" { acceleration(0, 0) == 0 }
+test "momentum transfers between equal masses" { impulse(2, 1, 2) == 2 }
+test "separating contacts do not collide" { impulse(-0.02, 0.98, 2) == 0 }
+test "a spring settles" { spring(1, 1, 0, 200, 12) == 0 }
+test "the glow is bounded" { glow(-9) == 1 && glow(0) == 0 }

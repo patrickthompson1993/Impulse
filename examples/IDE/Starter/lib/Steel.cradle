@@ -1,0 +1,10 @@
+// Speed retained after a single collision.
+const rebound = 0.96
+
+const transfer = (speed: number) -> number -> abs(speed) * rebound
+
+export { transfer }
+
+test "a collision loses some speed" {
+    transfer(2) < 2 && transfer(2) > 1
+}

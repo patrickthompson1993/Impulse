@@ -1,0 +1,157 @@
+/* Preferences and the offline reference use the editor's live palette. */
+#dialog.ipDialog{width:min(790px,95vw);height:min(610px,88dvh)}
+#dialog.ipGuideDialog{width:min(945px,95vw);height:min(730px,88dvh)}
+.ipPrefs,.ipGuide{display:grid;grid-template-columns:166px minmax(0,1fr);grid-template-rows:minmax(0,1fr);flex:1;min-height:0}
+.ipGuide{grid-template-columns:224px minmax(0,1fr)}
+.ipTabs,.ipGuideSide{min-width:0;display:flex;flex-direction:column;background:var(--top);border-right:1px solid var(--line)}
+.ipTabs,.ipTopics{overflow:auto;padding:14px 9px;gap:3px}
+.ipTab,.ipTopic{justify-content:flex-start;flex:none;gap:9px;padding:8px 10px;text-align:left;white-space:normal;line-height:1.35}
+.ipTab[aria-pressed=true],.ipTopic[aria-current=page]{background:var(--active);color:var(--accent);font-weight:560}
+.ipPrefsBody,.ipArticle{min-width:0;overflow:auto;overscroll-behavior:contain;padding:22px 26px}
+.ipPrefsBody h2,.ipArticle h1,.ipArticle h2{font:600 20px/1.25 var(--title);letter-spacing:-.035em}
+.ipSaved,.ipKeyboardNote,.ipMeta,.ipCount{font-size:12px;color:var(--muted)}
+.ipCount{font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ipIntro{margin:4px 0 16px;color:var(--muted)}
+.ipSetting{display:flex;align-items:center;justify-content:space-between;gap:16px;border-top:1px solid var(--line);padding:11px 0}
+.ipSetting select{font-size:12px}
+.ipLabel,.ipKeyName{display:flex;flex-direction:column;line-height:1.45;gap:2px}
+.ipLabel>span{font-weight:510}
+.ipRange{display:flex;align-items:center;gap:6px;width:52%;max-width:260px}
+.ipRange input[type=range]{flex:1;width:100%;cursor:pointer;padding:0;border:0;box-shadow:none}
+.ipRange output{flex:none;text-align:right;width:50px;font:12px var(--mono);color:var(--accent)}
+input.ipToggle{position:relative;appearance:none;width:33px;height:19px;padding:0;border-radius:11px;background:var(--line);border:0}
+.ipToggle:before{content:"";position:absolute;width:13px;height:13px;border-radius:50%;background:var(--muted);left:3px;top:3px;transition:transform .12s ease}
+input.ipToggle:checked{background:var(--accent)}
+.ipToggle:checked:before{background:var(--bg);transform:translateX(14px)}
+.ipSetting input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+
+.ipPreview,.ipExample{border-radius:9px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+.ipPreview{margin-bottom:16px}
+.ipPreview pre,.ipExample pre{padding:14px 16px;white-space:pre;overflow:auto;text-align:left;font:12.5px/1.72 var(--mono);tab-size:4}
+.ipLigatures :is(.ink,.sourceLine,.ruler,.ipPreview pre){font-variant-ligatures:normal;text-rendering:optimizeLegibility}
+
+/* Keymap editor */
+.ipShortcuts{display:flex;flex-direction:column;padding-bottom:0}
+.ipKeyHead{display:flex;gap:10px;align-items:center;padding:12px 0}
+.ipKeyHead input{flex:1}
+.ipKeyHead select{max-width:42%}
+.ipKeyList{min-height:80px;overflow:auto;flex:1;border-top:1px solid var(--line)}
+.ipKeyRow{display:grid;grid-template-columns:20px minmax(0,1fr) auto 26px 26px;gap:6px;align-items:center;padding:8px 3px;border-bottom:1px solid var(--line)}
+.ipKeyRow>.ico{color:var(--muted)}
+.ipKeyRow:focus-within{background:color-mix(in srgb,var(--active) 40%,transparent)}
+.ipKeyName{overflow-wrap:anywhere}
+.ipBinding{padding:3px}
+.ipKeys{display:inline-block;flex:none;padding:3px 7px;border-radius:5px;font-size:12px;line-height:1.25;letter-spacing:.03em;background:var(--raised);color:var(--ink);border:1px solid var(--line);border-bottom-width:2px;white-space:nowrap}
+.ipBinding:is(:hover,:focus-visible) kbd{color:var(--accent);border-color:var(--focus)}
+.ipRecorder{display:flex;flex-direction:column;gap:9px;border:1px solid var(--focus);padding:12px 15px;background:var(--active);margin:0 0 12px;border-radius:8px}
+.ipRecorder[hidden]{display:none}
+.ipChord{flex:1;min-height:39px;color:var(--ink);background:var(--bg);border:1px dashed var(--focus)}
+.ipChord:focus{border:1px solid var(--accent);outline:none}
+.ipCaptureStatus{font-size:12px;color:var(--muted)}
+.ipConflict{color:var(--gold)}
+
+/* Language guide */
+.ipGuideSearch{position:relative;padding:14px 11px 4px}
+.ipGuideSearch .ico{position:absolute;left:20px;top:22px;color:var(--muted);pointer-events:none}
+.ipGuideSearch input{padding-left:30px;font-size:12.5px;width:100%}
+.ipTopics{display:flex;flex-direction:column;padding-top:8px;overflow-anchor:none}
+.ipTopic{font-size:12.5px;padding:7px 10px}
+.ipGroup,.ipArticle h3,.ipEyebrow{font:600 10.5px/1.5 var(--sans);color:var(--muted);letter-spacing:.12em;text-transform:uppercase}
+.ipGroup{border-top:1px solid var(--line);margin:9px 8px 0;padding:14px 0 6px}
+.ipNone{color:var(--muted);padding:10px;font-size:12px}
+.ipArticle{padding:26px 30px 32px;font:13.5px/1.66 var(--sans);overflow-wrap:anywhere}
+.ipArticle:focus{outline:0}
+.ipArticle h1{font-size:26px;margin-bottom:15px}
+.ipArticle h2{font-size:18px;margin:24px 0 12px}
+.ipArticle h3{margin:26px 0 6px}
+.ipArticle>p,.ipArticle>ol,.ipArticle>ul{margin:0 0 13px}
+.ipArticle :is(ul,ol){padding-left:22px}
+.ipArticle li+li{margin-top:4px}
+.ipArticle :is(p,li,td) code{font-size:.91em;color:var(--accent);background:var(--active);border-radius:4px;padding:1px 4px}
+.ipLink{display:inline;color:var(--accent);text-decoration:underline;white-space:normal}
+.ipTable{margin-bottom:18px;overflow:auto}
+.ipTable table{border-collapse:collapse;font-size:12.5px;width:100%}
+.ipTable :is(td,th){border:1px solid var(--line);text-align:left;padding:7px 10px;vertical-align:top;overflow-wrap:normal}
+.ipTable th{background:var(--top)}
+.ipExample{margin:15px 0}
+.ipCodeTools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 10px;background:var(--top);border-bottom:1px solid var(--line);font-size:12px}
+.ipCodeTools .ico{width:14px;height:14px}
+.ipCodeTools select{max-width:55%;padding:3px 6px}
+.ipFilename{font:11.5px var(--mono);color:var(--muted);margin-left:5px}
+.ipSmall,.ipOpen{font-weight:550;border-radius:5px;padding:4px 8px;gap:5px}
+.ipSmall{color:var(--ink)}
+.ipOpen{background:var(--accent-bg);color:var(--accent)}
+.ipOpen:hover{color:var(--bg);background:var(--accent)}
+.ipVerified{font-size:11.5px;color:var(--muted)}
+.ipVerified[data-kind=ok]{color:var(--accent)}
+.ipVerified[data-kind=bad]{color:var(--red)}
+.ipPlain{color:var(--muted)}
+.ipExampleHead{display:flex;align-items:center;gap:14px}
+.ipExampleHead select{flex:none;font-weight:520;padding:7px 12px}
+.ipExampleHead .ipIntro{margin:0;font-size:13px}
+.ipSampleSource{max-height:min(390px,42vh);overflow:auto}
+.ipSampleSource pre{width:max-content;min-width:100%;overflow:visible}
+.ipHero{display:flex;align-items:center;gap:10px;justify-content:space-between;background:linear-gradient(124deg,var(--active),var(--bg) 74%);border:1px solid var(--line);border-radius:11px;padding:20px}
+.ipHeroCopy{flex:1}
+.ipHeroArt{width:42%;aspect-ratio:2;min-width:0}
+.ipHeroArt canvas{box-shadow:0 8px 28px #0002}
+.ipEyebrow{display:flex;align-items:center;gap:10px;color:var(--accent);font-size:11px;letter-spacing:.17em}
+.ipEyebrow .mark{margin-left:3px;transform:scale(.87)}
+.ipHero h1{font-size:29px;margin:11px 0 5px}
+.ipHero p,.ipStep p{font-size:13px;line-height:1.55;color:var(--muted)}
+.ipHeroLinks,.ipHomeLinks{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
+.ipHeroLinks button{font-size:12px;gap:5px;padding:6px 9px}
+.ipHeroLinks .primary .ico{color:inherit}
+.ipStep{padding:11px 0;display:flex;align-items:flex-start;gap:12px;border-bottom:1px solid var(--line)}
+.ipStepNo{display:grid;place-items:center;width:22px;height:22px;flex:none;font:12px var(--mono);background:var(--active);color:var(--accent);border-radius:50%}
+.ipStepCopy{flex:1}
+.ipStep strong{font-weight:570}
+.ipStep p{margin-top:2px}
+.ipTip{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+@media(max-width:896px){
+  .ipGuide{grid-template-columns:190px minmax(0,1fr)}
+  .ipHeroArt{display:none}
+  .ipArticle{padding:21px}
+}
+@media(max-width:700px){
+  .ipPrefs,.ipGuide{display:flex;flex-direction:column}
+  .ipTabs,.ipGuideSide{border:0;border-bottom:1px solid var(--line);flex:none}
+  .ipTabs,.ipTopics{flex-direction:row;padding:7px;overflow:auto}
+  .ipTab,.ipTopic{white-space:nowrap;font-size:12px;padding:7px 9px}
+  .ipArticle,.ipPrefsBody{padding:15px;flex:1}
+  .ipGuideSearch{padding:8px 9px 0}
+  .ipGuideSearch .ico{top:16px;left:17px}
+  .ipSaved,.ipGroup,.ipTab .ico,.ipKeyboardNote,.ipKeyRow>.ico{display:none}
+  .ipSwatch{flex-direction:column;font-size:11.5px;gap:6px}
+  .ipSetting{gap:8px;font-size:12.5px}
+  .ipSetting .ipRange{flex:none;width:49%}
+  .ipKeyHead{gap:6px}
+  .ipKeyHead :is(input,select){font-size:12px}
+  .ipKeyRow{grid-template-columns:minmax(0,1fr) auto 25px 25px;gap:2px;font-size:12px}
+  .ipChord{font-size:12px;padding:5px}
+  .ipRecorder{padding:10px}
+  .ipRecorder .row{flex-wrap:wrap;gap:6px}
+  .ipRecorder .ipChord{width:100%;flex-basis:100%}
+  .ipArticle h1{font-size:23px}
+  .ipArticle .ipHero{padding:15px}
+  .ipExampleHead{align-items:flex-start;flex-direction:column;gap:7px}
+  .ipExampleHead select{width:100%}
+  .ipFilename,.ipCodeTools select{width:100%;max-width:100%;margin:0}
+  .ipExample>pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;padding:12px}
+  .ipCodeTools{gap:4px}
+  .ipHeroLinks{gap:5px}
+  .ipHeroLinks button,.ipDialog .modalFoot button{font-size:12px;padding:5px 7px}
+  .ipDialog .modalFoot{padding:9px;gap:3px}
+  .ipGuideDialog .modalFoot .ico{display:none}
+  .ipStep{display:grid;gap:7px 10px;grid-template-columns:22px 1fr}
+  .ipStep .ipKeys{grid-column:2;justify-self:start}
+  .ipSampleSource{max-height:36vh}
+}
+@media(max-height:550px){
+  .ipShortcuts{display:block}
+  .ipKeyList{overflow:visible}
+}
+
+.ipNotices{min-height:0;display:flex;flex-direction:column;gap:12px}
+.ipNoticePicker{max-width:100%;width:fit-content}
+.ipNoticeText{flex:1;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:12px;font-size:12px;line-height:1.55;user-select:text;-webkit-user-select:text}

@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict'
+import {dirname,join,resolve} from 'node:path'
+import {pathToFileURL} from 'node:url'
+import {chromium} from 'playwright'
+import {binary} from './helpers.mjs'
+
+const url=pathToFileURL(resolve(process.env.CRADLE_IDE||join(dirname(binary),'IDE.html'))).href
+const browser=await chromium.launch({channel:process.env.CRADLE_CHROME||'chrome',headless:true})
+try{
+  const errors=[]
+  for(const lang of ['java','kotlin','gradle']){
+    const p=await browser.newPage({offline:true,viewport:{width:1470,height:920}})
+    p.on('pageerror',e=>errors.push(e.message))
+    p.setDefaultTimeout(7000)
+    const loc=s=>p.locator(s).first()
+    const call=id=>p.evaluate(x=>window.cradleWorkbench.dispatch(x),id)
+    const start=id=>p.evaluate(x=>{window.cradleWorkbench.dispatch(x)},id)
+    const ink=loc('.ink')
+    const point=(needle,offset=3)=>ink.evaluate((d,[n,o])=>{
+      const i=d.value.indexOf(n)
+      if(i<0)throw Error('Missing '+n+' in '+d.value.slice(0,80))
+      d.focus();d.setSelectionRange(i+o,i+o)
+    },[needle,offset])
+    const dialog=loc('#dialog[open]')
+    const text=()=>dialog.innerText()
+    const dismiss=()=>p.keyboard.press('Escape')
+    await p.goto(url+'#'+lang)
+    await p.waitForFunction(()=>window.cradleWorkbench?.ready)
+    for(const place of ['.treeEntry.selected','.tab.active .tabLabel','.crumbPart']){
+      const icon=loc(place+' .fileMark')
+      assert.equal(await icon.getAttribute('data-file-icon'),lang,place+' should match '+lang)
+      assert.equal(await icon.getAttribute('aria-hidden'),'true')
+      assert.ok((await icon.boundingBox()).width>=14)
+    }
+    await call('jvm')
+    assert.match(await loc('#dock').innerText(),/Browser · local source index/)
+    assert.ok(await p.locator('.sourceLine .tok-kw').count()>0)
+    await call('jvmSetup')
+    assert.match(await text(),/JVM toolchains/)
+    await dismiss()
+    await call('run')
+    assert.match(await text(),lang==='java'?/java -ea .*relay\.Main\b/:lang==='kotlin'?/kotlin -J-ea .*relay\.MainKt/:/gradle run/)
+    await dismiss()
+    await call('test')
+    assert.match(await text(),lang==='java'?/relay\.MomentumTest/:lang==='kotlin'?/relay\.RelayTestKt/:/gradle test/)
+    await dismiss()
+    if(lang==='gradle'){
+      await call('jvmTasks')
+      assert.match(await text(),/gradle tasks/)
+      await dismiss()
+      await call('configure')
+      await dialog.getByLabel('Offline',{exact:true}).check()
+      await dialog.getByLabel('Test filter',{exact:true}).fill('relay.*')
+      await dialog.getByRole('button',{name:'Apply'}).click()
+      await call('test')
+      assert.match(await text(),/gradle --offline test --tests 'relay\.\*'/)
+    }else{
+      await point('transfer')
+      await call('complete')
+      assert.match(await loc('#suggest').innerText(),/transfer/)
+      await dismiss()
+      await call('definition')
+      assert.match(await ink.inputValue(),lang==='java'?/class Momentum/:/class Relay/)
+      await point('transfer')
+      await call('references')
+      assert.match(await loc('#dock').innerText(),/Main\.(java|kt)/)
+      await point('transfer')
+      await start('rename')
+      await dialog.locator('input').fill('propagate')
+      await dialog.getByRole('button',{name:'Review',exact:true}).click()
+      await dialog.getByRole('button',{name:'Apply changes',exact:true}).click()
+      assert.match(await ink.inputValue(),/propagate\(/)
+      await ink.focus()
+      await ink.press('ControlOrMeta+End')
+      await p.keyboard.insertText('\n}')
+      await p.waitForFunction(()=>document.querySelectorAll('.inlineError,.squiggle').length>0)
+    }
+    await p.close({runBeforeUnload:false})
+  }
+  assert.deepEqual(errors,[])
+  console.log('JVM • offline highlighting, completion, indexing, navigation, rename, syntax diagnostics and Java/Kotlin/Gradle launch plans passed.')
+}finally{await browser.close()}

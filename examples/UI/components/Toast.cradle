@@ -1,0 +1,13 @@
+use library ui
+
+const view = (state: bool) -> ui.Toast -> ui.Toast {
+    title: "Changes saved",
+    message: "Your project is up to date.",
+    color: "mint", open: state
+}
+
+const initial = () -> bool -> true
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "dismiss" { !view(update(true, false)).open }

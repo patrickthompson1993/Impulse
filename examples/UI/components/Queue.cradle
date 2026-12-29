@@ -1,0 +1,14 @@
+use library ui
+
+record Move { from: number, to: number }
+const view = (state: text[]) -> ui.Queue -> ui.Queue {
+    titles: state, color: "mint"
+}
+const initial = () -> text[] -> ["Thin Air", "Quiet Hours", "Night Glass"]
+const update = (state: text[], next: Move) -> text[] -> {
+    let rest = state.filter((title, i) -> i != next.from)
+    return rest.take(next.to).concat([state[next.from]]).concat(rest.drop(next.to))
+}
+export { initial, view, update }
+
+test "move up" { update(initial(), Move { from: 1, to: 0 })[0] == "Quiet Hours" }

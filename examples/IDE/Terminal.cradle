@@ -1,0 +1,37 @@
+// Shared by the terminal toolbar, keyboard handler and PTY layout.
+record Size { cols: number, rows: number }
+
+const viewport = (columns: number, lines: number) -> Size ->
+    Size { cols: max(10, min(500, columns)), rows: max(2, min(250, lines)) }
+
+const permit = (native: bool, open: number) -> text -> {
+    return if !native { "Open a folder in Impulse for Mac to use a shell. The Cradle console works here." }
+    else if open >= 6 { "Close a shell before opening another. Up to six can run in one project." }
+    else { "" }
+}
+
+// A paste that could submit commands must always be previewed first.
+const paste = (source: text) -> text ->
+    if source.includes("\n") || source.includes("\r") { "review" } else { "insert" }
+
+const sequence = (key: text, application: bool) -> text -> {
+    let prefix = if application { "O" } else { "[" }
+    return match key {
+        "ArrowUp" -> prefix + "A", "ArrowDown" -> prefix + "B",
+        "ArrowRight" -> prefix + "C", "ArrowLeft" -> prefix + "D",
+        "Home" -> prefix + "H", "End" -> prefix + "F",
+        "Insert" -> "[2~", "Delete" -> "[3~",
+        "PageUp" -> "[5~", "PageDown" -> "[6~",
+        "ShiftTab" -> "[Z", "F1" -> "OP", "F2" -> "OQ",
+        "F3" -> "OR", "F4" -> "OS", "F5" -> "[15~",
+        "F6" -> "[17~", "F7" -> "[18~", "F8" -> "[19~",
+        "F9" -> "[20~", "F10" -> "[21~", "F11" -> "[23~",
+        "F12" -> "[24~", _ -> "",
+    }
+}
+
+export { viewport, permit, paste, sequence }
+test "dimensions fit the local terminal" { viewport(5, 300).cols == 10 && viewport(200, 300).rows == 250 }
+test "only a local project can start a shell" { permit(false, 0) != "" && permit(true, 5) == "" && permit(true, 6) != "" }
+test "paste reviews command separators" { paste("a\n") == "review" && paste("a\rb") == "review" && paste("étude") == "insert" }
+test "full screen terminal cursor mode" { sequence("ArrowUp", true) == "OA" && sequence("ArrowUp", false) == "[A" }

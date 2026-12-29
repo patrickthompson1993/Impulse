@@ -1,0 +1,88 @@
+// The same policies apply to selections from the history graph, a branch
+// or a saved recovery point. The native host checks the real objects again.
+record Choice { action: text, title: text }
+record Ref { name: text, title: text, upstream: text }
+const actions = (operation: text, unresolved: number) -> Choice[] -> {
+    return if operation == "bisect" {
+        [Choice { action: "good", title: "Mark good" },
+            Choice { action: "bad", title: "Mark bad" },
+            Choice { action: "skip", title: "Skip" },
+            Choice { action: "endBisect", title: "End bisect" }]
+    } else { [Choice { action: "continue", title: "Continue" },
+        Choice { action: "skip", title: "Skip" },
+        Choice { action: "abort", title: "Abort" }]
+        .filter(item -> operation != "" && (item.action != "continue" || unresolved == 0) &&
+                        (item.action != "skip" || operation != "merge")) }
+}
+
+const referenceMatches = (items: Ref[], filter: text) -> Ref[] ->
+    items.filter(item -> (item.name + " " + item.title + " " + item.upstream).lower().includes(filter.lower()))
+
+const category = (ref: text) -> text ->
+    if ref.startsWith("refs/heads/") { "Local branches" }
+    else if ref.startsWith("refs/remotes/") { "Remote branches" }
+    else if ref.startsWith("refs/tags/") { "Tags" }
+    else { "Recovery points" }
+
+const reviewBlock = (writes: bool, dirty: number, busy: bool, phrase: text, value: text) -> text ->
+    if busy { "Finish the pending file operation first." }
+    else if writes && dirty > 0 { "Save or close your unsaved editors before changing the working tree." }
+    else if phrase != "" && value != phrase { "Type the exact confirmation to proceed." }
+    else { "" }
+
+// Newline normalization is a host responsibility. Preserve the original
+// order and the final newline when taking either side.
+const resolve = (choice: text, left: text, right: text, base: text) -> text ->
+    match choice {
+        "ours" -> left,
+        "theirs" -> right,
+        "both" -> left + right,
+        "reverse" -> right + left,
+        _ -> base
+    }
+
+const stageBlock = (pending: number, markers: bool, unsaved: bool) -> text ->
+    if unsaved { "Save or close the editor for this file first." }
+    else if pending > 0 { "Choose or edit a result for every change." }
+    else if markers { "Remove the conflict markers in the result." }
+    else { "" }
+
+test "finish merge only after resolving" { actions("merge", 1).length == 1 && actions("merge", 0)[0].action == "continue" }
+test "skip rebase" { actions("rebase", 2)[0].action == "skip" && actions("bisect", 0).length == 4 }
+test "tags are distinct from remote branches" { category("refs/tags/v1") == "Tags" && category("refs/remotes/origin/topic") == "Remote branches" }
+test "confirm the correct name" { reviewBlock(false, 1, false, "main", "ma") != "" && reviewBlock(false, 1, false, "main", "main") == "" }
+test "never overwrite a dirty editor" { reviewBlock(true, 1, false, "", "") != "" && stageBlock(0, false, true) != "" }
+test "choose order" { resolve("both", "a", "b", "c") == "ab" && resolve("reverse", "a", "b", "c") == "ba" }
+test "filter matches tracking branch" { referenceMatches([Ref { name: "a", title: "", upstream: "Origin/Motion" }], "motion").length == 1 }
+
+// Review policy is shared by the menu, remote panel and pull request editor.
+// The host repeats the safety checks against the repository at execution.
+const remoteLabel = (trusted: bool, automatic: bool) -> text ->
+    if !trusted { "Disconnected" } else if automatic { "Auto-fetch · 5 min" } else { "Manual fetch" }
+
+const pushBlock = (same: bool, rewrite: bool, force: bool, destination: text, typed: text) -> text ->
+    if same { "The destination already has this commit." }
+    else if rewrite && !force { "The destination has its own changes. Pull first or review a force-with-lease push." }
+    else if rewrite && destination != typed { "Type the exact destination branch to confirm replacing its history." }
+    else { "" }
+
+const reviewTitle = (event: text) -> text ->
+    match event {
+        "APPROVE" -> "Approve",
+        "REQUEST_CHANGES" -> "Request changes",
+        _ -> "Comment"
+    }
+
+const pullBlock = (head: text, base: text, title: text) -> text ->
+    if head == "" || base == "" { "Choose two published branches." }
+    else if head == base { "Choose different branches." }
+    else if title == "" { "Give your pull request a title." }
+    else { "" }
+
+test "untrusted projects stay disconnected" { remoteLabel(false, true) == "Disconnected" }
+test "rewriting requires the exact target" {
+    pushBlock(false, true, true, "feature", "main") != "" && pushBlock(false, true, true, "feature", "feature") == ""
+}
+test "fast-forward does not require force" { pushBlock(false, false, false, "feature", "") == "" }
+test "pull requests need two different branches" { pullBlock("a", "a", "Fix") != "" && pullBlock("a", "b", "Fix") == "" }
+test "explicit review action" { reviewTitle("APPROVE") == "Approve" && reviewTitle("REQUEST_CHANGES") == "Request changes" }

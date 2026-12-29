@@ -1,0 +1,16 @@
+// Independent computations share only the original inputs.
+@mass 0.84 -> transmission
+@spring const response = (speed: number) -> number -> abs(speed) × transmission
+@lamp const glow = (speed: number) -> number -> min(1, abs(speed) × 0.5)
+
+@mix const combined = (speed: number) -> number -> {
+    async motion = response(speed)
+    async light = glow(speed)
+    join motion + light
+}
+
+expose { combined }
+
+test "dark at rest" { combined(0) == 0 }
+test "independent of direction" { combined(-1) == combined(1) }
+test "sum the two branches" { combined(1) == response(1) + glow(1) }

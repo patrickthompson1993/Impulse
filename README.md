@@ -1,2 +1,85 @@
-# Impulse
-Impulse for Cradle. A local IDE for macOS, Windows and the browser with live values, UI previews, JVM tools and connected project history.
+# Impulse for Cradle
+
+A local IDE for macOS, Windows and the browser. Follow a value from a line of code into a running UI, save an interaction as a test, then trace the effect of an edit across connected projects.
+
+[First run](docs/IDE.md) · [Cradle syntax](docs/SYNTAX.md) · [Connected projects](docs/RELAY.md) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
+
+![Impulse showing Cradle source and an interactive UI preview](docs/preview.png)
+
+## Try a change
+
+Open the **Pendulum** sample and run `motion.main`. Its result is `3.84`. Jump from `steel.transfer` to the material library with **⌘B** on Mac or **Ctrl+B** elsewhere. Edit the rebound coefficient, run the tests and select a result to see the values from that execution beside the code.
+
+To try a file of your own, create a Cradle project and enter this program.
+
+```typescript
+const double = (x: number) -> number -> x * 2
+const main = () -> number -> double(21)
+
+test "a pair" { double(2) == 4 }
+```
+
+Press **Shift twice** to search files, symbols and commands. Open **View → Keyboard shortcuts** to customize the bindings.
+
+![Cradle source with typed arrows in the Impulse editor](docs/arrows.png)
+
+## What runs where
+
+| Workflow | All editions | Mac with a local project |
+| --- | --- | --- |
+| Editing | Highlighting, completion, navigation, search, rename and refactoring previews, themes and custom keymaps | Native windows, menus and direct folder access |
+| Cradle | Run, test, REPL, execution replay, live values, UI preview, captured interactions and WebAssembly builds | Bundled command-line compiler |
+| Java, Kotlin, Gradle | Source indexing, highlighting, suggestions, references and sample projects | Local build tools, task execution, test results and JDI debugging for supported direct JVM runs |
+| Impulse Relay | Compare saved project snapshots and trace dependency paths | Multi-folder history, Git import/export, parallel copies, read-only MCP and live events |
+| Development tools | Project import and ZIP export | Interactive terminal, Git graph, staging, branch and remote controls, conflict resolution and GitHub reviews |
+
+The Windows preview adds native file and folder access, external file change detection, recovery and a local Cradle command-line compiler. See the [Windows guide](native/windows/README.md) for platform details.
+
+This is an early release. See [current boundaries and next steps](ROADMAP.md) for the differences between source indexing and compiler-backed analysis, and between replay and live debugging.
+
+## Build from source
+
+Use Node.js 22.14+ with npm and Python 3.10+. Building the browser file uses the checked-in compiler and requires no npm package installation.
+
+```sh
+python3 -B tools/verify.py
+npm run build
+```
+
+Open `dist/IDE.html` in a modern browser with WebAssembly, workers, IndexedDB and gzip decompression. It works offline. On an Apple silicon Mac running macOS 14 or later, install the Xcode command line tools and build the browser file first. Then run the following command.
+
+```sh
+npm run test:mac
+```
+
+This builds `dist/Impulse.app` and `dist/Impulse-macOS-arm64.zip` and verifies the extracted app. Local builds are ad hoc signed and have no Apple notarization. See the [Mac host guide](native/ide/README.md) for tool discovery. GitHub integration uses a separately installed, authenticated `gh`. Relay uses Node.js. Direct Java and Kotlin runs require local toolchains.
+
+## Test and measure
+
+Install Google Chrome for the browser checks. The tests use temporary repositories and a simulated GitHub API. They do not post reviews or push to GitHub.
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run bench
+```
+
+On Mac, run `npm run test:jvm` after the Mac build with a JDK, Kotlin and Gradle available. The [contribution guide](CONTRIBUTING.md) describes how to run a focused check.
+
+### Windows x64 and ARM64
+
+With Rust stable, the Windows SDK and Visual Studio C++ build tools installed, open a Developer PowerShell at the repository root. Use the Python launcher named `python` for these commands.
+
+```powershell
+npm run build:windows
+npm ci --ignore-scripts
+npm run test:windows
+```
+
+Extract the matching `dist/Impulse-Windows-*.zip`. Keep the files together and open `Impulse.exe`. The app needs Microsoft Edge WebView2 Runtime. The portable builds are unsigned. See the [Windows guide](native/windows/README.md) for verification, cross builds and the native launch test.
+
+## Source and licenses
+
+[Cradle modules](examples/IDE/README.md) define commands, editing transformations, trace and preview policies, JVM workflows and other IDE behavior. The custom editor and browser host use JavaScript and CSS. The Mac application uses Swift and a Java debugging helper. The Windows application uses Rust, Win32 and WebView2.
+
+The original IDE source and examples use [Apache-2.0](LICENSE). The **Cradle compiler is proprietary**. Its [binary license](compiler/LICENSE) permits free personal and commercial use and redistribution of unchanged binaries with the required license and notices, including in forks. Compiler source and modification rights are reserved. See [NOTICE](NOTICE), [compiler checksums](compiler/SHA256SUMS), [third-party notices](compiler/THIRD_PARTY_NOTICES.txt) and the [font license](web/fonts/OFL.txt).

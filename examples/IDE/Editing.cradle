@@ -1,0 +1,64 @@
+// Commands operate on immutable line selections. One command creates
+// one undo step, regardless of how many lines or carets it touches.
+record Patch { insert: text, left: number, right: number }
+record Pair { open: text, close: text }
+
+const pairs: Pair[] = [
+    { open: "(", close: ")" }, { open: "[", close: "]" },
+    { open: "{", close: "}" }, { open: "\"", close: "\"" }
+]
+const pair = (key: text) -> text ->
+    pairs.filter(p -> p.open == key).map(p -> p.close).first("")
+const spaces = (n: number) -> text -> "        ".slice(0, n)
+const prefix = (line: text) -> text -> {
+    let clean = line.trim()
+    return if clean == "" { line } else { line.split(clean)[0] }
+}
+const unindent = (line: text, width: number) -> text -> {
+    let indent = prefix(line)
+    let count = if indent.startsWith("\t") { 1 } else { min(width, indent.length) }
+    return line.slice(count, line.length)
+}
+
+const transform = (selection: text, action: text, width: number) -> text -> {
+    let lines = selection.split("\n")
+    let remove = lines.every(line -> line.trim() == "" || line.trim().startsWith("//"))
+    let space = spaces(width)
+    return lines.map(line -> {
+        let indent = prefix(line)
+        let tail = line.slice(indent.length, line.length)
+        let skip = if tail.startsWith("// ") { 3 } else { 2 }
+        return if action == "indent" { space + line } else {
+            if action == "outdent" { unindent(line, width) } else {
+                if action == "comment" && tail != "" {
+                    if remove { indent + tail.slice(skip, tail.length) } else { indent + "// " + tail }
+                } else { line }
+            }
+        }
+    }).join("\n")
+}
+
+// Only the local line context crosses the host boundary for a Return.
+const newline = (before: text, after: text, width: number) -> Patch -> {
+    let base = prefix(before)
+    let trim = before.trim()
+    let opener = if trim == "" { "" } else { trim[trim.length - 1] }
+    let closer = pair(opener)
+    let block = closer != "" && opener != "\""
+    let deeper = block || trim.endsWith("->") || trim.endsWith("→") || trim.endsWith("=>")
+    let first = "\n" + base + if deeper { spaces(width) } else { "" }
+    let second = if block && after.startsWith(closer) { "\n" + base } else { "" }
+    return Patch { insert: first + second, left: first.length, right: first.length }
+}
+const surround = (key: text, selected: text) -> text -> key + selected + pair(key)
+
+export { pair, transform, newline, surround }
+test "pairs" { pair("{") == "}" && pair("a") == "" && surround("(", "x") == "(x)" }
+test "split a function body" { newline("    => {", "}", 2).insert == "\n      \n    " }
+test "preserve indentation" { newline("  let a = 1", "", 4).left == 3 }
+test "comment and uncomment" {
+    let lines = "    let gain = 1\n\n  return gain"
+    let done = transform(lines, "comment", 4)
+    done == "    // let gain = 1\n\n  // return gain" && transform(done, "comment", 4) == lines
+}
+test "remove one mixed indent" { transform("  x\n\ty\nz", "outdent", 4) == "x\ny\nz" }

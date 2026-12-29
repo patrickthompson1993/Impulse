@@ -1,0 +1,11 @@
+use library ui
+
+const view = (state: number) -> ui.Volume -> ui.Volume {
+    label: "Volume", value: state, color: "sky"
+}
+const initial = () -> number -> 76
+const update = (state: number, next: number) -> number ->
+    min(100, max(0, next))
+export { initial, view, update }
+
+test "mute" { update(76, 0) == 0 }

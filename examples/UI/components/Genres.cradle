@@ -1,0 +1,13 @@
+use library ui
+
+const styles = ["Bass", "House", "Indie", "Ambient"]
+const view = (state: text[]) -> ui.Genres -> ui.Genres {
+    options: styles, selected: state, color: "violet"
+}
+const initial = () -> text[] -> ["Bass", "Indie"]
+const update = (state: text[], next: text) -> text[] ->
+    if state.includes(next) { state.filter(s -> s != next) }
+    else { state.concat([next]) }
+export { initial, view, update }
+
+test "toggle off" { update(initial(), "Bass") == ["Indie"] }

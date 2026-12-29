@@ -1,0 +1,140 @@
+/* Version control shares the editor's theme, including reduced motion. */
+.vc,.vc-review{
+  --vc-code:var(--mono,ui-monospace,SFMono-Regular,monospace);
+  --vc-wash:color-mix(in srgb,var(--accent) 10%,transparent);
+  --vc-alert:color-mix(in srgb,var(--red) 11%,transparent);
+}
+.vc{
+  display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;
+  font-size:12px;line-height:1.45;color:var(--ink);overflow:hidden;
+}
+.vc :is(button,summary){font:inherit}
+.vc:focus-visible,.vc :is(button,summary,.vc-list):focus-visible,.vc-review :is(button,select,textarea,.vc-patch):focus-visible{
+  outline:1px solid var(--accent);outline-offset:-1px;
+}
+.vc :is(button,summary):disabled,.vc-review button:disabled{opacity:.48;cursor:default}
+.vc :is(.ico){width:15px;height:15px;flex:none}
+.vc :is(.vc-local,.vc-list){min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.vc-head,.vc-nav,.vc-unsaved,.vc-group summary,.vc-change,.vc-file,.vc-clean,.vc-reviewhead{
+  display:flex;align-items:center;min-width:0;gap:7px;
+}
+.vc-head{padding:5px 7px 5px 13px}
+.vc-head>.ico,.vc-local>.ico,.vc-reviewhead>.ico,.vc-clean>.ico{color:var(--accent)}
+.vc-branch,.vc-path>*{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.vc-branch{font:12px/1.4 var(--vc-code);unicode-bidi:isolate}
+.vc :is(.vc-head,.vc-change)>.ib{flex:none;width:24px;height:24px;padding:3px}
+.vc-nav{flex:none;margin:0 10px 8px;padding:3px;gap:1px;border:1px solid var(--line);border-radius:7px;background:var(--bg)}
+.vc-nav button{
+  display:block;flex:1;margin:0;min-width:0;padding:4px 0;background:transparent;border:0;
+  border-radius:4px;text-align:center;color:var(--muted);font-size:11px;font-weight:540;
+}
+.vc-nav button[aria-pressed=true]{color:var(--ink);background:var(--raised);box-shadow:0 1px 2px #0002}
+.vc-nav button:enabled:hover{color:var(--ink)}
+.vc-local{display:flex;align-items:flex-start;flex-direction:column;gap:8px;padding:15px 13px}
+.vc-local>.ico{width:22px;height:22px}
+.vc-local p{margin:0 0 4px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+.vc-links{width:100%;display:grid;gap:5px;border-top:1px solid var(--line);padding-top:12px;margin-top:3px}
+.vc-links>.soft{width:100%;justify-content:flex-start}
+.vc-list{flex:1;padding:0 6px 9px;min-width:0}
+.vc-unsaved,.vc-message,.vc-clean{padding:8px 7px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.vc-unsaved{color:var(--gold)}
+.vc-unsaved button{color:var(--accent)}
+.vc-clean{font-size:12px}
+.vc-message.bad{color:var(--red)}
+.vc-group{margin:0 0 5px;min-width:0}
+.vc-group summary{
+  user-select:none;-webkit-user-select:none;list-style:none;padding:5px 5px 5px 2px;
+  cursor:pointer;font-size:11px;color:var(--muted);font-weight:590;gap:4px;
+}
+.vc-group summary::-webkit-details-marker{display:none}
+.vc-group summary:hover{color:var(--ink)}
+.vc-group[open] summary>.ico{transform:rotate(90deg)}
+.vc-count{background:var(--raised);font:10px/1.6 var(--vc-code);border-radius:5px;text-align:center;min-width:20px;padding:0 4px}
+.vc-change{gap:1px;padding:0 2px;border-radius:5px}
+.vc-change:hover,.vc-change:focus-within{background:var(--raised)}
+.vc-change>.ib:hover{background:var(--vc-wash);color:var(--accent)}
+.vc-file{
+  flex:1;min-height:30px;justify-content:flex-start;text-align:left;color:var(--ink);
+  padding:5px 3px;border:0;background:transparent;line-height:1.35;
+}
+.vc-path{display:grid;min-width:0}
+.vc-path small{font-size:10px;color:var(--muted)}
+.vc-mark{flex:none;display:inline-grid;place-items:center;width:17px;line-height:17px;font:580 11px/17px var(--vc-code);color:var(--gold)}
+.vc-mark.vc-U,.vc-mark.vc-D{color:var(--red)}
+.vc-mark.vc-A,.vc-mark.vc-new{color:var(--accent)}
+.vc-mark.vc-C,.vc-mark.vc-R{color:var(--violet)}
+.vc-foot{padding:10px;display:grid;gap:5px;border-top:1px solid var(--line);text-align:center}
+.vc-foot button{justify-content:center;font-weight:560}
+.vc-foot small{font-size:10.5px;color:var(--muted)}
+.vc-commit{position:relative;display:flex;gap:8px;padding:6px 5px 8px}
+.vc-commit>.ico{margin-top:2px;position:relative;z-index:1;color:var(--accent)}
+.vc-commit:not(:last-child)::before{
+  position:absolute;content:"";left:12px;top:23px;bottom:-8px;width:1px;background:var(--line);
+}
+.vc-commit>div{flex:1;min-width:0;display:grid;gap:2px;overflow-wrap:anywhere}
+.vc-commit strong{font-weight:540;user-select:text;-webkit-user-select:text}
+.vc-commit small{font-size:10.5px;color:var(--muted)}
+.vc-commit code{font:11px var(--vc-code);color:var(--accent);user-select:text;-webkit-user-select:text}
+#dialog.vc-review[open]{
+  display:flex;flex-direction:column;width:min(860px,94vw);max-width:94vw;
+  max-height:94vh;height:min(730px,92vh);overflow:hidden;
+}
+.vc-review .modalFoot{flex:none;min-width:0;gap:8px}
+.vc-review .modalFoot small{color:var(--muted);font-size:11px}
+.vc-body{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;overflow:hidden;padding:0 16px 8px;gap:9px}
+.vc-reviewhead{padding:4px 0 1px;flex:none}
+.vc-reviewhead small{color:var(--muted);white-space:nowrap}
+.vc-body select,.vc-body textarea{
+  width:100%;min-height:30px;padding:6px 8px;flex:none;color:var(--ink);border:1px solid var(--line);
+  border-radius:6px;background:var(--bg);font:12px/1.45 var(--vc-code);text-overflow:ellipsis;
+}
+.vc-body textarea.vc-input{resize:none;font:13px/1.4 system-ui}
+.vc-label{font-size:11px;color:var(--muted);display:grid;gap:5px}
+.vc-feedback{max-height:72px;overflow:auto;font-size:12px;line-height:1.4;color:var(--gold);overflow-wrap:anywhere}
+.vc-feedback:empty{display:none}
+.vc-patch{
+  flex:1;min-width:0;min-height:0;padding:7px 0;overflow:auto;overscroll-behavior:contain;tab-size:4;
+  user-select:text;-webkit-user-select:text;white-space:pre;direction:ltr;
+  font:12px/1.58 var(--vc-code);background:var(--bg);border:1px solid var(--line);border-radius:6px;
+}
+.vc-patch .vc-line{display:flex;width:max-content;min-width:100%;align-items:stretch;color:var(--ink)}
+.vc-patch .vc-source{padding:0 12px;unicode-bidi:isolate}
+.vc-patch .vc-gutter{
+  background:color-mix(in srgb,var(--panel) 94%,transparent);border-right:1px solid var(--line);
+  color:var(--muted);user-select:none;-webkit-user-select:none;position:sticky;left:0;
+  font-size:11px;line-height:inherit;display:flex;text-align:right;
+}
+.vc-gutter>span{width:7ch;padding:0 6px;box-sizing:content-box}
+.vc-gutter>span+span{border-left:1px solid var(--line)}
+.vc-patch .vc-add{background:var(--vc-wash);color:var(--accent)}
+.vc-patch .vc-del{background:var(--vc-alert);color:var(--red)}
+.vc-patch .vc-meta{color:var(--muted)}
+.vc-patch .vc-hunk{background:color-mix(in srgb,var(--violet) 10%,transparent);color:var(--violet)}
+.vc-patch .soft{margin:9px 12px}
+@media(max-width:590px){
+  .vc-review .modalFoot small{display:none}
+  .vc-body{padding:0 9px 8px}
+  .vc-review .modalFoot{gap:4px;flex-wrap:wrap}
+  .vc-patch{font-size:11px}
+  .vc-gutter>span{width:4ch;padding:0 3px}
+}
+
+.vc button.vc-branch,.vc button.vc-commit,.vc-credit{
+  color:inherit;background:transparent;border:0;border-radius:5px;text-align:left;cursor:pointer;
+}
+.vc button.vc-branch{padding:3px 5px;font:12px var(--vc-code)}
+.vc button.vc-branch:after{content:"⌄";margin-left:6px;color:var(--muted)}
+.vc button.vc-commit{width:100%;white-space:normal}
+.vc :is(.vc-commit,.vc-branch):enabled:hover,.vc-credit:is(:hover,:focus-visible){background:var(--raised);color:var(--accent)}
+.vc-authors{max-width:100%;margin-bottom:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.vc-new,.vc-compare{display:flex;gap:10px;align-items:center;min-width:0;flex:none}
+.vc-compare{font:12px system-ui;color:var(--muted)}
+.vc-name,.vc-compare select{flex:1;min-width:0}
+.vc-name{padding:8px 10px;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--ink);font:13px var(--vc-code)}
+.vc-name:focus{outline:1px solid var(--accent)}
+.vc-credit{display:flex;gap:10px;align-items:center;width:230px;max-width:38vw;flex:none;padding:0 8px;color:var(--muted);font:inherit}
+.vc-credit.first{box-shadow:inset 2px 0 var(--accent)}
+.vc-credit code{color:var(--violet);font:inherit}
+.vc-credit span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vc-number{width:5ch;text-align:right;border-right:1px solid var(--line);color:var(--muted);padding-right:7px}
+@media(max-width:510px){.vc-new{align-items:stretch;flex-direction:column}.vc-credit code{display:none}}

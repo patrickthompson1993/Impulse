@@ -1,0 +1,17 @@
+.relay-sculpture {
+  display:block;
+  width:100%;
+  height:100%;
+  aspect-ratio:2;
+  min-width:0;
+  min-height:0;
+  border-radius:7px;
+  background:var(--bg,#101216);
+  cursor:grab;
+  touch-action:none;
+  user-select:none;
+  -webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent;
+}
+.relay-sculpture:active { cursor:grabbing }
+.relay-sculpture:focus-visible { outline:1px solid var(--accent,#61e5be); outline-offset:-1px }

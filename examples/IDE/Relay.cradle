@@ -1,0 +1,90 @@
+// Five identical steel Relays. Coordinates are measured in radii, angles
+// in radians and time in seconds. A downward pendulum has angle zero.
+const cable = 5.9
+const gravity = 20.25
+const damping = 0.25
+const restitution = 0.994
+
+// The fixture restricts rotation to ±0.76 radians. On that interval these
+// bounded Taylor polynomials err by less than 2e-9. They keep the hot
+// path independent of calls to host trigonometry.
+const sine = (a: number) -> number -> {
+    let q = a * a
+    return a * (1 + q * (-1/6 + q * (1/120 + q * (-1/5040 + q/362880))))
+}
+const cosine = (a: number) -> number -> {
+    let q = a * a
+    return 1 + q * (-1/2 + q * (1/24 + q * (-1/720 + q * (1/40320 - q/3628800))))
+}
+const offset = (angle: number) -> number -> cable * sine(angle)
+const rise = (angle: number) -> number -> cable * (1 - cosine(angle))
+
+// Kick, drift, kick. Keep the velocity half-step on each side of contact
+// resolution so the pendulum doesn't gain energy on each swing.
+const kick = (angle: number, rate: number, dt: number) -> number ->
+    (rate - 0.5 * gravity * sine(angle) * dt) / (1 + 0.5 * damping * dt)
+const drift = (angle: number, rate: number, dt: number) -> number -> angle + rate * dt
+
+// The separating axis is the line between centres. Project it onto
+// each allowed tangent to respect the rigid length of both strings.
+const spacing = (a: number, b: number) -> number -> {
+    let dx = 2 + offset(b) - offset(a)
+    let dy = rise(b) - rise(a)
+    return sqrt(dx * dx + dy * dy)
+}
+const arm = (a: number, b: number, atAngle: number, distance: number) -> number -> {
+    let dx = 2 + offset(b) - offset(a)
+    let dy = rise(b) - rise(a)
+    return (dx * cosine(atAngle) + dy * sine(atAngle)) / max(distance, 0.000001)
+}
+const inverseMass = (left: number, right: number) -> number ->
+    1 / max(0.000001, left * left + right * right)
+const impulse = (a: number, b: number, left: number, right: number) -> number ->
+    max(0, left * a - right * b) * (1 + restitution) * inverseMass(left, right)
+const separate = (distance: number, left: number, right: number) -> number ->
+    max(0, 2 - distance) * inverseMass(left, right) / cable
+const adjust = (value: number, armLength: number, amount: number) -> number ->
+    value + armLength * amount
+
+// The sign of a trace selects which end to release. Compress outliers
+// without ever letting a ball strike the mounting frame.
+const preload = (value: number) -> number -> {
+    let angle = 0.26 + 0.49 * (abs(value) / (abs(value) + 1.4))
+    return if value == 0 { 0 } else { if value > 0 { -angle } else { angle } }
+}
+const pull = (angle: number) -> number -> max(-0.76, min(0.76, angle))
+const flash = (light: number, hit: number, dt: number) -> number ->
+    max(min(1, abs(hit) * 0.5), light / (1 + dt * 5.8))
+const energy = (angle: number, rate: number) -> number ->
+    0.5 * rate * rate + gravity * (1 - cosine(angle))
+
+export { offset, rise, kick, drift, spacing, arm, impulse, separate, adjust, preload, pull, flash, energy }
+realtime { offset, rise, kick, drift, spacing, arm, impulse, separate, adjust, flash }
+
+test "at rest the steel spheres touch" {
+    spacing(0, 0) == 2 && arm(0, 0, 0, 2) == 1 && separate(2, 1, 1) == 0
+}
+test "bounded trigonometry agrees with the standard library at the stops" {
+    abs(sine(-0.76) - sin(-0.76)) < 0.000000002 && abs(cosine(0.76) - cos(0.76)) < 0.000000002
+}
+test "pulls are bounded and release on opposite sides" {
+    preload(0) == 0 && preload(3) == -preload(-3) && preload(99999) > -0.76 &&
+        pull(-2) == -0.76 && pull(2) == 0.76
+}
+test "gravity accelerates towards the centre" {
+    let v = kick(-0.4, 0, 0.002)
+    v > 0 && drift(-0.4, v, 0.002) > -0.4 && kick(0, 0, 0.002) == 0
+}
+test "the receiving ball takes almost all of the momentum" {
+    let change = impulse(2, 0, 1, 1)
+    let incoming = adjust(2, -1, change)
+    let outgoing = adjust(0, 1, change)
+    incoming + outgoing == 2 && outgoing > 1.98 && incoming > 0 &&
+        energy(0, incoming) + energy(0, outgoing) < energy(0, 2)
+}
+test "separating balls do not bounce twice" {
+    impulse(0, 1, 1, 1) == 0 && impulse(0, -1, 1, 1) > 0.99
+}
+test "contact illumination is capped and fades" {
+    flash(0, 8, 0) == 1 && flash(1, 0, 0.02) < 1 && flash(0, 0, 1) == 0
+}

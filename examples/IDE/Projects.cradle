@@ -1,0 +1,122 @@
+record File { path: text, changed: bool }
+record Review { apply: bool, message: text }
+
+// Keep file identity consistent across the tree, tabs, breadcrumbs and search.
+// Test files retain their language mark, with a small separate test badge.
+const kind = (path: text) -> text -> {
+    let name = path.lower().split("/").last("")
+    let ext = if name.endsWith(".gradle.kts") { "gradle" } else { name.split(".").last("") }
+    return match ext {
+        "cradle" -> "Cradle",
+        "java" -> "Java",
+        "kt" -> "Kotlin",
+        "kts" -> "Kotlin",
+        "gradle" -> "Gradle",
+        "groovy" -> "Groovy",
+        "html" -> "HTML",
+        "css" -> "CSS",
+        "js" -> "JavaScript",
+        "mjs" -> "JavaScript",
+        "cjs" -> "JavaScript",
+        "ts" -> "TypeScript",
+        "jsx" -> "JSX",
+        "tsx" -> "TSX",
+        "json" -> "JSON",
+        "md" -> "Markdown",
+        "svg" -> "SVG",
+        "xml" -> "XML",
+        "toml" -> "TOML",
+        "properties" -> "Properties",
+        "yaml" -> "YAML",
+        "yml" -> "YAML",
+        "sql" -> "SQL",
+        "rs" -> "Rust",
+        "swift" -> "Swift",
+        "py" -> "Python",
+        "rb" -> "Ruby",
+        "sh" -> "Shell",
+        "ps1" -> "PowerShell",
+        _ -> "Text"
+    }
+}
+
+const glyph = (path: text) -> text -> {
+    let name = path.lower().split("/").last("")
+    return match name {
+        "cradle.json" -> "manifest",
+        "package.json" -> "package",
+        "package-lock.json" -> "lock",
+        "readme.md" -> "readme",
+        "license" -> "license",
+        ".gitignore" -> "git",
+        "gradlew" -> "gradle",
+        "gradlew.bat" -> "gradle",
+        _ -> kind(name).lower()
+    }
+}
+
+const fileIcon = (path: text) -> text -> {
+    let name = path.lower().split("/").last("")
+    let full = "/" + path.lower()
+    let suite = full.includes("/test/") || full.includes("/tests/") ||
+        name.endsWith("test.java") || name.endsWith("test.kt") || name.includes(".test.") ||
+        name.includes(".spec.") || name.endsWith("tests.cradle") || name.endsWith("test.cradle")
+    return glyph(name) + if suite { "-test" } else { "" }
+}
+
+const changes = (files: File[]) -> text[] ->
+    files.filter(item -> item.changed).map(item -> item.path).sortBy(name -> name)
+const pathAllowed = (path: text) -> bool ->
+    path.trim() == path && path != "" && !path.includes("\\") &&
+    path.split("/").every(part -> part != "" && part != "." && part != ".." &&
+        part != ".git" && part != ".env" && !part.startsWith(".env."))
+
+// A preview only applies to its exact source revision. A passing quick
+// fix must keep every test that existed in the baseline.
+const review = (fresh: bool, checked: bool, passed: bool, lost: number) -> Review -> {
+    return if !fresh { Review { apply: false, message: "Source changed. Recompute this preview." } } else {
+        if !checked { Review { apply: false, message: "Resolve the compiler error before applying." } } else {
+            if !passed { Review { apply: false, message: "One or more tests failed." } } else {
+                if lost > 0 { Review { apply: false, message: "The change removes existing tests." } } else {
+                    Review { apply: true, message: "Checked against the current project" }
+                }
+            }
+        }
+    }
+}
+
+const newSource = (name: text) -> text ->
+    if name.endsWith(".cradle") {
+        "const main = () -> number -> 42\n\nexport { main }\n\ntest \"main result\" { main() == 42 }\n"
+    } else { if name.endsWith(".json") { "{}\n" } else { "" } }
+
+// Branch comparisons remain readable even while editing. Only a clean
+// workspace can apply the change. The native host checks disk again.
+const branchBlock = (unsaved: number, clean: bool, busy: bool) -> text -> {
+    return if busy { "Wait for the current operation to finish." }
+    else if unsaved > 0 { "Save your open files before changing branches." }
+    else if !clean { "Commit or move aside all changes, including untracked files." }
+    else { "" }
+}
+
+export { changes, pathAllowed, kind, review, newSource, branchBlock }
+
+test "branch changes protect pending work" {
+    branchBlock(0, true, false) == "" && branchBlock(1, true, false) != "" &&
+    branchBlock(0, false, false) != "" && branchBlock(0, true, true) != ""
+}
+test "Gradle scripts win over Kotlin" { glyph("app/build.gradle.kts") == "gradle" && glyph("Tools.kts") == "kotlin" }
+test "use project and documentation marks" { glyph("ui/Cradle.json") == "manifest" && glyph("README.md") == "readme" }
+test "case and fallback" { glyph("docs/API.MD") == "markdown" && glyph("vendor/file.xyz") == "text" }
+test "do not confuse Java and JavaScript" { kind("Main.java") == "Java" && kind("Main.mjs") == "JavaScript" }
+test "tests keep their language" { fileIcon("relay/MomentumTest.java") == "java-test" && fileIcon("Home.spec.ts") == "typescript-test" &&
+    fileIcon("tests/Collision.cradle") == "cradle-test" }
+test "changes are stable" {
+    let files = [File { path: "b", changed: true }, File { path: "a", changed: false }]
+    changes(files) == ["b"]
+}
+test "reject traversal" { !pathAllowed("../test") && !pathAllowed("src/../../a") && !pathAllowed("/home") }
+test "never include secrets in a new path" { !pathAllowed("path/.env.local") && !pathAllowed(".git/config") }
+test "example path" { pathAllowed("src/Example.cradle") && kind("src/Example.cradle") == "Cradle" }
+test "checked edits" { review(true, true, true, 0).apply && !review(true, true, true, 1).apply }
+test "never apply a stale preview" { !review(false, true, true, 0).apply }

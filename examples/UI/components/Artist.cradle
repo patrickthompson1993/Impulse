@@ -1,0 +1,11 @@
+use library ui
+
+const view = (state: bool) -> ui.Artist -> ui.Artist {
+    name: "Aster Lane", following: state, color: "sky",
+    detail: if state { "In your library" } else { "Indie pop" }
+}
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "follow" { view(update(false, true)).following }

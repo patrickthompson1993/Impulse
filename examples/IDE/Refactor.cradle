@@ -1,0 +1,170 @@
+// Refactor plans use UTF-16 boundaries from the editor. The host owns source
+// buffers and lexical intervals. This module resolves visibility, guards edits,
+// and builds patches. The workspace compiler checks the resulting project.
+use data
+record Candidate { id: number, start: number, end: number, depth: number }
+record Lookup { offset: number, options: Candidate[] }
+record Site { path: text, start: number, end: number, key: text }
+record Edit { path: text, start: number, end: number, text: text }
+record ArrowSite { site: Site, token: text, previous: text, left: bool, right: bool }
+record Parameter { name: text, type: text }
+record Selection {
+    site: Site, insert: number, expression: text, result: text,
+    inputs: Parameter[], indent: text, eol: text, form: text,
+    before: text, after: text
+}
+record Line { tokens: text[], indent: text, comment: text }
+
+// An initializer still sees outer bindings. The new declaration only becomes
+// visible after its initializer. Equal-depth matches are ambiguous, never guessed.
+const resolve = (item: Lookup) -> number -> {
+    let visible = item.options.filter(c -> c.start <= item.offset && item.offset < c.end)
+    let depth = visible.reduce((best, c) -> max(best, c.depth), -1)
+    let winners = visible.filter(c -> c.depth == depth)
+    return if winners.length == 0 { -1 } else if winners.length > 1 { -2 } else { winners[0].id }
+}
+const resolveAll = (items: Lookup[]) -> number[] -> items.map(item -> resolve(item))
+
+const reserved = ["const","let","fn","function","return","true","false","if","else","match","test",
+    "use","export","expose","pub","tool","realtime","repeat","while","state","next","async","join",
+    "class","interface","implements","extends","private","public","override","mut","new","this","share",
+    "record","for","in","batch","simulation","budget","number","bool","boolean","f64","text","void","_",
+    "pi","abs","sqrt","sin","cos","exp","log","log10","floor","ceil","min","max"]
+const nameError = (name: text, original: text, collision: bool) -> text -> {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    return if name == "" { "Enter a name for this binding." }
+    else if name == original { "Choose a different name." }
+    else if name.length > 96 { "Shorten the name to 96 characters or fewer." }
+    else if !letters.includes(name.slice(0, 1)) || !name.split("").every(c -> (letters + "0123456789").includes(c)) {
+        "Start with a letter or underscore. Then use letters, digits or underscores."
+    } else if reserved.includes(name) { "That name is reserved by Cradle. Choose another." }
+    else if collision { "That name already has a meaning here. Choose a name that keeps the existing bindings distinct." }
+    else { "" }
+}
+
+const inlineError = (kind: text, linked: bool, count: number, pure: bool, captured: bool) -> text ->
+    if kind != "constant" { "Choose a const value. Functions and mutable bindings cannot be inlined." }
+    else if linked { "Keep this public or anchored declaration. Other code can depend on its name." }
+    else if count == 0 { "This constant has no uses to replace." }
+    else if !pure { "Inline a simple constant expression without calls, state, or comments." }
+    else if captured { "A dependency would refer to a different binding at a use site. Rename that binding first." }
+    else { "" }
+
+const change = (site: Site, value: text) -> Edit ->
+    Edit { path: site.path, start: site.start, end: site.end,
+        text: if site.key == "" { value } else { site.key + ": " + value } }
+const insertAt = (site: Site, offset: number, value: text) -> Edit ->
+    Edit { path: site.path, start: offset, end: offset, text: value }
+const replaceSites = (sites: Site[], value: text) -> Edit[] -> sites.map(site -> change(site, value))
+// The scanner excludes comments and string literals. A colon only marks
+// a return type immediately after the parameter list.
+const arrowEdits = (points: ArrowSite[]) -> Edit[] -> points
+    .filter(point -> point.token == "=>" || point.token == "→" || (point.token == ":" && point.previous == ")"))
+    .map(point -> {
+        let left = if point.left { " " } else { "" }
+        let right = if point.right { " " } else { "" }
+        return change(point.site, left + "->" + right)
+    })
+const inlineValue = (declaration: Site, sites: Site[], expression: text, atomic: bool) -> Edit[] -> {
+    let value = if atomic { expression } else { "(" + expression + ")" }
+    return [change(declaration, "")].concat(replaceSites(sites, value))
+}
+
+const extractError = (mode: text, selection: Selection) -> text ->
+    if selection.expression == "" { "Select a complete expression first." }
+    else if mode == "extractFunction" && selection.inputs.some(p -> p.type == "") {
+        "Add types for the selected expression’s local inputs before extracting a function."
+    } else if mode == "extractFunction" && selection.result == "" {
+        "The return type is unclear. Add a type annotation or select a simpler expression."
+    } else if selection.inputs.length > 32 { "A function can take at most 32 inputs. Select a smaller expression." }
+    else { "" }
+
+const extractFunction = (name: text, selection: Selection) -> Edit[] -> {
+    let args = selection.inputs.map(p -> p.name).join(", ")
+    let signature = selection.inputs.map(p -> p.name + ": " + p.type).join(", ")
+    let declaration = "const " + name + " = (" + signature + ") -> " + selection.result + " -> " + selection.expression
+    let call = name + "(" + args + ")"
+    return [insertAt(selection.site, selection.insert, declaration + selection.eol + selection.eol),
+        change(selection.site, call)]
+}
+const extractVariable = (name: text, selection: Selection) -> Edit[] -> {
+    let value = name + " = " + selection.expression
+    let newline = selection.eol
+    let indent = selection.indent
+    let declaration = if selection.form == "global" { "const " + value } else { "let " + value }
+    return if selection.form == "arrow" {
+        let line = newline + indent + "    "
+        let body = "{" + line + declaration + line + "return " + selection.before + name + selection.after + newline + indent + "}"
+        return [change(selection.site, body)]
+    } else {
+        let separator = if selection.form == "inline" { "; " } else { newline + indent }
+        return [insertAt(selection.site, selection.insert, declaration + separator), change(selection.site, name)]
+    }
+}
+
+// Space only between tokens. Comments and string literals arrive intact.
+// A leading sign belongs to the next operand. A binary minus needs two gaps.
+const prefix = (tokens: text[], index: number) -> bool -> {
+    let value = tokens[index]
+    let prior = if index > 0 { tokens[index - 1] } else { "" }
+    return ["!","¬"].includes(value) || (["-","−"].includes(value) &&
+        ["","(","[","{",",",":","=","=>","->","→","return","join","if","match","!","¬",
+         "+","-","−","*","×","·","/","÷","%","<",">","<=",">=","==","!=","≤","≥","≠","&&","||","∧","∨"].includes(prior))
+}
+const gap = (tokens: text[], index: number) -> text -> {
+    let right = tokens[index]
+    let left = if index > 0 { tokens[index - 1] } else { "" }
+    let adjacent = [".","..","(", "[","@"].includes(left) || [".","..",")","]",",",":",";"].includes(right)
+    let operand = ["if","match","while","return","join","else","in","for","let","const",
+        "{",",",":","=","=>","->","→","+","-","−","*","×","·","/","÷","%","<",">","<=",">=",
+        "==","!=","≤","≥","≠","&&","||","∧","∨","|"].includes(left)
+    return if index == 0 || adjacent || (left == "{" && right == "}") { "" }
+    else if left == "=" && index >= 2 && tokens[index - 2] == ".." { "" }
+    else if prefix(tokens, index - 1) { "" }
+    else if ["(","["].includes(right) && !operand { "" }
+    else { " " }
+}
+const formatLine = (line: Line) -> text -> {
+    let body = line.tokens.map((token, index) -> gap(line.tokens, index) + token).join("")
+    let space = if body != "" && line.comment != "" { " " } else { "" }
+    return if body == "" && line.comment == "" { "" } else { line.indent + body + space + line.comment }
+}
+const format = (lines: Line[]) -> text[] -> lines.map(line -> formatLine(line))
+
+export { Candidate, Lookup, Site, Edit, Parameter, Selection, Line,
+    ArrowSite, arrowEdits, resolveAll, nameError, inlineError, replaceSites, inlineValue, extractError, extractFunction, extractVariable, format }
+
+const outer = Candidate { id: 0, start: 0, end: 40, depth: 0 }
+const inner = Candidate { id: 1, start: 10, end: 20, depth: 1 }
+const useAt = Site { path: "app.cradle", start: 20, end: 25, key: "price" }
+const selection = Selection { site: Site { path: "app.cradle", start: 20, end: 25, key: "" }, insert: 0, expression: "x * 2", result: "number",
+    inputs: [Parameter { name: "x", type: "number" }], indent: "", eol: "\n", form: "arrow", before: "", after: "" }
+
+test "the narrowest visible binding wins" {
+    resolve(Lookup { offset: 10, options: [inner,outer] }) == 1 &&
+    resolve(Lookup { offset: 9, options: [outer,inner] }) == 0 &&
+    resolve(Lookup { offset: 20, options: [outer,inner] }) == 0
+}
+test "ambiguous references stay unresolved" {
+    resolve(Lookup { offset: 10, options: [outer,outer] }) == -2 && resolve(Lookup { offset: 40, options: [outer] }) == -1
+}
+test "identifier contract" {
+    nameError("strength_1", "gain", false) == "" && nameError("2fast", "gain", false) != "" &&
+    nameError("if", "gain", false) != "" && nameError("count", "gain", true) != ""
+}
+test "renaming shorthand keeps record keys" { change(useAt, "cost").text == "price: cost" }
+test "inlining keeps precedence" { inlineValue(useAt, [useAt], "2 + 3", false)[1].text == "price: (2 + 3)" }
+test "public constants stay named" { inlineError("constant", true, 1, true, false) != "" }
+test "extracted helpers have explicit types" { extractFunction("twice", selection)[0].text == "const twice = (x: number) -> number -> x * 2\n\n" }
+test "a short expression can become a block" { extractVariable("total", selection)[0].text == "{\n    let total = x * 2\n    return total\n}" }
+test "convert only return annotations" {
+    let spot = Site { path: "app.cradle", start: 4, end: 5, key: "" }
+    let edits = arrowEdits([
+        ArrowSite { site: spot, token: ":", previous: "x", left: true, right: false },
+        ArrowSite { site: spot, token: ":", previous: ")", left: true, right: false }
+    ])
+    edits.length == 1 && edits[0].text == " ->"
+}
+test "unary arithmetic" { formatLine(Line { tokens: ["return","-","x","*","(","y","+","1",")"], indent: "    ", comment: "" }) == "    return -x * (y + 1)" }
+test "preserve text and comment" { formatLine(Line { tokens: ["const","s","=","\"a  b\""], indent: "", comment: "// c" }) == "const s = \"a  b\" // c" }
+test "preserve inclusive ranges" { formatLine(Line { tokens: ["1","..","=","3","=>","0"], indent: "", comment: "" }) == "1..=3 => 0" }

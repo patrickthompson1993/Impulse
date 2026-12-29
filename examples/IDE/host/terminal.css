@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.ccConsole.ptyRoot{position:relative;grid-template-rows:30px minmax(0,1fr) 21px}
+.ptyRoot .ptyTabs{display:flex;overflow:auto;gap:2px;scrollbar-width:none;min-width:36px}
+.ptyRoot .ptyTabs button[aria-pressed=true]{background:var(--accent-bg);color:var(--accent);border-radius:4px}
+.ptyRoot .ccTools{gap:4px}
+.ptyRoot .ccTools button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.ptyView,.ptyMeasure{font:13px/18px var(--mono);font-kerning:none;font-variant-ligatures:none;letter-spacing:normal}
+.ptyView{overflow:auto;scrollbar-gutter:stable;overflow-anchor:none;cursor:text;padding:0 9px;overscroll-behavior:contain}
+.ptyRoot:focus-within .ptyView{box-shadow:inset 2px 0 var(--accent)}
+.ptyStrip{position:relative;user-select:text;-webkit-user-select:text}
+.ptyLine{position:absolute;left:0;white-space:pre;height:18px;min-width:100%;user-select:text;-webkit-user-select:text;unicode-bidi:isolate;direction:ltr}
+.ptyLine span{user-select:text;-webkit-user-select:text}
+.ptyCursor{outline:1px solid var(--accent);outline-offset:-1px}
+.ptyRoot:has(.ptyInput:focus) .ptyCursor{background:var(--accent)!important;color:var(--bg)!important}
+.ptyMeasure{position:absolute;pointer-events:none;left:0;top:0;visibility:hidden;white-space:pre}
+.ptyRoot .ptyInput{position:absolute;bottom:23px;left:10px;width:1px;height:1px;padding:0;min-width:0;min-height:0;resize:none;opacity:0;pointer-events:none;overflow:hidden}
+.ptyFooter{display:flex;align-items:center;min-width:0;gap:5px;color:var(--muted);font:10.5px/18px var(--mono);padding:0 9px;background:var(--panel);border-top:1px solid var(--line)}
+.ptyStatus{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ptyFooter .grow{flex:1}
+.ptyDims{white-space:nowrap}
+@container(max-width:620px){
+  .ccConsole.ptyRoot .ccTools .ib:nth-of-type(3),.ccConsole .ccTools button.ptyLaunch{display:inline-flex}
+}

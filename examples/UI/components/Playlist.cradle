@@ -1,0 +1,11 @@
+use library ui
+
+const view = (state: bool) -> ui.Playlist -> ui.Playlist {
+    name: "After hours", added: state, color: "mint",
+    count: if state { 25 } else { 24 }
+}
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "remove" { view(update(true, false)).count == 24 }

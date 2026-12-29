@@ -1,0 +1,21 @@
+const double = (x: number) -> number -> x * 2
+
+const motion = (speed: number) -> text -> match speed {
+    0 -> "Still",
+    _ -> "Moving",
+}
+
+record Relay { input: number, speed: number, state: text }
+
+const push = (x: number) -> Relay -> {
+    let speed = double(x)
+    return Relay { input: x, speed: speed, state: motion(speed) }
+}
+
+const main = () -> Relay[] -> [0, 1, 2, 3].map(x -> push(x))
+
+export { main }
+
+test "double the input" { double(3) == 6 }
+test "a resting Relay" { push(0).state == "Still" }
+test "a moving Relay" { push(2).state == "Moving" }

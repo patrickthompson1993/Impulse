@@ -1,0 +1,43 @@
+// Navigation state has no dependency on a window, keystrokes or a file system.
+record Scope { kind: text, title: text, hint: text }
+record Position { index: number, wrapped: bool }
+
+const scope = (opened: text, input: text) -> Scope -> {
+    let kind = if input.startsWith(">") { "actions" } else {
+        if input.startsWith("@") { "symbol" } else {
+            if input.startsWith("#") { "bookmarks" } else { opened }
+        }
+    }
+    return match kind {
+        "actions" -> Scope { kind: kind, title: "Actions", hint: "Choose a command" },
+        "symbol" -> Scope { kind: kind, title: "Symbols", hint: "Find a symbol in connected files" },
+        "bookmarks" -> Scope { kind: kind, title: "Bookmarks", hint: "Search bookmarked lines" },
+        "quick" -> Scope { kind: kind, title: "Files", hint: "File name or path, optionally :line:column" },
+        _ -> Scope { kind: "everywhere", title: "All", hint: "Files, symbols or actions" },
+    }
+}
+const move = (index: number, distance: number, count: number) -> Position -> {
+    let next = index + distance
+    return if count == 0 { Position { index: -1, wrapped: false } } else {
+        if next < 0 { Position { index: count - 1, wrapped: true } } else {
+            if next >= count { Position { index: 0, wrapped: true } } else {
+                Position { index: next, wrapped: false }
+            }
+        }
+    }
+}
+const include = (scope: text, kind: text) -> bool ->
+    scope == kind || (scope == "everywhere" && kind != "bookmarks")
+const priority = (kind: text, distance: number, current: bool) -> number -> {
+    let base = if kind == "quick" { 40 } else { if kind == "symbol" { 20 } else { 0 } }
+    return if distance >= 0 { 300 - distance } else { base + if current { 10 } else { 0 } }
+}
+
+export { scope, move, include, priority }
+test "a file query can switch to commands without closing" { scope("quick", "> rename").kind == "actions" }
+test "symbol prefix" { scope("actions", "@app").kind == "symbol" }
+test "step from last match to first" { move(7, 1, 8).wrapped && move(7, 1, 8).index == 0 }
+test "step backward from first" { move(0, -1, 8).index == 7 }
+test "no results" { move(0, 1, 0).index == -1 }
+test "recent commands appear before files" { priority("actions", 0, false) > priority("quick", -1, true) }
+test "bookmarks have their own scope" { !include("everywhere", "bookmarks") && include("bookmarks", "bookmarks") }

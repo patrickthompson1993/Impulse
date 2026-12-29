@@ -1,0 +1,12 @@
+use library ui
+
+const view = (state: bool) -> ui.Favorite -> ui.Favorite {
+    label: "Night Glass", active: state,
+    count: if state { 239 } else { 238 }, color: "rose"
+}
+
+const initial = () -> bool -> false
+const update = (state: bool, next: bool) -> bool -> next
+export { initial, view, update }
+
+test "one listener" { view(true).count - view(false).count == 1 }

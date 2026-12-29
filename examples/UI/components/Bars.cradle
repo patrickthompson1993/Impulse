@@ -1,0 +1,12 @@
+use library ui
+
+const view = () -> ui.Bars -> ui.Bars {
+    values: [36, 62, 48, 85, 71, 95, 54],
+    labels: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+    color: "violet"
+}
+
+export { view }
+test "one label per bar" {
+    view().labels.length == view().values.length
+}

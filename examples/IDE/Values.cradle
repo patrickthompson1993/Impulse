@@ -1,0 +1,82 @@
+// Live values are a projection of one invocation. A previous value is
+// comparable only at the same site, in the same run and occurrence.
+record Site { name: text, samples: text[], previous: text[], role: text }
+record Annotation { label: text, prior: text, changed: bool, index: number }
+
+const position = (count: number, occurrence: number) -> number ->
+    max(0, min(count - 1, occurrence))
+
+const next = (count: number, occurrence: number, direction: number) -> number -> {
+    let target = position(count, occurrence) + direction
+    return if count < 2 || target >= count { 0 }
+        else if target < 0 { count - 1 } else { target }
+}
+
+const annotate = (sites: Site[], occurrence: number) -> Annotation[] ->
+    sites.map(site -> {
+        let index = position(site.samples.length, occurrence)
+        let value = site.samples.at(index, "")
+        let before = site.previous.at(index, "")
+        let prefix = if site.role == "return" { "→ " }
+            else if site.name == "" { "" } else { site.name + " = " }
+        return Annotation {
+            label: if value == "" { "" } else { prefix + value },
+            prior: before,
+            changed: value != "" && before != "" && before != value,
+            index: index
+        }
+    })
+
+const caption = (testCase: bool, name: text, inputs: text[]) -> text ->
+    if testCase { name } else { name + "(" + inputs.join(", ") + ")" }
+
+const result = (ready: bool, testCase: bool, passed: bool) -> text ->
+    if !ready { "Checking…" } else if !testCase { "Run" }
+    else if passed { "Passed" } else { "Failed" }
+
+// Keep the preview small. Every step is still available in evaluation order.
+record Calculation { index: number, kind: text }
+
+const highlights = (steps: Calculation[]) -> number[] -> {
+    let work = steps.filter(step -> [
+        "unary", "binary", "if", "match", "scalar", "builtin", "method"
+    ].includes(step.kind))
+    let picks = if work.length > 0 { work }
+        else { steps.filter(step -> step.kind == "call" || step.kind == "field") }
+    return picks.take(3).map(step -> step.index)
+}
+
+export { annotate, next, caption, result, highlights }
+
+test "trace the calculation and the selected branch without repeating their callers" {
+    highlights([
+        Calculation { index: 0, kind: "slot" },
+        Calculation { index: 1, kind: "binary" },
+        Calculation { index: 2, kind: "call" },
+        Calculation { index: 3, kind: "match" }
+    ]) == [1, 3]
+}
+test "fall back to calls and fields for a projection" {
+    highlights([Calculation { index: 7, kind: "field" }]) == [7] &&
+        highlights([Calculation { index: 0, kind: "number" }]).length == 0
+}
+
+test "keep the invocation's result when a nested call runs twice" {
+    let display = annotate([
+        Site { name: "", samples: ["3.84"], previous: [], role: "return" },
+        Site { name: "speed", samples: ["-2", "2"], previous: ["-2", "3"], role: "input" }
+    ], 1)
+    display[0].label == "→ 3.84" && display[0].index == 0 &&
+        display[1].label == "speed = 2" && display[1].changed && display[1].prior == "3"
+}
+test "empty observations never show a previous result" {
+    let missing = annotate([Site { name: "x", samples: [], previous: ["3"], role: "local" }], 0)
+    missing[0].label == "" && !missing[0].changed
+}
+test "visits wrap at both ends" {
+    next(3, 0, -1) == 2 && next(3, 2, 1) == 0 && next(0, 0, -1) == 0
+}
+test "test names and run inputs stay distinct" {
+    caption(false, "impulse", ["3", "2"]) == "impulse(3, 2)" &&
+        caption(true, "hit", []) == "hit" && result(true, true, false) == "Failed"
+}

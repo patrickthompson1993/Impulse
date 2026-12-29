@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- cradle-preview: ../Health.cradle -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Beacon</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <img src="/assets/mark.svg" alt="" width="28" height="28">
+    <strong>Beacon</strong>
+    <span class="sample">Sample traffic</span>
+  </header>
+  <main>
+    <h1>{{ title }}</h1>
+    <p class="subtitle">
+      {% if hot %}Over budget on {{ hot }} of {{ services | length }} services
+      {% else %}All services within budget{% endif %}
+    </p>
+    <section class="chart" aria-label="Hourly latency">
+      <div class="label">Peak p95 latency</div>
+      <p class="metric">{{ peak }} <small>ms</small></p>
+      <div class="bars">
+        {% for ms in history %}
+        <span style="--ms: {{ ms }}" title="{{ ms }} ms"></span>
+        {% endfor %}
+      </div>
+      <div class="axis"><span>24h ago</span><span>12h ago</span><span>Now</span></div>
+    </section>
+
+    <section class="services">
+      <h2>Latency budgets</h2>
+      {% for service in services %}
+      <details class="{% if service.over %}slow{% endif %}">
+        <summary>
+          <span class="dot"></span>
+          <b>{{ service.name }}</b>
+          <span class="value">{{ service.p95 }} <small>/ {{ service.budget }} ms</small></span>
+          <span class="bar"><i style="width: {{ service.load }}%"></i></span>
+        </summary>
+        <p>{{ service.note }}</p>
+      </details>
+      {% endfor %}
+    </section>
+    <footer>Open a service to see its notes.</footer>
+  </main>
+</body>
+</html>

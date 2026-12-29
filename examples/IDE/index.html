@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; worker-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark light">
+<title>Pendulum — Impulse for Cradle</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<div id="ide">
+  <header id="bar"></header>
+  <div id="work">
+    <nav id="rail" aria-label="Tools"></nav>
+    <aside id="side" aria-label="Tool window"></aside>
+    <div id="sideGrab" class="grab horizontal"></div>
+    <main id="desk">
+      <div id="editors" aria-label="Editors"></div>
+      <div id="dockGrab" class="grab vertical"></div>
+      <section id="dock" aria-label="Results">
+        <nav id="dockTabs" aria-label="Output panels"></nav>
+        <div id="dockBody"></div>
+      </section>
+    </main>
+    <div id="rightGrab" class="grab horizontal"></div>
+    <aside id="right" aria-label="Inspector"></aside>
+    <nav id="tools" aria-label="More tools"></nav>
+  </div>
+  <footer id="status"></footer>
+</div>
+<div id="menus" hidden></div>
+<div id="tip" hidden></div>
+<div id="suggest" hidden></div>
+<div id="notice" role="status" aria-live="polite"></div>
+<dialog id="dialog" aria-label="Action"></dialog>
+<div id="boot"><span>Impulse</span>Starting local tools…</div>
+<script>__SCRIPT__</script>
+</body></html>

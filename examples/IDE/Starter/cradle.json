@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "motion": "app/Motion.cradle",
+    "steel": "lib/Steel.cradle",
+    "checks": "tests/Collision.cradle"
+  }
+}

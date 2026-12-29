@@ -1,0 +1,32 @@
+use library steel
+
+// Equal masses exchange momentum on contact.
+const gravity = 9.81
+const length = 0.52
+
+const acceleration = (angle: number) -> number -> {
+    let tension = gravity / length
+    return -tension * sin(angle)
+}
+
+const impulse = (speed: number, mass: number) -> number -> {
+    let shared = steel.transfer(speed)
+    return if mass > 0 { shared * mass } else { 0 }
+}
+
+const main = () -> number -> impulse(2, 2)
+
+expose { impulse }
+export { main, acceleration }
+
+test "a resting relay stays still" {
+    acceleration(0) == 0 && impulse(0, 2) == 0
+}
+
+test "momentum crosses the cradle" {
+    impulse(2, 2) == 3.84
+}
+
+test "gravity pulls inward" {
+    acceleration(0.5) < 0 && acceleration(-0.5) > 0
+}

@@ -1,0 +1,44 @@
+// A Latch publishes one complete value at a time.
+const score = latch(0, nonnegative)
+const enabled = latch(true)
+
+const nonnegative = (n: number) -> bool -> n >= 0
+
+const add = (current: number, points: number) -> number -> current + points
+
+let award = (points: number) -> number -> score.swap(add, points)
+
+const total = () -> number -> score.read()
+
+let clear = () -> number -> score.reset(0)
+
+let claim = (expected: number, nextValue: number) -> bool -> score.compareAndSet(expected, nextValue)
+
+let disable = () -> bool -> enabled.reset(false)
+const active = () -> bool -> enabled.read()
+
+expose { award, total }
+export { clear, claim, disable, active }
+
+test "a single writer publishes one version" {
+    let first = award(2)
+    let second = award(3)
+    first == 2 && second == 5 && total() == 5
+}
+
+test "an invalid value stays private" {
+    let kept = award(-1)
+    kept == 0 && total() == 0
+}
+
+test "stale compare and set cannot overwrite a newer value" {
+    let accepted = claim(0, 10)
+    let stale = claim(0, 100)
+    accepted && !stale && total() == 10
+}
+
+test "every test starts fresh" {
+    let old = active()
+    let now = disable()
+    old && !now && !active() && total() == 0
+}
